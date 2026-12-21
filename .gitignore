@@ -1,0 +1,48 @@
+# Models, weights, checkpoints, and quantized binaries
+models/
+weights/
+checkpoints/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.gguf
+*.onnx
+*.ckpt
+
+# Generated media & benchmark outputs
+outputs/
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.wav
+*.flac
+*.mp3
+*.png
+*.jpg
+*.webp
+
+# Caches & temporary files
+hf_cache/
+modelscope_cache/
+.cache/
+tmp/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.ipynb_checkpoints/
+
+# Logs & profiler traces
+logs/
+*.log
+*.nsys-rep
+*.qdrep
+*.sqlite
+
+# Environment & IDE
+.env
+.vscode/
+.idea/
+.DS_Store

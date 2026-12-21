@@ -90,6 +90,40 @@ $$\text{VRAM}_{\text{peak}} = \max\Big(\text{VRAM}_{\text{Stage1: TextEnc}},\; \
 
 ---
 
+## 3.3 精确计算量推导与「从原始到极限压缩」全档位算力需求总表（L0 → L7）
+
+基于官方 `MiniMaxH3Transformer3DModel` 架构配置（`hidden_size=5376`、`num_layers=50`、`num_attention_heads=56`、`attention_head_dim=128` 即 $H\cdot d_h=7168$、`ffn_dim=14336`、`num_refiner_layers=2`、`text_dim=5120`）：
+- **Token 线性计算参数**：每层 QKV+O（`154.1M`）+ SwiGLU FFN（`231.2M`）= `385.4M`，50 层 + 2 层 Refiner 合计 **`~20.1B`**；
+- **AdaLN 投影参数**：每层 `Linear(2688 → 96768)` 约 `260.1M`，50 层合计 **`~13.0B`**（总计 `33.1B`）；但每步仅对时间步标量向量算一次（`~0.026 TFLOPs`），是典型的**「纯占显存、几乎不耗算力」**结构；
+- **单步前向（1 NFE）精确 FLOPs**（`FLOPs = 2 × 20.1B × N + 50 × 4 × 7168 × N²`）：
+  - **基准 A：`768p`（`1280×704`, 5s @ 24fps, $N \approx 28,000$）**：GEMM `1.126 PFLOPs` + Attention `1.124 PFLOPs` = **`2.25 PFLOPs / NFE`**（GEMM 与注意力恰好 50/50）；标准 20 步 CFG（`40 NFEs`）= **`90.0 PFLOPs`**；
+  - **基准 B：`480p`（`864×480`, 5s @ 24fps, $N \approx 13,500$）**：GEMM `0.543 PFLOPs` + Attention `0.261 PFLOPs` = **`0.80 PFLOPs / NFE`**；标准 20 步 CFG（`40 NFEs`）= **`32.2 PFLOPs`**。
+- **显卡标称算力换算公式**（按视频 DiT 实测平均算力利用率 $\text{MFU} \approx 40\%$，PCIe 卸载场景跌至 $10\%\text{–}20\%$）：
+  $$\text{所需显卡标称 Dense 算力 (TFLOPS / TOPS)} = \frac{\text{单条视频有效总计算量 (TFLOPs)}}{\text{目标耗时 (s)} \times \text{MFU}}$$
+
+### 从原始无压缩（L0）到极限消费级压缩（L7）算力需求阶梯表
+
+> **统一口径**：所有算力均为 NVIDIA **稠密（Dense，非 2:4 Sparse）Tensor Core 标称算力**；除 L7 降分至 `480p` 外，L0–L6 默认均按 **`768p 5s @ 24fps`** 计算。
+
+| 压缩档位 | 渐进压缩与加速组合 | 权重体积与峰值 VRAM 门槛 | 单条 5s 视频有效计算量 | 所需显卡标称 Dense 算力<br>（`≤3 min` / `≤1 min` 目标） | 显存带宽 / 系统 RAM 需求 | 对应代表显卡（标称 Dense 算力）与参考耗时 |
+|---|---|---|---:|---|---|---|
+| **L0 原始全量** | `33.1B BF16` DiT + 完整 `Qwen3-VL-32B BF16` + 20 步 CFG (`40 NFEs`) | DiT `66.2 GB` + 文本 `64 GB`<br>零卸载 **`~140 GB`**（卸载 `≥80 GB`） | **`90.0 PFLOPs`**<br>*(BF16)* | `≤3 min`：**`≥1,250 TFLOPS`** (BF16)<br>`≤1 min`：**`≥3,750 TFLOPS`** (BF16) | `≥2,000–3,350 GB/s`<br>RAM `≥128 GB` | `2× H100 SXM`（单卡 989 BF16 / 80G，~2–3 min）<br>`4–5× RTX 4090` 并行（总 660–826 BF16，~4–6 min） |
+| **L1 无损结构剪枝** | **AdaLN 低秩剪枝**（`33.1B→20.1B BF16`）+ **Qwen3-VL 50 层截断**（`25B BF16`）+ 20 步 CFG | DiT `40.2 GB` + 文本 `50 GB`<br>阶段卸载 **`≥48 GB VRAM`** | **`90.0 PFLOPs`**<br>*(BF16，剪枝省显存不减算力)* | `≤3 min`：**`≥1,250 TFLOPS`** (BF16)<br>可用底线（~12 min）：`≥310 TFLOPS` | `≥960–2,000 GB/s`<br>RAM `≥96 GB` | `H100 80GB`（989 BF16，~3.5–4 min）<br>`A100 80GB`（312 BF16，~11–13 min）<br>`RTX 6000 Ada (48G)`（~10–12 min） |
+| **L2 8-bit 旋转量化** | L1 + **`INT8-ConvRot` / `FP8`** DiT + 截断文本 `INT8/AWQ`（阶段卸载）+ 20 步 CFG | DiT **`20.5–21.5 GB`** + 文本 `15.7–27 GB`<br>单卡门槛 **`24 GB VRAM`** | **`90.0 POPS`**<br>*(GEMM INT8/FP8 45P + Attn BF16 45P)* | `≤3 min`：**`≥1,000 TOPS`** (INT8/FP8)<br>实用档（6–8 min）：**`≥330 TOPS`** | `≥900–1,008 GB/s`<br>RAM `≥64 GB` | **`RTX 4090 (24G)`**（330.3 FP8 / 165.2 BF16，~6–8 min）<br>`RTX 3090 (24G)`（284 INT8 / 142 FP16，~9–12 min）<br>`RTX 5090 (32G)`（419–838 FP8，~3–4 min） |
+| **L3 + 注意力核与缓存** | L2 + **SageAttention2/3**（低比特注意力）+ **VEDA 稀疏（-25%）** + **EasyCache / MagCache** | 单卡 **`24 GB VRAM`**<br>（DiT ~21 GB 全程驻留） | **`~32–45 POPS`**<br>*(INT8/FP8/FP4，较 L0 降 50–65%)* | `≤3 min`：**`≥450–600 TOPS`** (FP8/INT8)<br>`≤1 min`：**`≥1,350 TOPS`** (FP8/FP4) | `≥1,000 GB/s`<br>RAM `≥64 GB` | **`RTX 4090 (24G)`**（330.3 FP8，768p **~3–4.5 min**）<br>**`RTX 5090 (32G)`**（838 FP8 / 1,676 FP4，768p **~1.5–2 min**；480p 低至 **~30–40 s**） |
+| **L4 4-bit + 轻量文本** | L1 + **`W4A8 / INT4-ConvRot / NVFP4`** DiT + **Qwen3-VL-4B Adapter** + SageAttn + VEDA/Cache | DiT **`11.6–13 GB`** + 文本 **`4.5 GB`**<br>单卡门槛 **`16 GB VRAM`** | **`~38–45 POPS`**<br>*(W4A8 或原生 FP4)* | Ada（W4A8，4–6 min）：**`≥195–330 TOPS`** (FP8)<br>Blackwell（FP4，2–3 min）：**`≥500–700 TOPS`** (FP4) | `≥700–900 GB/s`<br>RAM `≥32–64 GB` | **`RTX 5070 Ti (16G)`**（703 FP4 / 175.8–351.5 FP8，~3–5 min）<br>`RTX 4080 / 4080S (16G)`（195 FP8，~5–7 min） |
+| **L5 + 少步蒸馏 Turbo** | L3/L4 + **Turbo LoRA（4 步 / 8 步，无 CFG）** + SageAttn2/3 + VEDA *(4 步不叠 Cache)* | **`16 GB`**（W4A8/NVFP4）或<br>**`24 GB`**（INT8 高画质） | **8 步：`~15.5 POPS`**<br>**4 步：`~7.8 POPS`**<br>*(较 L0 直降 **6×–11.5×**)* | 8 步 `≤2 min`：**`≥320 TOPS`**<br>**4 步 `≤1 min`：`≥325 TOPS`**<br>4 步 `≤2 min`：**`≥160 TOPS`** | `≥700–1,008 GB/s`<br>RAM `≥32–64 GB` | **`RTX 4090 (24G)`**（330.3 FP8，768p **4 步 ~45–60 s / 8 步 ~85–110 s**）<br>**`RTX 5070 Ti (16G)`**（703 FP4，~60–90 s）<br>**`RTX 5090 (32G)`**（1,676 FP4，**~20–40 s**） |
+| **L6 极限少步 + 无解码/剪层** | **`pi-H3`（2–4 步 + DWD 免 VAE 解码）** 或 **`FastH3`（50→42 层 + NVFP4）** + 4B 文本 + SageAttn | **`12–16 GB VRAM`**<br>（DiT ~10–12 GB，消除 Stage 3 解码尖峰） | 768p：**`~3.8–6.5 POPS`**<br>480p：**`~1.4–2.8 POPS`**<br>*(较 L0 缩减 **15×–25×+**)* | 768p `≤1 min`：**`≥160–270 TOPS`** (FP8/FP4)<br>480p `≤1 min`：**`≥60–115 TOPS`** (FP8/FP4) | `≥500–896 GB/s`<br>RAM `≥32 GB` | **`RTX 5070 Ti (16G)`**（实测 5s 压至 **`46–48 s`**）<br>`RTX 4070 Ti Super / 4080 (16G)`（~50–80 s）<br>`RTX 5060 Ti (16G)`（~70–100 s） |
+| **L7 超低显存极限兜底** | **`GGUF Q3_K/Q4_K` / NF4** + **Dynamic VRAM 块级 CPU 卸载** + 4B 文本 + 降分 **`480p`** + 3–4 步 | **`8–12 GB VRAM`**<br>*(瓶颈转为 PCIe 4.0 x16 ~25 GB/s 带宽)* | 480p 3–4 步：**`~2.4–3.2 POPS`**<br>*(20 步标准为 32.2 POPS)* | 最低标称：**`≥80–150 TOPS`** (FP8/INT8)<br>*(因 PCIe 换页，MFU 跌至 10%–20%)* | 显存 `≥288–504 GB/s`<br>**RAM 强制 `64–128 GB`** | `RTX 4070 (12G, 116 FP8)` / `RTX 4060 Ti (8–16G, 88 FP8)` / `RTX 3070 (8G)`（480p 5s：3–4 步 **~2–5 min**；20 步 **6–25 min**） |
+
+> **关键算力规律洞察**：
+> 1. **L0 → L1（AdaLN 剪枝）**：显存直降 `~40%`（66 GB → 40 GB），但计算量不变（`90 PFLOPs`）；
+> 2. **L1 → L2 → L4（精度量化 BF16 → INT8/FP8 → NVFP4）**：单条计算量数字不变，但显卡**对应精度 Tensor Core 算力翻倍乃至 4–8 倍**（例如 RTX 5090 从 BF16 `209.5` → FP8 `419–838` → FP4 `1,676 TFLOPS`；RTX 4090 从 BF16 `165.2` → FP8 `330.3 TFLOPS`）；
+> 3. **L3 / L5 / L6（核稀疏 + 缓存 + 少步蒸馏）**：才是真正把 **`90 PFLOPs` 总计算量硬砍一个数量级（降至 `~4–15 POPS`）** 的核心杠杆；
+> 4. **L7（8–12 GB 消费卡）**：算力本身其实够跑 480p 少步，真正卡脖子的是**显存装不下导致的 PCIe 反复换页**（MFU 暴跌）。
+
+---
+
 ## 4. PC 端全档位显卡（算力）需求与实测耗时矩阵
 
 综合社区实测报告（ComfyUI、DiffSynth-Studio、FastH3、pi-H3、Mac Studio 统一内存等），整理出 PC 端 6 个硬件档位的真实部署表现：

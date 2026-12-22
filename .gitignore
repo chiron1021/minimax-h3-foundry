@@ -1,7 +1,7 @@
 # Models, weights, checkpoints, and quantized binaries
-models/
-weights/
-checkpoints/
+/models/
+/weights/
+/checkpoints/
 *.safetensors
 *.bin
 *.pt
@@ -11,7 +11,7 @@ checkpoints/
 *.ckpt
 
 # Generated media & benchmark outputs
-outputs/
+/outputs/
 *.mp4
 *.mkv
 *.mov
@@ -24,18 +24,22 @@ outputs/
 *.webp
 
 # Caches & temporary files
-hf_cache/
-modelscope_cache/
+/caches/
+/hf_cache/
+/modelscope_cache/
 .cache/
-tmp/
+.pytest_cache/
+/tmp/
 __pycache__/
 *.pyc
 *.pyo
 *.egg-info/
 .ipynb_checkpoints/
+build/
+dist/
 
 # Logs & profiler traces
-logs/
+/logs/
 *.log
 *.nsys-rep
 *.qdrep

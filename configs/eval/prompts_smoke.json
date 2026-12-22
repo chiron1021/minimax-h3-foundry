@@ -1,0 +1,89 @@
+{
+  "suite": "prompts_smoke",
+  "version": "1.0",
+  "fps": 24,
+  "default_num_frames": 124,
+  "default_short_edge": 768,
+  "prompts": [
+    {
+      "id": "smoke_01",
+      "task_type": "t2va",
+      "category": "foley_physics",
+      "language": "en",
+      "seed": 42,
+      "num_frames": 124,
+      "prompt": "A heavy glass pitcher pours amber iced tea into a crystal glass filled with ice cubes on a sunlit wooden table. Crisp clinking ice sounds, splashing liquid, and warm afternoon breeze rustling nearby leaves.",
+      "audio_focus": "ice_clink_liquid_pour"
+    },
+    {
+      "id": "smoke_02",
+      "task_type": "t2va",
+      "category": "speech_bilingual",
+      "language": "zh",
+      "seed": 43,
+      "num_frames": 124,
+      "prompt": "一位身穿深色风衣的女主播站在雨夜霓虹闪烁的上海外滩天台，面带微笑对着镜头清晰地用普通话说道：\"欢迎收看今晚的科技观察，这座城市正迎来新的曙光。\" 背景有细雨落伞声与远处黄浦江轮船低沉汽笛声。",
+      "audio_focus": "mandarin_lip_sync_speech"
+    },
+    {
+      "id": "smoke_03",
+      "task_type": "t2va",
+      "category": "music_performance",
+      "language": "en",
+      "seed": 44,
+      "num_frames": 124,
+      "prompt": "Close-up tracking shot of a street cellist playing an expressive classical melody on a cobblestone European square at golden hour. Rich resonant cello bow strokes synchronized with fingerboard vibrato and gentle pigeon wings fluttering.",
+      "audio_focus": "cello_bow_sync"
+    },
+    {
+      "id": "smoke_04",
+      "task_type": "t2va",
+      "category": "physics_mechanical",
+      "language": "en",
+      "seed": 45,
+      "num_frames": 124,
+      "prompt": "A blacksmith strikes a glowing orange horseshoe on an iron anvil with a heavy hammer in a dim workshop. Bright sparks burst radially on each impact with sharp metallic hammer-on-anvil clangs and crackling forge embers.",
+      "audio_focus": "hammer_impact_transient_sync"
+    },
+    {
+      "id": "smoke_05",
+      "task_type": "t2va",
+      "category": "bilingual_culture",
+      "language": "zh",
+      "seed": 46,
+      "num_frames": 124,
+      "prompt": "中国江南古镇青石板巷里，一场春雨刚刚落下，撑着油纸伞的行人走过拱桥。镜头低角度跟拍水洼涟漪与屋檐滴水，伴随清脆雨滴声、轻柔脚步声和远处古筝琴音。",
+      "audio_focus": "raindrops_footsteps_guzheng"
+    },
+    {
+      "id": "smoke_06",
+      "task_type": "t2va",
+      "category": "speech_dialogue",
+      "language": "en",
+      "seed": 47,
+      "num_frames": 124,
+      "prompt": "A friendly barista behind a warm espresso bar hands over a steaming latte art cup and says warmly in clear English: \"Here is your oat milk flat white, enjoy the morning!\" Espresso machine steam hiss and quiet cafe chatter in the background.",
+      "audio_focus": "english_speech_cafe_foley"
+    },
+    {
+      "id": "smoke_07",
+      "task_type": "t2va",
+      "category": "cinematic_nature",
+      "language": "en",
+      "seed": 48,
+      "num_frames": 124,
+      "prompt": "Slow drone push-in over dramatic basalt sea cliffs in Iceland as crashing ocean waves throw white sea spray into the misty air. Deep stereo ocean surf roar, howling coastal wind, and distant seagulls.",
+      "audio_focus": "stereo_ocean_surf"
+    },
+    {
+      "id": "smoke_08",
+      "task_type": "t2va",
+      "category": "animation_stylized",
+      "language": "zh",
+      "seed": 49,
+      "num_frames": 124,
+      "prompt": "赛博朋克风格动画短片：一只戴着护目镜的机械柴犬骑着悬浮滑板穿过雨夜立体高架桥，轮胎与磁轨擦出蓝色电弧，伴随合成器电子鼓点、电流嗡鸣与高速风声。",
+      "audio_focus": "synthwave_electric_arc"
+    }
+  ]
+}

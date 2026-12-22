@@ -1,0 +1,129 @@
+{
+  "suite": "prompts_ref2va_12",
+  "version": "1.0",
+  "fps": 24,
+  "default_num_frames": 124,
+  "default_short_edge": 768,
+  "prompts": [
+    {
+      "id": "ref_01",
+      "task_type": "ref2va",
+      "category": "character_consistency",
+      "language": "en",
+      "seed": 2001,
+      "num_frames": 124,
+      "ref_slots": ["subject_portrait", "voice_sample"],
+      "prompt": "Using @subject_portrait and @voice_sample, the protagonist walks across a sunlit rooftop garden watering potted herbs, turning toward the camera and speaking warmly: \"Fresh basil always changes the whole dinner.\""
+    },
+    {
+      "id": "ref_02",
+      "task_type": "ref2va",
+      "category": "character_consistency",
+      "language": "zh",
+      "seed": 2002,
+      "num_frames": 124,
+      "ref_slots": ["subject_portrait", "jacket_prop"],
+      "prompt": "保持 @subject_portrait 的人物相貌与 @jacket_prop 的棕色灯芯绒夹克一致，角色推开旧书店木门，风铃清脆响起，他微笑着用普通话说道：\"老板，那本绝版画册到了吗？\""
+    },
+    {
+      "id": "ref_03",
+      "task_type": "ref2va",
+      "category": "product_showcase",
+      "language": "en",
+      "seed": 2003,
+      "num_frames": 124,
+      "ref_slots": ["watch_product"],
+      "prompt": "Studio turntable macro video of @watch_product rotating slowly under soft rim lighting, crisp mechanical second-hand ticks synchronized with specular reflections across brushed titanium."
+    },
+    {
+      "id": "ref_04",
+      "task_type": "ref2va",
+      "category": "audio_style_transfer",
+      "language": "en",
+      "seed": 2004,
+      "num_frames": 124,
+      "ref_slots": ["scene_style", "ambient_audio"],
+      "prompt": "Guided by the painterly palette of @scene_style and the acoustic texture of @ambient_audio, a wooden rowboat drifts through misty autumn reeds as water laps against the hull."
+    },
+    {
+      "id": "ref_05",
+      "task_type": "ref2va",
+      "category": "dual_character_dialogue",
+      "language": "zh",
+      "seed": 2005,
+      "num_frames": 124,
+      "ref_slots": ["speaker_a", "speaker_b"],
+      "prompt": "@speaker_a 与 @speaker_b 坐在复古绿皮火车靠窗座位，窗外金黄麦田飞速掠过。@speaker_a 递过一杯热茶说道：\"再过两站就到山海了。\" 伴随铁轨规律哐当声。"
+    },
+    {
+      "id": "ref_06",
+      "task_type": "ref2va",
+      "category": "motion_reference",
+      "language": "en",
+      "seed": 2006,
+      "num_frames": 124,
+      "ref_slots": ["dancer_subject", "choreo_ref_video"],
+      "prompt": "@dancer_subject performs the rhythmic contemporary dance sequence from @choreo_ref_video on a concrete warehouse floor, sneakers scuffing cleanly on beat with percussive handclaps."
+    },
+    {
+      "id": "ref_07",
+      "task_type": "ref2va",
+      "category": "pet_consistency",
+      "language": "zh",
+      "seed": 2007,
+      "num_frames": 124,
+      "ref_slots": ["cat_ref"],
+      "prompt": "@cat_ref 保持三花猫花纹与项圈铃铛特征，轻盈跳上阳光窗台，追逐飘落的银杏叶并发出清脆铃铛声与柔和呼噜声。"
+    },
+    {
+      "id": "ref_08",
+      "task_type": "ref2va",
+      "category": "instrument_sync",
+      "language": "en",
+      "seed": 2008,
+      "num_frames": 124,
+      "ref_slots": ["musician_ref", "acoustic_guitar_ref"],
+      "prompt": "@musician_ref strums @acoustic_guitar_ref on a wooden porch overlooking mountains at dusk, warm fingerpicked acoustic chords locked to left-hand chord changes and crickets."
+    },
+    {
+      "id": "ref_09",
+      "task_type": "ref2va",
+      "category": "car_commercial",
+      "language": "en",
+      "seed": 2009,
+      "num_frames": 124,
+      "ref_slots": ["vehicle_ref"],
+      "prompt": "Tracking low-angle chase shot of @vehicle_ref accelerating through a wet coastal tunnel with neon overhead strips reflecting across the hood, deep exhaust growl rising in pitch."
+    },
+    {
+      "id": "ref_10",
+      "task_type": "ref2va",
+      "category": "culinary_brand",
+      "language": "zh",
+      "seed": 2010,
+      "num_frames": 124,
+      "ref_slots": ["ceramic_teapot_ref"],
+      "prompt": "特写旋转镜头展示 @ceramic_teapot_ref 注入滚烫山泉水，茶汤从壶嘴流畅倾泻入白瓷杯中，伴随清冽水流声与舒缓古琴泛音。"
+    },
+    {
+      "id": "ref_11",
+      "task_type": "ref2va",
+      "category": "sci_fi_character",
+      "language": "en",
+      "seed": 2011,
+      "num_frames": 124,
+      "ref_slots": ["astronaut_ref"],
+      "prompt": "@astronaut_ref opens an airlock visor inside a softly lit orbital greenhouse, exhales gently, and says over crisp suit comms: \"Hydroponic bay three shows normal oxygen levels.\""
+    },
+    {
+      "id": "ref_12",
+      "task_type": "ref2va",
+      "category": "architecture_walkthrough",
+      "language": "en",
+      "seed": 2012,
+      "num_frames": 124,
+      "ref_slots": ["courtyard_ref"],
+      "prompt": "Smooth Steadicam walkthrough entering @courtyard_ref after a summer rainshower, footsteps on wet slate tiles, gentle fountain trickle, and wind chimes ringing softly."
+    }
+  ]
+}

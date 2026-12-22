@@ -1,0 +1,184 @@
+# ModelScope-first deduplicated weight manifest for minimax-h3-foundry
+# Zero duplicate weights: downloader uses local_dir + relative symlinks into models/
+
+version: 1
+source_priority:
+  - modelscope
+  - hf-mirror
+
+models_root: /home/chikaitian/project/minimax-h3-foundry/models
+
+tiers:
+  tier0_minimal:
+    description: "Tier 0 minimal bootstrap (~47.7 GB) — Gate: M3 single-step smoke load"
+    approx_gb: 47.7
+    repos:
+      minimax_official_base:
+        repo_id: MiniMax/MiniMax-H3
+        local_subdir: MiniMax-H3
+        files:
+          - path: LICENSE
+            size_bytes: 17604
+          - path: model_index.json
+            size_bytes: 2936
+          - path: modular_model_index.json
+            size_bytes: 2935
+          - path: scheduler/scheduler_config.json
+            size_bytes: 97
+          - path: audio_scheduler/scheduler_config.json
+            size_bytes: 96
+          - path: transformer/config.json
+            size_bytes: 546
+          - path: text_encoder/config.json
+            size_bytes: 1474
+          - path: text_encoder/preprocessor_config.json
+            size_bytes: 390
+          - path: text_encoder/tokenizer_config.json
+            size_bytes: 11003
+          - path: text_encoder/video_preprocessor_config.json
+            size_bytes: 385
+          - path: tokenizer/merges.txt
+            size_bytes: 1671839
+          - path: tokenizer/tokenizer.json
+            size_bytes: 7032403
+          - path: tokenizer/tokenizer_config.json
+            size_bytes: 11003
+          - path: tokenizer/vocab.json
+            size_bytes: 2776833
+          - path: processor/chat_template.json
+            size_bytes: 5499
+          - path: processor/merges.txt
+            size_bytes: 1671839
+          - path: processor/preprocessor_config.json
+            size_bytes: 390
+          - path: processor/tokenizer.json
+            size_bytes: 7032403
+          - path: processor/tokenizer_config.json
+            size_bytes: 11003
+          - path: processor/video_preprocessor_config.json
+            size_bytes: 385
+          - path: processor/vocab.json
+            size_bytes: 2776833
+          - path: audio_vae/config.json
+            size_bytes: 2271
+          - path: audio_vae/diffusion_pytorch_model.safetensors
+            size_bytes: 605429340
+          - path: vae/config.json
+            size_bytes: 2011
+          - path: vae/diffusion_pytorch_model.safetensors.index.json
+            size_bytes: 74228
+          - path: vae/diffusion_pytorch_model-00001-of-00003.safetensors
+            size_bytes: 5061033024
+          - path: vae/diffusion_pytorch_model-00002-of-00003.safetensors
+            size_bytes: 4955986528
+          - path: vae/diffusion_pytorch_model-00003-of-00003.safetensors
+            size_bytes: 398539336
+      comfy_primary_tier0:
+        repo_id: Comfy-Org/MiniMax-H3
+        local_subdir: Comfy-Org-MiniMax-H3
+        files:
+          - path: diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors
+            size_bytes: 20970379616
+          - path: text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors
+            size_bytes: 15687142551
+
+  tier_a_ext:
+    description: "Tier A-ext: 16GB/24GB PTQ variants & 4/8-step Turbo LoRAs (~40.8 GB)"
+    approx_gb: 40.8
+    repos:
+      comfy_quant_variants:
+        repo_id: Comfy-Org/MiniMax-H3
+        local_subdir: Comfy-Org-MiniMax-H3
+        files:
+          - path: diffusion_models/minimax_h3_fl2va_pruned_fp8_scaled.safetensors
+            size_bytes: 20958205608
+          - path: diffusion_models/minimax_h3_fl2va_pruned_w6a8.safetensors
+            size_bytes: 15983746636
+          - path: loras/minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors
+            size_bytes: 1956192992
+          - path: loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors
+            size_bytes: 1956193000
+
+  tier_b_teacher:
+    description: "Tier B: Pruned BF16 Teacher (20.1B) & INT8-ConvRot 32B VLM Teacher (~67.4 GB)"
+    approx_gb: 67.4
+    repos:
+      comfy_teacher_base:
+        repo_id: Comfy-Org/MiniMax-H3
+        local_subdir: Comfy-Org-MiniMax-H3
+        files:
+          - path: diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors
+            size_bytes: 40225724176
+          - path: text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors
+            size_bytes: 27141342152
+
+  tier_c_extensions:
+    description: "Tier C: Lightweight Qwen3-VL 4B/8B, Unsloth GGUF Q4_K, and Ref2VA variants (~60.8 GB)"
+    approx_gb: 60.8
+    repos:
+      qwen3_vl_4b:
+        repo_id: Qwen/Qwen3-VL-4B-Instruct
+        local_subdir: Qwen3-VL-4B-Instruct
+        files:
+          - path: config.json
+            size_bytes: 1505
+          - path: generation_config.json
+            size_bytes: 269
+          - path: preprocessor_config.json
+            size_bytes: 390
+          - path: tokenizer.json
+            size_bytes: 7032403
+          - path: tokenizer_config.json
+            size_bytes: 10868
+          - path: video_preprocessor_config.json
+            size_bytes: 385
+          - path: model-00001-of-00002.safetensors
+            size_bytes: 4967229296
+          - path: model-00002-of-00002.safetensors
+            size_bytes: 3908490048
+      qwen3_vl_8b:
+        repo_id: Qwen/Qwen3-VL-8B-Instruct
+        local_subdir: Qwen3-VL-8B-Instruct
+        files:
+          - path: config.json
+            size_bytes: 1474
+          - path: generation_config.json
+            size_bytes: 269
+          - path: preprocessor_config.json
+            size_bytes: 390
+          - path: tokenizer.json
+            size_bytes: 7032403
+          - path: tokenizer_config.json
+            size_bytes: 10868
+          - path: video_preprocessor_config.json
+            size_bytes: 385
+          - path: model-00001-of-00004.safetensors
+            size_bytes: 4902275944
+          - path: model-00002-of-00004.safetensors
+            size_bytes: 4915962496
+          - path: model-00003-of-00004.safetensors
+            size_bytes: 4999831048
+          - path: model-00004-of-00004.safetensors
+            size_bytes: 2716270024
+      unsloth_gguf:
+        repo_id: unsloth/MiniMax-H3-GGUF
+        local_subdir: MiniMax-H3-GGUF
+        files:
+          - path: LICENSE
+            size_bytes: 17604
+          - path: minimax_h3_fl2va_pruned-Q4_K.gguf
+            size_bytes: 11420663904
+      comfy_ref2va:
+        repo_id: Comfy-Org/MiniMax-H3
+        local_subdir: Comfy-Org-MiniMax-H3
+        files:
+          - path: diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors
+            size_bytes: 20970379616
+          - path: loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors
+            size_bytes: 1956193000
+
+symlinks:
+  active_fl2va_int8: Comfy-Org-MiniMax-H3/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors
+  active_text_nvfp4: Comfy-Org-MiniMax-H3/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors
+  active_video_vae_dir: MiniMax-H3/vae
+  active_audio_vae_dir: MiniMax-H3/audio_vae

@@ -1,0 +1,279 @@
+{
+  "suite": "prompts_core_30",
+  "version": "1.0",
+  "fps": 24,
+  "default_num_frames": 124,
+  "default_short_edge": 768,
+  "prompts": [
+    {
+      "id": "core_01",
+      "task_type": "t2va",
+      "category": "t2va_cinematic",
+      "language": "en",
+      "seed": 1001,
+      "num_frames": 124,
+      "prompt": "Wide anamorphic shot of a vintage steam locomotive crossing a misty stone viaduct in the Scottish Highlands at dawn, rhythmic chugging steam pistons, whistle blast echoing across the valley, and birds scattering from pine trees."
+    },
+    {
+      "id": "core_02",
+      "task_type": "t2va",
+      "category": "t2va_cinematic",
+      "language": "en",
+      "seed": 1002,
+      "num_frames": 124,
+      "prompt": "Low-angle tracking shot following a samurai walking through a bamboo forest during light snowfall, crisp footsteps crunching snow, bamboo creaking in winter wind, and a steel katana softly sliding from its scabbard."
+    },
+    {
+      "id": "core_03",
+      "task_type": "t2va",
+      "category": "t2va_cinematic",
+      "language": "zh",
+      "seed": 1003,
+      "num_frames": 124,
+      "prompt": "航拍镜头缓缓掠过云雾缭绕的张家界石英砂岩峰林，朝阳穿透金色云海，山涧瀑布飞泻入潭，伴随轰鸣水声、清晨山风与清脆鸟鸣。"
+    },
+    {
+      "id": "core_04",
+      "task_type": "t2va",
+      "category": "t2va_cinematic",
+      "language": "en",
+      "seed": 1004,
+      "num_frames": 124,
+      "prompt": "Inside a candlelit medieval observatory, brass astrolabe rings spin smoothly above parchment star maps while rain taps against stained glass windows and a pendulum clock ticks steadily."
+    },
+    {
+      "id": "core_05",
+      "task_type": "t2va",
+      "category": "t2va_cinematic",
+      "language": "zh",
+      "seed": 1005,
+      "num_frames": 124,
+      "prompt": "夜晚的重庆洪崖洞吊脚楼灯火辉煌，长江渡轮缓缓驶过江面，江水拍打石阶声、缆车钢索运行声与夜市鼎沸人声在立体声中层层展开。"
+    },
+    {
+      "id": "core_06",
+      "task_type": "t2va",
+      "category": "t2va_cinematic",
+      "language": "en",
+      "seed": 1006,
+      "num_frames": 124,
+      "prompt": "Macro cinematic shot of a honeybee landing delicately on a blooming cherry blossom swaying in spring sunlight, soft wing buzz modulated in stereo as petals drift past the lens."
+    },
+    {
+      "id": "core_07",
+      "task_type": "t2va",
+      "category": "speech_dialogue",
+      "language": "zh",
+      "seed": 1007,
+      "num_frames": 124,
+      "prompt": "一位戴黑框眼镜的年轻工程师坐在摆满示波器和开发板的实验室里，神情专注地对着镜头用清晰普通话说道：\"通过正交旋转量化，我们把三十多亿参数模型压缩进了单张消费级显卡。\" 背景有风扇微弱嗡鸣。"
+    },
+    {
+      "id": "core_08",
+      "task_type": "t2va",
+      "category": "speech_dialogue",
+      "language": "en",
+      "seed": 1008,
+      "num_frames": 124,
+      "prompt": "A female documentary host stands beside a roaring campfire in an autumn pine forest and speaks clearly into camera: \"Every crackle of dry pinewood carries energy stored over decades of sunlight.\" Fire crackles and night crickets chirp."
+    },
+    {
+      "id": "core_09",
+      "task_type": "t2va",
+      "category": "speech_dialogue",
+      "language": "zh",
+      "seed": 1009,
+      "num_frames": 124,
+      "prompt": "茶馆木桌旁，一位穿着中式对襟衫的老茶艺师一边提壶冲泡凤凰单丛，一边微笑用普通话说道：\"好茶讲求高冲低斟，茶香随热气一并散开。\" 清晰的水流注入瓷盖碗声与轻微茶杯碰撞声。"
+    },
+    {
+      "id": "core_10",
+      "task_type": "t2va",
+      "category": "speech_dialogue",
+      "language": "en",
+      "seed": 1010,
+      "num_frames": 124,
+      "prompt": "In a cozy radio studio with warm tungsten lamps and a condenser microphone, a deep-voiced broadcaster leans forward and says: \"Midnight jazz returns right after these rain-soaked city streets.\" Subtle vinyl crackle underneath."
+    },
+    {
+      "id": "core_11",
+      "task_type": "t2va",
+      "category": "speech_dialogue",
+      "language": "zh",
+      "seed": 1011,
+      "num_frames": 124,
+      "prompt": "两位大学生在阳光明媚的校园林荫道并肩骑行交谈，男生笑着说：\"快走，图书馆二楼的好座位要被抢光了！\" 伴随自行车链条转动声、清脆车铃声与树叶沙沙声。"
+    },
+    {
+      "id": "core_12",
+      "task_type": "t2va",
+      "category": "speech_dialogue",
+      "language": "en",
+      "seed": 1012,
+      "num_frames": 124,
+      "prompt": "A chef in a bustling open kitchen plates seared scallops with tweezers, looks up, and says energetically: \"Service! Two scallops for table six, hot off the pass!\" Sizzling pan and kitchen bell ding."
+    },
+    {
+      "id": "core_13",
+      "task_type": "t2va",
+      "category": "foley_music",
+      "language": "en",
+      "seed": 1013,
+      "num_frames": 124,
+      "prompt": "Extreme close-up of a mechanical typewriter carriage snapping back as fingertips rapidly strike brass keys on cream paper, crisp keystroke clacks, bell chime, and paper feed zip."
+    },
+    {
+      "id": "core_14",
+      "task_type": "t2va",
+      "category": "foley_music",
+      "language": "zh",
+      "seed": 1014,
+      "num_frames": 124,
+      "prompt": "特写镜头：木槌一下下敲击古老寺庙的大铜钟，铜钟表面震颤出肉眼可见的微尘，浑厚悠长的钟声在雪后群山间层层回荡。"
+    },
+    {
+      "id": "core_15",
+      "task_type": "t2va",
+      "category": "foley_music",
+      "language": "en",
+      "seed": 1015,
+      "num_frames": 124,
+      "prompt": "A jazz drummer performs an intricate rim-shot and brushed snare solo under a blue spotlight, every drumstick tap and hi-hat pedal snap locked precisely to transient audio."
+    },
+    {
+      "id": "core_16",
+      "task_type": "t2va",
+      "category": "foley_music",
+      "language": "zh",
+      "seed": 1016,
+      "num_frames": 124,
+      "prompt": "热油锅中下入切好的蒜末与鲜虾快速翻炒，锅铲与铁锅碰撞出清脆声响，升腾起的白烟伴随浓郁滋滋爆炒声与抽油烟机风声。"
+    },
+    {
+      "id": "core_17",
+      "task_type": "t2va",
+      "category": "foley_music",
+      "language": "en",
+      "seed": 1017,
+      "num_frames": 124,
+      "prompt": "A pianist's hands glide across glossy grand piano keys in a sunlit conservatory, playing an arpeggiated Chopin nocturne with natural hall reverb and soft felt hammer thuds."
+    },
+    {
+      "id": "core_18",
+      "task_type": "t2va",
+      "category": "foley_music",
+      "language": "en",
+      "seed": 1018,
+      "num_frames": 124,
+      "prompt": "Close-up of a vinyl stylus dropping gently onto a spinning black record groove, warm needle drop thump followed by dusty crackle and a mellow Rhodes electric piano riff."
+    },
+    {
+      "id": "core_19",
+      "task_type": "t2va",
+      "category": "physics_action",
+      "language": "en",
+      "seed": 1019,
+      "num_frames": 124,
+      "prompt": "A basketball bounces three times on an indoor hardwood court before a player launches a clean jump shot that swishes through the nylon net. Synchronized rubber ball bounces, sneaker squeaks, and net swish."
+    },
+    {
+      "id": "core_20",
+      "task_type": "t2va",
+      "category": "physics_action",
+      "language": "en",
+      "seed": 1020,
+      "num_frames": 124,
+      "prompt": "High-speed camera pan tracking a rally car drifting around a wet gravel hairpin turn, mud and pebbles spraying against metal wheel arches, turbo blow-off flutter and gravel crunch."
+    },
+    {
+      "id": "core_21",
+      "task_type": "t2va",
+      "category": "physics_action",
+      "language": "zh",
+      "seed": 1021,
+      "num_frames": 124,
+      "prompt": "室内攀岩馆中，一名攀岩者抓握镁粉后跃起扣住蓝色岩点，安全绳微微绷紧晃动，伴随摩擦声、拍打岩点声与沉重呼吸声。"
+    },
+    {
+      "id": "core_22",
+      "task_type": "t2va",
+      "category": "physics_action",
+      "language": "en",
+      "seed": 1022,
+      "num_frames": 124,
+      "prompt": "A heavy bowling ball rolls smoothly down a polished maple lane and crashes squarely into ten white pins, sending pins tumbling with thunderous wooden impact clatter."
+    },
+    {
+      "id": "core_23",
+      "task_type": "t2va",
+      "category": "physics_action",
+      "language": "en",
+      "seed": 1023,
+      "num_frames": 124,
+      "prompt": "Slow-motion macro view of a crimson water balloon bursting upon touching a needle tip, elastic membrane snapping back as a sphere of water splashes outward with a crisp pop and water splatter."
+    },
+    {
+      "id": "core_24",
+      "task_type": "t2va",
+      "category": "physics_action",
+      "language": "zh",
+      "seed": 1024,
+      "num_frames": 124,
+      "prompt": "冬日结冰湖面上，花样滑冰运动员起跳完成三周半旋转后稳稳落冰滑行，冰刀刮擦冰面发出清脆锐利的沙沙切冰声。"
+    },
+    {
+      "id": "core_25",
+      "task_type": "t2va",
+      "category": "bilingual_culture",
+      "language": "zh",
+      "seed": 1025,
+      "num_frames": 124,
+      "prompt": "农历除夕夜的北方四合院，红灯笼随寒风轻摇，孩子们点燃一串噼啪作响的小鞭炮后捂耳欢笑，远处天空绽放金色烟花并传来低沉爆响。"
+    },
+    {
+      "id": "core_26",
+      "task_type": "t2va",
+      "category": "bilingual_culture",
+      "language": "en",
+      "seed": 1026,
+      "num_frames": 124,
+      "prompt": "Neon-lit Tokyo izakaya alley in light drizzle, red paper lanterns swaying above steaming ramen stalls, sizzling yakitori skewers, distant train rumble, and warm wooden door slide."
+    },
+    {
+      "id": "core_27",
+      "task_type": "t2va",
+      "category": "bilingual_culture",
+      "language": "zh",
+      "seed": 1027,
+      "num_frames": 124,
+      "prompt": "敦煌鸣沙山黄昏，一队驼铃摇曳的商队沿着金色沙丘脊线缓缓前行，风吹细沙发出沙沙低鸣，清脆驼铃声随驼步节奏响起。"
+    },
+    {
+      "id": "core_28",
+      "task_type": "t2va",
+      "category": "bilingual_culture",
+      "language": "en",
+      "seed": 1028,
+      "num_frames": 124,
+      "prompt": "A Venetian wooden gondola glides silently under a sunlit stone bridge at morning, rhythmic oar splashes in emerald canal water and an echoing distant church bell."
+    },
+    {
+      "id": "core_29",
+      "task_type": "t2va",
+      "category": "bilingual_culture",
+      "language": "zh",
+      "seed": 1029,
+      "num_frames": 124,
+      "prompt": "非遗木偶戏舞台后台，老艺人手指灵巧牵动丝线，精致戏服木偶伴随京胡与板鼓节奏抬袖转身，锣鼓点精准卡在动作定格瞬间。"
+    },
+    {
+      "id": "core_30",
+      "task_type": "t2va",
+      "category": "bilingual_culture",
+      "language": "en",
+      "seed": 1030,
+      "num_frames": 124,
+      "prompt": "A quiet pottery studio where an artisan shapes spinning wet clay on a potter's wheel, rhythmic electric wheel hum, wet palms smoothing clay walls, and gentle studio clock ticks."
+    }
+  ]
+}

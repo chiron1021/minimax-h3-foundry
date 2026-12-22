@@ -1,0 +1,55 @@
+# Dual-Compute Resource & Training Plan Schema (Plan 1: Local 5x RTX 4090 vs Plan 2: Unconstrained H100)
+# Detailed derivations and ROI projections live in docs/06_dual_compute_plan_4090_vs_h100.md (M2).
+
+version: 1
+
+plan_1_local_5x4090:
+  name: "Local 5x RTX 4090 (Ada Lovelace, PCIe 4.0)"
+  hardware:
+    num_gpus: 5
+    gpu_model: "NVIDIA GeForce RTX 4090"
+    vram_per_gpu_mib: 24564
+    total_vram_gb: 122.8
+    interconnect: "PCIe 4.0 x16"
+    host_ram_tb: 1.0
+    cpu_threads: 104
+  hard_vram_budget_per_gpu_gb: 21.0
+  executable_scope:
+    ptq:
+      - "int8_convrot (20.1B AdaLN-pruned)"
+      - "fp8_scaled (20.1B AdaLN-pruned)"
+      - "w6a8 (20.1B AdaLN-pruned)"
+      - "w4a8_fwht32_svd (simulated 16GB PC)"
+      - "nf4 (simulated 16GB PC)"
+    qat:
+      strategy: "Frozen-base QAT-LoRA + RV-LSQ-SVD (FSDP FULL_SHARD + activation checkpointing)"
+      base_model: "20.1B pruned_bf16"
+      calibration_source: "Pre-encoded 480p 22-39f teacher latent trajectories (32-128 clips)"
+      fp32_protected: ["time_embedder/adaln_t_table", "audio_vae", "audio_proj_out", "proj_out"]
+    distillation:
+      strategy: "Single-base toggled-LoRA D-DMD (4-step / 8-step nested Pareto) + 4B/8B ConditioningAdapter"
+      max_clip_resolution: "480p (39f)"
+    deployment:
+      single_gpu_24gb: "20.1B INT8-ConvRot / FP8 + SageAttention2 + EasyCache (20-step) or Turbo (8/4-step)"
+      single_gpu_16gb_sim: "free_mib>=16384 guard + mem_fraction<=0.65 + W4A8/W6A8 + BlockSwap + Tiled VAE"
+      multi_gpu_5x4090: "GPU 0 Enc/VAE + GPU 1-4 Ulysses/Ring Sequence Parallel (4x10.1GB Pruned BF16) + 5-GPU batch pool"
+
+plan_2_unconstrained_h100:
+  name: "H100 SXM NVLink Cluster (8x to 32x H100 80GB)"
+  hardware:
+    num_gpus: 16
+    gpu_model: "NVIDIA H100 80GB SXM5"
+    vram_per_gpu_gb: 80
+    total_vram_gb: 1280
+    interconnect: "NVLink 4.0 (900 GB/s) + InfiniBand NDR"
+  target_scope:
+    base_model: "Unpruned 33.1B MiniMax-H3 + full 32B Qwen3-VL"
+    distillation:
+      strategy: "Joint end-to-end rCM + pi-Flow + DWD (4-NFE & 1-2 NFE) without latent pre-encoding"
+      native_resolution: "768p 124f-360f (5s-15s)"
+      dataset_scale: "1M+ paired AV clips"
+    adapter_training: "Full-parameter Qwen3-VL-4B semantic alignment + native FP8 Tensor Core QAT"
+  expected_deltas_vs_plan1:
+    projected_vbench_total_gain: "+1.5% to +3.0% (eliminating AdaLN pruning & 480p pre-encoded gap)"
+    projected_av_sync_gain: "Reduced drift on 15s (360f) clips"
+    projected_latency_4step_768p: "~12-18s on single H100 FP8, ~28-35s on RTX 4090 with distilled 4B+rCM weights"

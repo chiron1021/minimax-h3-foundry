@@ -1,32 +1,32 @@
 # `minimax-h3-foundry`
 
 > **MiniMax-H3 Quantization (PTQ/QAT), Step Distillation, Multi-GPU USP Deployment & Reproducible Audio-Video Benchmarking**  
-> **Repository**: [`chiron1021/minimax-h3-foundry`](https://github.com/chiron1021/minimax-h3-foundry) | **Version**: `v0.3.1` | **Local Path**: `/home/chikaitian/project/minimax-h3-foundry`
+> **Repository**: [`chiron1021/minimax-h3-foundry`](https://github.com/chiron1021/minimax-h3-foundry) | **Version**: `v0.3.2` | **Local Path**: `/home/chikaitian/project/minimax-h3-foundry`
 
 `minimax-h3-foundry` is an end-to-end engineering, quantization, distillation, and benchmarking suite for **MiniMax-H3 (`33.1B` joint video-audio DiT + `Qwen3-VL-32B` + Visual/Audio VAEs)** targeting:
 - **24 GB Workstation / Consumer GPU (`RTX 4090`)**: AdaLN-pruned `20.1B` `INT8-ConvRot` / `FP8`, `SageAttention2`, `EasyCache` / `4–8 step Turbo` distillation.
 - **16 GB PC Simulated Budget (`pc_16gb_sim`)**: Contention-guarded memory capping (`free_mib >= 16384`, `<= 15,966 MiB`) with `W6A8` / `W4A8-ConvRot` / `QAT-LoRA (RV-LSQ-SVD)`, CPU-first `BlockSwap`, and Tiled VAE.
-- **5× RTX 4090 Heterogeneous Cluster (`multi_5x4090`)**: `GPU 0` Encoder/Dual-VAE + `GPU 1..4` `1+4` FP8/BF16 Ulysses Sequence Parallelism (`pad_mask` + `all_gather` scales) and contention-aware 5-GPU `GPUPool` evaluation.
+- **5× RTX 4090 Heterogeneous Cluster (`multi_5x4090`)**: `GPU 0` Encoder/Dual-VAE + `GPU 1..4` zero-swap `1+4` PP4 (`pipeline_4gpu`, `m_batch=4`) or `1+4` FP8/BF16 Ulysses Sequence Parallelism (`pad_mask` + `all_gather` scales) and contention-aware 5-GPU `GPUPool` evaluation.
 
 ---
 
-## 1. Key `v0.3.1` Engineering Highlights & Verified Invariants
+## 1. Key `v0.3.2` Engineering Highlights & Verified Invariants
 
 - **Real Comfy-Org Checkpoint Parity**:
   - Verified Kronecker $B_4^{\otimes k}$ ConvRot orthogonal reconstruction against live `Comfy-Org/MiniMax-H3` checkpoints (`cos = 0.999905–0.999958` for `int8_convrot`, `cos = 0.999664–0.999719` for `w6a8_int8` `split_4_2_off`).
   - Verified `Qwen3-VL-32B NVFP4-AWQ` `[hi, lo]` nibble unpacking, CUTLASS `128×4` scale unswizzle, `int8_tensorwise` `embed_tokens`, and `pre_quant_scale` fusion (`cos = 0.9942–0.9956`).
   - Verified `AdalnTableModulation` + `TimestepPassthrough` forward pre-hooks for pruned `adaln_t_table` checkpoints (`33.1B -> 20.1B`) and `num_hidden_layers >= 51` VLM truncation guards.
-- **Quantization (PTQ + QAT) & Step Distillation**:
-  - `PTQEngine` + `QuantizedLinear` supporting `bf16`, `pruned_bf16`, `int8_convrot`, `fp8_scaled`, `w6a8`, `w4a8_convrot`, `w4a8_fwht32_svd`, and `nf4` with audio-token & output-head protection and FP32 `time_embedder`.
+- **Quantization (`AS-SVD` + PTQ/QAT) & Step Distillation (`FlexAttention` VEDA)**:
+  - `PTQEngine` + `QuantizedLinear` supporting `bf16`, `pruned_bf16`, `int8_convrot`, `fp8_scaled`, `w6a8`, `w4a8_convrot`, `w4a8_fwht32_svd`, `nf4`, and activation-aware **`AS-SVD`** low-rank outlier compensation with audio-token & output-head protection and FP32 `time_embedder`.
   - Frozen-base `QAT-LoRA` (`RV-LSQ-SVD` / `Q4_1+FWHT-32` STE, `weight_decay=0.0` guard) and single-base toggled-LoRA `D-DMD` (`4/8-step`) trainer sized for `<21 GiB/GPU` on 5× RTX 4090.
-  - `TurboLoraLoader` supporting `4step` / `8step` / `ref2v` LoRAs across fused `qkv_proj`/`fc1` and `QuantizedLinear`, plus `VEDA` modality-aware sparse attention and `num_inference_steps <= 4` cache conflict guard.
-- **Stage 1→2→3 Lifecycle, Multi-GPU USP & Reproducible Eval**:
-  - Strict Stage 1→2→3 GPU unload lifecycle (`encode_conditions` -> `denoise_latents` single-pass guidance-distilled `20 NFEs` / `4–8 NFEs` with post-aligned `17*k+5` -> `audio_latent_num_frames` -> `decode_av`), CPU-first `BlockSwap`, and strict FP32 Audio VAE (`wave.open` WAV writer avoiding ZFS `libsndfile` hang).
-  - `1+4` FP8/BF16 Ulysses Sequence Parallelism (`pad_mask` + `all_gather` scales) + contention-aware `GPUPool`, `BenchmarkSuite` (`VBench-16`, `PickScore`, `SigLIP`, `RAFT`, `PSNR/SSIM/LPIPS`, `FAD`, `CLAP`, `AV-sync`), paired Bootstrap/Wilcoxon statistics, and `iterate optimize` loop.
+  - `TurboLoraLoader` supporting `4step` / `8step` / `ref2v` LoRAs across fused `qkv_proj`/`fc1` and `QuantizedLinear`, plus **`FlexAttention` `VEDA`** modality-aware sparse attention and `num_inference_steps <= 4` cache conflict guard.
+- **Stage 1→2→3 Lifecycle, `1+4 PP4` / `USP` & Reproducible Eval**:
+  - Strict Stage 1→2→3 GPU unload lifecycle (`encode_conditions` -> `denoise_latents` single-pass guidance-distilled `20 NFEs` / `4–8 NFEs` with post-aligned `17*k+5` -> `audio_latent_num_frames` -> `decode_av`), **pinned-memory async `BlockSwap`**, and strict FP32 Audio VAE (`wave.open` WAV writer avoiding ZFS `libsndfile` hang).
+  - **`1+4` Zero-Swap `PP4` (`pipeline_4gpu`)** teacher (verified on real 50-block `int8_convrot` with bit-exact `mad=0.0` and 4-rank `gloo` pipelined `m_batch=4` `cos >= 0.99999976`) alongside `1+4` FP8/BF16 Ulysses Sequence Parallelism (`pad_mask` + `all_gather` scales), contention-aware `GPUPool`, `BenchmarkSuite` (`VBench-16`, `PickScore`, `SigLIP`, `RAFT`, `PSNR/SSIM/LPIPS`, `FAD`, `CLAP`, `AV-sync`), paired Bootstrap/Wilcoxon statistics, and `iterate optimize` loop.
 - **Full ModelScope Weight Bootstrap & Verification**:
   - All 4 ModelScope tiers (`tier0_minimal`, `tier_a_ext`, `tier_b_teacher`, `tier_c_extensions`, **`216.694 GB`** total) prefetched and verified under `/home/chikaitian/` using 12-stream direct domestic HTTP Range chunking and zero-copy symlinks.
   - Full-model CPU key & 1-NFE verification across `bf16`, `int8_convrot`, `w6a8`, `fp8_scaled`, `ref2va`, `turbo_4step`/`8step`, and `Qwen3-VL-4B/8B`, plus **`11/11` Tier-1 visual & AV scorer backbones** verified.
-  - **`88/88` unit & contract tests passing** in `14.90s` on the live 5-GPU host inside `/home/chikaitian/envs/minimax-h3` (`torch==2.9.1+cu130`, `diffusers==0.43.0`, `transformers==5.27.1`, `modelscope==1.40.3`, `torchao==0.14.1`).
+  - **`92/92` unit & contract tests passing** in `17.14s` on the live 5-GPU host inside `/home/chikaitian/envs/minimax-h3` (`torch==2.9.1+cu130`, `diffusers==0.43.0`, `transformers==5.27.1`, `modelscope==1.40.3`, `torchao==0.14.1`).
 
 ---
 
@@ -40,10 +40,10 @@
 | **Conda Setup Script** | [scripts/setup_env.sh](scripts/setup_env.sh) | Creates `/home/chikaitian/envs/minimax-h3` (Python 3.11, `torchao==0.14.1` pin, `diffusers>=0.43.0`, `modelscope>=1.40`) |
 | **Weight Manifest & Downloader** | [configs/models_manifest.yaml](configs/models_manifest.yaml), [scripts/download_weights.py](scripts/download_weights.py) | Staged ModelScope manifest (`216.694 GB` across 4 tiers) & 12-stream direct domestic Range chunker |
 | **Dual-Compute Plan Schema** | [configs/dual_compute_plan.yaml](configs/dual_compute_plan.yaml) | Plan 1 (Local 5× RTX 4090) vs Plan 2 (Unconstrained H100 cluster) resource & scope schema |
-| **Deploy Configs** | [configs/deploy/rtx4090_24gb_int8.yaml](configs/deploy/rtx4090_24gb_int8.yaml), [pc_16gb_sim_w4a8.yaml](configs/deploy/pc_16gb_sim_w4a8.yaml), [multi_5x4090_usp_bf16.yaml](configs/deploy/multi_5x4090_usp_bf16.yaml) | Single-GPU 24 GB, simulated 16 GB, and 5×4090 USP inference profiles |
+| **Deploy Configs** | [configs/deploy/rtx4090_24gb_int8.yaml](configs/deploy/rtx4090_24gb_int8.yaml), [pc_16gb_sim_w4a8.yaml](configs/deploy/pc_16gb_sim_w4a8.yaml), [multi_5x4090_pp4_bf16.yaml](configs/deploy/multi_5x4090_pp4_bf16.yaml), [multi_5x4090_usp_bf16.yaml](configs/deploy/multi_5x4090_usp_bf16.yaml) | Single-GPU 24 GB, simulated 16 GB, 5×4090 zero-swap PP4, and 5×4090 USP inference profiles |
 | **Eval Prompt Suites** | [configs/eval/prompts_smoke.json](configs/eval/prompts_smoke.json), [prompts_core_30.json](configs/eval/prompts_core_30.json), [prompts_ref2va_12.json](configs/eval/prompts_ref2va_12.json) | Bilingual T2VA / speech / foley / physics / multi-reference AV benchmark prompts |
 | **Execution Entrypoints** | [scripts/run_baseline.sh](scripts/run_baseline.sh), [scripts/run_benchmark.sh](scripts/run_benchmark.sh), [scripts/run_iterate_optimize.sh](scripts/run_iterate_optimize.sh) | 5× RTX 4090 baseline, full benchmark suite, and autonomous `iterate optimize` runners |
-| **Package & Changelog** | [pyproject.toml](pyproject.toml), [CHANGELOG.md](CHANGELOG.md) | Editable Python package (`pythonpath = ["src"]`) & versioned history (`v0.1.0` -> `v0.3.1`) |
+| **Package & Changelog** | [pyproject.toml](pyproject.toml), [CHANGELOG.md](CHANGELOG.md) | Editable Python package (`pythonpath = ["src"]`) & versioned history (`v0.1.0` -> `v0.3.2`) |
 
 ### `src/minimax_h3_foundry/` Package Modules
 
@@ -70,7 +70,7 @@
 | **Proposals** | [docs/research/subagent_a_proposals.md](docs/research/subagent_a_proposals.md) | Extra-high-reasoning `subagent A` structured innovation proposals across Quant, Distill, Attn & Deploy |
 | **Gatekeeper** | [docs/research/subagent_b_feasibility.md](docs/research/subagent_b_feasibility.md) | `subagent B` VRAM/FLOPs/risk feasibility verdicts (`GO` / `CONDITIONAL` / `NO-GO`) and minimal ablation specs |
 
-### Unit & Contract Test Suite (`88/88` Passing)
+### Unit & Contract Test Suite (`92/92` Passing)
 
 - [tests/test_env_and_paths.py](tests/test_env_and_paths.py) — `/home/chikaitian/` storage compliance, domestic mirror & `.gitignore` checks
 - [tests/test_adaln_and_shapes.py](tests/test_adaln_and_shapes.py) — AdaLN pruning, `adaln_t_table`, modality tags, `align_num_frames`, `audio_latent_num_frames`
@@ -87,7 +87,7 @@
 # 1. Load /home/chikaitian/ environment & domestic mirror settings
 source /home/chikaitian/project/minimax-h3-foundry/configs/env_setup.sh
 
-# 2. Run CPU/mock-GPU unit & contract test suite (88/88)
+# 2. Run CPU/mock-GPU unit & contract test suite (92/92)
 /home/chikaitian/envs/minimax-h3/bin/python -m pytest tests/ -v
 
 # 3. Run 5x RTX 4090 baseline & benchmark evaluation

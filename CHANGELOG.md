@@ -2,6 +2,14 @@
 
 All notable changes to `minimax-h3-foundry` are documented in this file.
 
+## [v0.3.2] - 2026-12-23
+### Added & Hardened (Pre-R0 Hardening)
+- **Zero-Swap `1+4 PP4` Pipeline Teacher (`configs/deploy/multi_5x4090_pp4_bf16.yaml`, `deploy/multi_gpu_runner.py`, `scripts/run_baseline.sh`)**: Added 4-GPU pipeline-parallel (`pipeline_4gpu`, `dit_pp_gpus: [1,2,3,4]`, `pipeline_microbatch_size: 4`, `stage2_block_swap_blocks: 0`) heterogeneous runner with `gloo` pipelined microbatching — verified against real 50-block `int8_convrot` with bit-exact `mad=0.0` and 4-rank `gloo` pipelined `m_batch=4` `cos >= 0.99999976`.
+- **Activation-Aware SVD Quantization (`quant/ptq_engine.py`)**: Implemented `AS-SVD` asymmetric low-rank residual compensation inside `PTQEngine` / `QuantizedLinear` for low-bit PC quantization.
+- **`FlexAttention` VEDA (`distill/sparse_cache.py`)**: Upgraded modality-aware sparse attention (`VEDAModalityAwareAttention`) with `torch.nn.attention.flex_attention` block-mask acceleration alongside exact audio/text token exemption.
+- **Pinned-Memory Async `BlockSwap` & Checkpoint/Pipeline Hardening (`models/lifecycle_pipeline.py`, `models/checkpoint_io.py`, `eval/{benchmark_suite,iterate_optimize}.py`)**: Upgraded Stage 2 `BlockSwap` to pinned host buffers + non-blocking async CUDA transfers and hardened checkpoint loading & benchmark/loop routing ahead of R0 GPU execution.
+- **Gate 1 & Gate 2 Sign-Off (`tests/`)**: Expanded test coverage across `PP4`, `AS-SVD`, `FlexAttention` VEDA, and pinned `BlockSwap` (`92/92` passing in `17.14s` on the live 5-GPU host; `teamwork_reviewer` + `teamwork_challenger` Gate 2 PASS).
+
 ## [v0.3.1] - 2026-12-23
 ### Fixed & Verified (Pre-GPU Hardening)
 - **CLI & Baseline Routing (`scripts/run_baseline.sh`, `benchmark_suite.py`, `iterate_optimize.py`)**: Added explicit `--manifest`, `--run-id`, and `--gpus` flag parsing/forwarding across all three baseline stages (`teacher`, `24gb_int8`, `16gb_sim`) and aligned runner CLI routing.

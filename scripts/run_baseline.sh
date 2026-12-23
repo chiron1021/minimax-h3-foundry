@@ -37,9 +37,14 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-echo "[run_baseline] 1/3 Multi-GPU 1+4 Pruned BF16 Teacher (${RUN_PREFIX}_teacher)..."
+TEACHER_PROFILE="${PROJECT_ROOT}/configs/deploy/multi_5x4090_pp4_bf16.yaml"
+if [ ! -f "${TEACHER_PROFILE}" ]; then
+  TEACHER_PROFILE="${PROJECT_ROOT}/configs/deploy/multi_5x4090_usp_bf16.yaml"
+fi
+
+echo "[run_baseline] 1/3 Multi-GPU 1+4 Pruned BF16 Teacher (${RUN_PREFIX}_teacher, profile=$(basename "${TEACHER_PROFILE}"))..."
 "${PYTHON_BIN}" -m minimax_h3_foundry.eval.benchmark_suite \
-  --profile "${PROJECT_ROOT}/configs/deploy/multi_5x4090_usp_bf16.yaml" \
+  --profile "${TEACHER_PROFILE}" \
   --manifest "${MANIFEST}" \
   --run-id "${RUN_PREFIX}_teacher" \
   --gpus "${GPUS}" \

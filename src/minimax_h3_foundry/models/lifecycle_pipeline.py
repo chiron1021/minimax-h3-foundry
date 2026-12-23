@@ -732,13 +732,45 @@ class LifecycleConfig:
 
 
 class BlockSwapManager:
-    """CPU <-> GPU block streaming hooks for 16 GB VRAM Stage-2 denoising."""
+    """Pinned-RAM + async copy-stream CPU <-> GPU block streaming hooks (`PROP-09` upgrade).
+
+    When running on CUDA:
+    - Pins offloaded CPU block parameter/buffer tensors once via `.pin_memory()`.
+    - Overlaps 1-block-ahead async H2D prefetch (`non_blocking=True`) on a dedicated copy stream.
+    - Restores pinned CPU shadow pointers on post-hook (zero D2H PCIe traffic for frozen weights).
+    """
 
     def __init__(self, num_resident_blocks: int = 34, execution_device: torch.device | str = "cuda:0") -> None:
         self.num_resident_blocks = max(0, int(num_resident_blocks))
         self.execution_device = torch.device(execution_device)
         self._handles: list[Any] = []
         self._offloaded_indices: list[int] = []
+        self._cpu_shadows: dict[int, tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]] = {}
+        self._copy_stream: Any = None
+        self._prefetched_idx: int | None = None
+        self._blocks_ref: Any = None
+
+    @staticmethod
+    def _stage_block_to_device(blk: nn.Module, dev: torch.device) -> None:
+        for p in blk.parameters():
+            if p.device != dev:
+                p.data = p.data.to(dev, non_blocking=(dev.type == "cuda"))
+        for b in blk.buffers():
+            if b.device != dev:
+                b.data = b.data.to(dev, non_blocking=(dev.type == "cuda"))
+
+    def _restore_cpu_shadow(self, idx: int, blk: nn.Module) -> None:
+        shadows = self._cpu_shadows.get(idx)
+        if shadows is None:
+            blk.to("cpu")
+            return
+        p_map, b_map = shadows
+        for pname, p in blk.named_parameters():
+            if pname in p_map:
+                p.data = p_map[pname]
+        for bname, b in blk.named_buffers():
+            if bname in b_map:
+                b.data = b_map[bname]
 
     def attach(self, transformer: nn.Module) -> list[int]:
         self.detach()
@@ -746,18 +778,65 @@ class BlockSwapManager:
         if blocks is None or self.num_resident_blocks >= len(blocks):
             return []
 
+        self._blocks_ref = blocks
+        use_cuda = self.execution_device.type == "cuda" and torch.cuda.is_available()
+        self._copy_stream = torch.cuda.Stream(device=self.execution_device) if use_cuda else None
+        self._prefetched_idx = None
+
         offloaded: list[int] = []
         for idx in range(self.num_resident_blocks, len(blocks)):
             blk = blocks[idx]
             blk.to("cpu")
+            p_map: dict[str, torch.Tensor] = {}
+            b_map: dict[str, torch.Tensor] = {}
+            for pname, p in blk.named_parameters():
+                t = p.data.cpu()
+                if use_cuda:
+                    try:
+                        t = t.pin_memory()
+                    except Exception:
+                        pass
+                p.data = t
+                p_map[pname] = t
+            for bname, b in blk.named_buffers():
+                t = b.data.cpu()
+                if use_cuda and t.numel() > 0:
+                    try:
+                        t = t.pin_memory()
+                    except Exception:
+                        pass
+                b.data = t
+                b_map[bname] = t
+            self._cpu_shadows[idx] = (p_map, b_map)
             offloaded.append(idx)
 
-            def _pre_hook(module: nn.Module, args: tuple[Any, ...], dev: torch.device = self.execution_device) -> None:
-                if dev.type == "cuda" and torch.cuda.is_available():
-                    module.to(dev, non_blocking=True)
+            def _pre_hook(module: nn.Module, args: tuple[Any, ...], b_idx: int = idx) -> None:
+                if not use_cuda:
+                    return
+                cur_stream = torch.cuda.current_stream(self.execution_device)
+                if self._copy_stream is not None and self._prefetched_idx == b_idx:
+                    cur_stream.wait_stream(self._copy_stream)
+                    self._prefetched_idx = None
+                self._stage_block_to_device(module, self.execution_device)
+                # Bind async-copied GPU buffers to the compute stream so CUDA's caching
+                # allocator never reuses them when _post_hook drops references before
+                # compute kernels on cur_stream finish.
+                for p in module.parameters():
+                    if p.data.device == self.execution_device:
+                        p.data.record_stream(cur_stream)
+                for b in module.buffers():
+                    if b.data.device == self.execution_device:
+                        b.data.record_stream(cur_stream)
+                # 1-block-ahead async H2D prefetch on dedicated copy stream
+                nxt = b_idx + 1
+                if self._copy_stream is not None and nxt < len(blocks) and nxt >= self.num_resident_blocks:
+                    with torch.cuda.stream(self._copy_stream):
+                        self._stage_block_to_device(blocks[nxt], self.execution_device)
+                    self._prefetched_idx = nxt
 
-            def _post_hook(module: nn.Module, args: tuple[Any, ...], output: Any) -> None:
-                module.to("cpu")
+            def _post_hook(module: nn.Module, args: tuple[Any, ...], output: Any, b_idx: int = idx) -> None:
+                if use_cuda:
+                    self._restore_cpu_shadow(b_idx, module)
 
             self._handles.append(blk.register_forward_pre_hook(_pre_hook))
             self._handles.append(blk.register_forward_hook(_post_hook))
@@ -766,10 +845,23 @@ class BlockSwapManager:
         return offloaded
 
     def detach(self) -> None:
+        if self._copy_stream is not None and torch.cuda.is_available():
+            try:
+                self._copy_stream.synchronize()
+            except Exception:
+                pass
         for h in self._handles:
             h.remove()
         self._handles.clear()
+        if self._blocks_ref is not None:
+            for idx in self._offloaded_indices:
+                if idx < len(self._blocks_ref):
+                    self._restore_cpu_shadow(idx, self._blocks_ref[idx])
         self._offloaded_indices.clear()
+        self._cpu_shadows.clear()
+        self._copy_stream = None
+        self._prefetched_idx = None
+        self._blocks_ref = None
 
 
 def release_stage_memory(
@@ -969,19 +1061,69 @@ class LifecyclePipeline:
         block_swap_blocks = int(cfg_src.get("stage2_block_swap_blocks", self.config.stage2_block_swap_blocks))
         use_staged_block_swap = block_swap_blocks > 0 and self.device.type == "cuda"
         load_device: torch.device | str = "cpu" if use_staged_block_swap else self.device
-        model, bundle = loader.load_comfy_transformer(
-            ckpt,
-            config_path=t_cfg_dir if (t_cfg_dir and t_cfg_dir.exists()) else None,
-            device=load_device,
-            torch_dtype=torch.bfloat16,
-        )
-
-        # Apply PTQ only if checkpoint wasn't already pre-quantized in Comfy format
+        restore_donor = self._resolve_model_path(cfg_src.get("restore_protected_from_bf16"))
         q_mode = str(cfg_src.get("quant_mode") or self.config.quant_mode)
-        if not bundle.comfy_quant_meta and q_mode not in ("bf16", "pruned_bf16"):
-            from minimax_h3_foundry.quant.ptq_engine import PTQEngine, QuantConfig
 
-            PTQEngine(QuantConfig(mode=q_mode)).quantize_model(model)
+        _compat_aliases: dict[str, set[str]] = {
+            "bf16": {"bf16", "pruned_bf16"},
+            "pruned_bf16": {"bf16", "pruned_bf16"},
+            "int8_convrot": {"int8_convrot", "int8", "int8_tensorwise"},
+            "int8": {"int8_convrot", "int8", "int8_tensorwise"},
+            "fp8_scaled": {"fp8_scaled", "fp8"},
+            "w6a8": {"w6a8", "w6a8_int8"},
+            "w6a8_int8": {"w6a8", "w6a8_int8"},
+            "w4a8_convrot": {"w4a8_convrot", "nvfp4_awq", "nvfp4"},
+            "w4a8_fwht32_svd": {"w4a8_fwht32_svd", "w4a8_convrot"},
+            "nf4": {"nf4"},
+        }
+
+        if ckpt.is_file() and ckpt.suffix == ".pt":
+            model, bundle = loader.load_quantized_pt_transformer(
+                ckpt,
+                config_path=t_cfg_dir if (t_cfg_dir and t_cfg_dir.exists()) else None,
+                device=load_device,
+                torch_dtype=torch.bfloat16,
+            )
+            pre_mode = str(bundle.config.get("_prequantized_pt_mode", ""))
+            if pre_mode and q_mode not in ("bf16", "pruned_bf16"):
+                allowed = _compat_aliases.get(q_mode, {q_mode})
+                if pre_mode not in allowed:
+                    raise ValueError(
+                        f"Trap 1 quant_mode mismatch: requested quant_mode={q_mode!r}, "
+                        f"but pre-quantized artifact {ckpt} uses {pre_mode!r}."
+                    )
+        else:
+            load_kwargs: dict[str, Any] = {
+                "config_path": t_cfg_dir if (t_cfg_dir and t_cfg_dir.exists()) else None,
+                "device": load_device,
+                "torch_dtype": torch.bfloat16,
+            }
+            if restore_donor is not None:
+                load_kwargs["restore_protected_from_bf16"] = restore_donor
+            model, bundle = loader.load_comfy_transformer(ckpt, **load_kwargs)
+
+            real_fmts = {
+                getattr(m, "format", None)
+                for m in bundle.comfy_quant_meta.values()
+                if hasattr(m, "format") and getattr(m, "format", None) not in (None, "bf16", "pruned_bf16")
+            }
+            if real_fmts:
+                if q_mode not in ("bf16", "pruned_bf16"):
+                    allowed = _compat_aliases.get(q_mode, {q_mode})
+                    if not (real_fmts & allowed):
+                        raise ValueError(
+                            f"Trap 1 quant_mode mismatch: requested quant_mode={q_mode!r}, "
+                            f"but checkpoint {ckpt} is already pre-quantized in formats {sorted(real_fmts)}. "
+                            "Pass a BF16 checkpoint or pre-exported artifact instead."
+                        )
+            elif not bundle.comfy_quant_meta and q_mode not in ("bf16", "pruned_bf16"):
+                from minimax_h3_foundry.quant.ptq_engine import PTQEngine, QuantConfig
+
+                PTQEngine(QuantConfig(mode=q_mode)).quantize_model(model)
+
+        as_svd_ckpt = self._resolve_model_path(cfg_src.get("as_svd_checkpoint"))
+        if as_svd_ckpt is not None and as_svd_ckpt.exists():
+            loader.apply_as_svd_residuals(model, as_svd_ckpt)
 
         # Merge Turbo LoRA if configured (supports both BF16 nn.Linear and QuantizedLinear)
         lora_path = self._resolve_model_path(cfg_src.get("lora_checkpoint") or self.config.lora_checkpoint)
@@ -1274,6 +1416,135 @@ class LifecyclePipeline:
 
             prev_v_pred: torch.Tensor | None = None
             prev_a_pred: torch.Tensor | None = None
+            cached_h_vid_blocks: list[torch.Tensor] = []
+            blocks_list = getattr(transformer, "transformer_blocks", None)
+            micro_pass_capable = (
+                cache_mgr is not None
+                and cache_mgr.config.cache_mode == "dual_spectrum"
+                and blocks_list is not None
+                and len(blocks_list) > 0
+                and hasattr(transformer, "context_embedder")
+                and hasattr(transformer, "norm_out")
+                and hasattr(transformer, "rope")
+                and hasattr(transformer, "audio_proj_out")
+            )
+
+            def _run_audio_micro_pass_step(
+                unique_t: torch.Tensor,
+                t_idx: torch.Tensor,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                from diffusers.models.transformers.transformer_minimax_h3 import _apply_rotary_emb
+                from diffusers.models.modeling_utils import get_parameter_dtype
+                from minimax_h3_foundry.models.checkpoint_io import MINIMAX_H3_MODALITY_NUM, set_captured_timestep
+                from minimax_h3_foundry.quant.ptq_engine import set_active_token_tags
+
+                tags_all = layout["token_tags"]
+                ta_mask = tags_all != 0
+                ta_indices = torch.nonzero(ta_mask, as_tuple=False).flatten()
+                ta_tags = tags_all[ta_indices]
+                vid_only_tags = torch.zeros((v_idx.numel(),), dtype=torch.long, device=self.device)
+
+                ta_rot = transformer.rope(layout["position_ids"][ta_indices])
+                vid_rot = transformer.rope(layout["position_ids"][v_idx])
+
+                text_emb = transformer.context_embedder(
+                    prompt_embeds.to(get_parameter_dtype(transformer.context_embedder))
+                )
+                if hasattr(transformer, "token_refiner") and transformer.token_refiner is not None:
+                    text_emb = transformer.token_refiner(text_emb)
+                aud_emb = transformer.audio_proj_in(aud_rows.to(get_parameter_dtype(transformer.audio_proj_in)))
+
+                h_ta = text_emb.new_zeros((text_emb.shape[0], ta_indices.numel(), text_emb.shape[-1]))
+                ta_pos_lookup = torch.full((seq_len,), -1, dtype=torch.long, device=self.device)
+                ta_pos_lookup[ta_indices] = torch.arange(ta_indices.numel(), device=self.device)
+                h_ta = h_ta.index_copy(1, ta_pos_lookup[t_idx_rows], text_emb)
+                h_ta = h_ta.index_copy(1, ta_pos_lookup[a_idx], aud_emb.to(text_emb.dtype))
+
+                temb_in = transformer.time_proj(unique_t)
+                temb = transformer.time_embedder(temb_in.to(get_parameter_dtype(transformer.time_embedder)))
+                set_captured_timestep(transformer, unique_t)
+
+                ta_adaln_idx = t_idx[ta_indices] * MINIMAX_H3_MODALITY_NUM + ta_tags
+                vid_adaln_idx = t_idx[v_idx] * MINIMAX_H3_MODALITY_NUM
+                prev_tags_ctx = None
+                try:
+                    for ell, blk in enumerate(blocks_list):
+                        h_vid_l = cached_h_vid_blocks[ell].to(
+                            device=self.device, dtype=h_ta.dtype, non_blocking=(self.device.type == "cuda")
+                        )
+                        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = blk.adaln_proj(temb)
+
+                        def _norm1_vid(hv: torch.Tensor) -> torch.Tensor:
+                            return blk.norm1(hv) * (1.0 + scale_msa.index_select(0, vid_adaln_idx)) + shift_msa.index_select(0, vid_adaln_idx)
+
+                        def _to_k_vid(hv: torch.Tensor) -> torch.Tensor:
+                            set_active_token_tags(vid_only_tags)
+                            return blk.attn.to_k(hv)
+
+                        def _to_v_vid(hv: torch.Tensor) -> torch.Tensor:
+                            set_active_token_tags(vid_only_tags)
+                            return blk.attn.to_v(hv)
+
+                        def _ta_block_fn(
+                            h_ta_cur: torch.Tensor, k_vid_raw: torch.Tensor, v_vid_raw: torch.Tensor
+                        ) -> torch.Tensor:
+                            set_active_token_tags(ta_tags)
+                            residual = h_ta_cur
+                            h_ta_norm = (
+                                blk.norm1(h_ta_cur) * (1.0 + scale_msa.index_select(0, ta_adaln_idx))
+                                + shift_msa.index_select(0, ta_adaln_idx)
+                            )
+                            q_ta = blk.attn.norm_q(blk.attn.to_q(h_ta_norm).unflatten(-1, (-1, blk.attn.head_dim)))
+                            k_ta = blk.attn.norm_k(blk.attn.to_k(h_ta_norm).unflatten(-1, (-1, blk.attn.head_dim)))
+                            v_ta = blk.attn.to_v(h_ta_norm).unflatten(-1, (-1, blk.attn.head_dim))
+                            q_ta = _apply_rotary_emb(q_ta, *ta_rot)
+                            k_ta = _apply_rotary_emb(k_ta, *ta_rot)
+
+                            k_vid_h = _apply_rotary_emb(
+                                blk.attn.norm_k(k_vid_raw.unflatten(-1, (-1, blk.attn.head_dim))), *vid_rot
+                            )
+                            v_vid_h = v_vid_raw.unflatten(-1, (-1, blk.attn.head_dim))
+
+                            k_all = torch.cat([k_ta, k_vid_h], dim=1)
+                            v_all = torch.cat([v_ta, v_vid_h], dim=1)
+                            attn_out = torch.nn.functional.scaled_dot_product_attention(
+                                q_ta.permute(0, 2, 1, 3),
+                                k_all.permute(0, 2, 1, 3),
+                                v_all.permute(0, 2, 1, 3),
+                                is_causal=False,
+                            )
+                            attn_flat = attn_out.permute(0, 2, 1, 3).flatten(2, 3).type_as(q_ta)
+                            attn_proj = blk.attn.to_out[1](blk.attn.to_out[0](attn_flat))
+                            h_after_attn = residual + gate_msa.index_select(0, ta_adaln_idx) * attn_proj
+
+                            res2 = h_after_attn
+                            h_mlp_in = (
+                                blk.norm2(h_after_attn) * (1.0 + scale_mlp.index_select(0, ta_adaln_idx))
+                                + shift_mlp.index_select(0, ta_adaln_idx)
+                            )
+                            return res2 + gate_mlp.index_select(0, ta_adaln_idx) * blk.ff(h_mlp_in)
+
+                        h_ta = cache_mgr.run_audio_micro_pass_layer(
+                            h_vid_l,
+                            h_ta,
+                            norm1=_norm1_vid,
+                            to_k_vid_fn=_to_k_vid,
+                            to_v_vid_fn=_to_v_vid,
+                            ta_block_fn=_ta_block_fn,
+                        )
+                        del h_vid_l
+
+                    h_ta_out = transformer.norm_out(h_ta, temb, t_idx[ta_indices]).to(
+                        get_parameter_dtype(transformer.audio_proj_out)
+                    )
+                    a_pred_ta = transformer.audio_proj_out(h_ta_out)
+                    a_pred_step = a_pred_ta.index_select(1, ta_pos_lookup[a_idx])
+                finally:
+                    set_active_token_tags(prev_tags_ctx)
+                    set_captured_timestep(transformer, None)
+
+                v_fc = cache_mgr.forecast_hidden_states(self.device, torch.float32)[:, v_idx, : vid_rows.shape[-1]]
+                return v_fc, a_pred_step
 
             with torch.no_grad():
                 for i in range(steps):
@@ -1282,7 +1553,25 @@ class LifecyclePipeline:
 
                     action = cache_mgr.decide_step_action(i) if cache_mgr is not None else "full_compute"
                     if action == "full_skip" and prev_v_pred is not None and prev_a_pred is not None:
-                        v_pred, a_pred = prev_v_pred, prev_a_pred
+                        pred_fc = cache_mgr.forecast_hidden_states(self.device, torch.float32)
+                        v_pred = pred_fc[:, v_idx, : vid_rows.shape[-1]]
+                        a_pred = pred_fc[:, a_idx, : aud_rows.shape[-1]]
+                    elif (
+                        action == "audio_micro_pass"
+                        and micro_pass_capable
+                        and len(cached_h_vid_blocks) == len(blocks_list)
+                        and prev_v_pred is not None
+                    ):
+                        row_t = torch.full((seq_len,), t_v, dtype=torch.float32, device=self.device)
+                        if num_cond_vid > 0:
+                            row_t[v_idx[:num_cond_vid]] = max(t_v, MINIMAX_H3_KEYFRAME_NOISE_AUG)
+                        row_t[a_idx[num_cond_aud:]] = t_a
+                        if num_cond_aud > 0:
+                            row_t[a_idx[:num_cond_aud]] = 1.0
+                        unique_t, t_idx = torch.unique(row_t, sorted=True, return_inverse=True)
+                        v_pred, a_pred = _run_audio_micro_pass_step(unique_t, t_idx)
+                        nfe_executed += 1
+                        prev_v_pred, prev_a_pred = v_pred, a_pred
                     else:
                         row_t = torch.full((seq_len,), t_v, dtype=torch.float32, device=self.device)
                         if num_cond_vid > 0:
@@ -1292,19 +1581,44 @@ class LifecyclePipeline:
                             row_t[a_idx[:num_cond_aud]] = 1.0
                         unique_t, t_idx = torch.unique(row_t, sorted=True, return_inverse=True)
 
-                        v_pred, a_pred = transformer(
-                            hidden_states=vid_rows,
-                            audio_hidden_states=aud_rows,
-                            encoder_hidden_states=prompt_embeds,
-                            timestep=unique_t,
-                            timestep_indices=t_idx,
-                            token_tags=layout["token_tags"],
-                            position_ids=layout["position_ids"],
-                            video_indices=v_idx,
-                            audio_indices=a_idx,
-                            text_indices=t_idx_rows,
-                            return_dict=False,
-                        )
+                        snap_handles: list[Any] = []
+                        if micro_pass_capable:
+                            cached_h_vid_blocks.clear()
+                            pin_host = self.device.type == "cuda" and torch.cuda.is_available()
+
+                            def _make_vid_snap_hook(v_sel: torch.Tensor = v_idx, pin: bool = pin_host):
+                                def _hook(_mod: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+                                    hs = args[0] if args else kwargs.get("hidden_states")
+                                    if isinstance(hs, torch.Tensor) and hs.shape[1] >= int(v_sel.max().item()) + 1:
+                                        hv = hs[:, v_sel, :].detach().to("cpu", dtype=torch.bfloat16)
+                                        if pin:
+                                            try:
+                                                hv = hv.pin_memory()
+                                            except Exception:
+                                                pass
+                                        cached_h_vid_blocks.append(hv)
+                                return _hook
+
+                            for blk in blocks_list:
+                                snap_handles.append(blk.register_forward_pre_hook(_make_vid_snap_hook(), with_kwargs=True))
+
+                        try:
+                            v_pred, a_pred = transformer(
+                                hidden_states=vid_rows,
+                                audio_hidden_states=aud_rows,
+                                encoder_hidden_states=prompt_embeds,
+                                timestep=unique_t,
+                                timestep_indices=t_idx,
+                                token_tags=layout["token_tags"],
+                                position_ids=layout["position_ids"],
+                                video_indices=v_idx,
+                                audio_indices=a_idx,
+                                text_indices=t_idx_rows,
+                                return_dict=False,
+                            )
+                        finally:
+                            for h in snap_handles:
+                                h.remove()
                         nfe_executed += 1  # Strictly 1 forward pass per step (NO CFG!)
                         prev_v_pred, prev_a_pred = v_pred, a_pred
 

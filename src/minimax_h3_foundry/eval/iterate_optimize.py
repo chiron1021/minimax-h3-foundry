@@ -51,12 +51,43 @@ class OptimizationProposal:
 
 
 def build_default_subagent_b_queue() -> list[OptimizationProposal]:
-    """Canonical ranked GO/CONDITIONAL queue from subagent_b_feasibility_draft.md."""
+    """Canonical ranked GO/CONDITIONAL queue from subagent_b_v031_update.md (Pre-R0 -> R6)."""
     return [
+        OptimizationProposal(
+            proposal_id="PROP-08A-R1A-W6A8-ASSVD",
+            round_priority="R1",
+            title="AS-SVD (r=16 Audio-Only) + BF16 Donor Restore on w6a8 (16GB)",
+            verdict="GO",
+            target_tier="16gb",
+            config_patch={
+                "model.dit_checkpoint": "models/Comfy-Org-MiniMax-H3/diffusion_models/minimax_h3_fl2va_pruned_w6a8.safetensors",
+                "model.quant_mode": "w6a8",
+                "model.as_svd_checkpoint": "outputs/quantized/w6a8_as_svd_r16.safetensors",
+                "model.restore_protected_from_bf16": "models/Comfy-Org-MiniMax-H3/diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors",
+            },
+            notes="Zero-training audio subspace rescue (153.4 MB) + BF16 token_refiner/video_out donor restore.",
+        ),
+        OptimizationProposal(
+            proposal_id="PROP-01-R1-W4A8-G128",
+            round_priority="R1",
+            title="Pre-Exported MA-W4A8 g128 + AS-SVD + Donor Restore (16GB Zero-Swap)",
+            verdict="CONDITIONAL",
+            target_tier="16gb",
+            config_patch={
+                "model.dit_checkpoint": "outputs/quantized/minimax_h3_fl2va_ma_w4a8_assvd.pt",
+                "model.quant_mode": "w4a8_fwht32_svd",
+                "model.as_svd_checkpoint": "outputs/quantized/ma_w4a8_as_svd_r16.safetensors",
+                "model.restore_protected_from_bf16": "models/Comfy-Org-MiniMax-H3/diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors",
+                "lifecycle.stage2_block_swap_blocks": 0,
+                "acceleration.attention_backend": "veda_modality_aware",
+                "acceleration.cache_mode": "dual_spectrum",
+            },
+            notes="Explicitly updates dit_checkpoint to exported MA-W4A8-g128+AS-SVD (no silent w6a8 PTQ skip).",
+        ),
         OptimizationProposal(
             proposal_id="PROP-04-R1-VEDA-SAGE",
             round_priority="R1",
-            title="AP-VEDA-Sage + Dual-Spectrum + MA-INT8-ConvRot (24GB 20-NFE)",
+            title="AP-VEDA-Sage (flex_attention/hybrid) + Wired Dual-Spectrum (24GB 20-NFE)",
             verdict="GO",
             target_tier="24gb",
             config_patch={
@@ -64,32 +95,33 @@ def build_default_subagent_b_queue() -> list[OptimizationProposal]:
                 "acceleration.cache_mode": "dual_spectrum",
                 "model.quant_mode": "int8_convrot",
             },
-            notes="Training-free AP-VEDA-Sage + Dual-Spectrum layer-wise K/V recompute on 20-NFE.",
+            notes="Training-free AP-VEDA-Sage + wired Dual-Spectrum layer-wise K/V recompute on 20-NFE.",
         ),
         OptimizationProposal(
-            proposal_id="PROP-01-R1-W4A8-G128",
+            proposal_id="PROP-08C-R1B-TRITON-GEMM",
             round_priority="R1",
-            title="MA-W4A8 g128 + AP-VEDA-Sage + Dual-Spectrum (16GB Sim 20-NFE)",
+            title="Triton Fused W4/W6 Dequant-in-SRAM GEMM (16GB R1b Speedup)",
             verdict="CONDITIONAL",
             target_tier="16gb",
             config_patch={
-                "model.quant_mode": "w4a8_fwht32_svd",
-                "acceleration.attention_backend": "veda_modality_aware",
-                "acceleration.cache_mode": "dual_spectrum",
+                "acceleration.use_triton_w4w6_gemm": True,
             },
-            notes="g=128 / 4.5 bpw + <=5% INT8 protection + BlockSwap + Dual-Spectrum layer-wise K/V cache.",
+            notes="R1b kernel speedup after R0/R1a AS-SVD quality gate; fp8_scaled demoted out of main R1 path.",
         ),
         OptimizationProposal(
             proposal_id="PROP-06-R1-FP8-USP",
             round_priority="R1",
-            title="1+4 Ulysses CP with FP8 All-to-All (5x4090 Teacher/Fast)",
+            title="1+4 Ulysses CP with FP8 All-to-All (5x4090 Zero-Swap Quantized Demo)",
             verdict="CONDITIONAL",
             target_tier="5x4090",
             config_patch={
+                "topology.parallel_mode": "ulysses_sequence_parallel",
                 "topology.use_fp8_all_to_all": True,
+                "model.dit_checkpoint": "models/Comfy-Org-MiniMax-H3/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+                "model.quant_mode": "int8_convrot",
                 "acceleration.attention_backend": "veda_modality_aware",
             },
-            notes="Halves cross-NUMA SYS All-to-All payload (71.6 -> 35.8 GB/rank/NFE).",
+            notes="Zero-swap Ulysses SP on quantized model; BF16 Teacher uses 1+4 PP4.",
         ),
         OptimizationProposal(
             proposal_id="PROP-03-R2-TURBO-8STEP",
@@ -138,11 +170,13 @@ def build_default_subagent_b_queue() -> list[OptimizationProposal]:
             verdict="CONDITIONAL",
             target_tier="16gb",
             config_patch={
+                "model.dit_checkpoint": "outputs/quantized/minimax_h3_fl2va_ma_w4a8_qat.pt",
                 "model.quant_mode": "w4a8_fwht32_svd",
+                "model.restore_protected_from_bf16": "models/Comfy-Org-MiniMax-H3/diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors",
                 "acceleration.qat_lora_merged": True,
             },
             conditional_trigger="prior_16gb_quality_gap",
-            notes="Triggered only if R1 MA-W4A8 misses 16GB quality non-inferiority gate.",
+            notes="Triggered only if R1 MA-W4A8+AS-SVD misses 16GB quality non-inferiority gate.",
         ),
         OptimizationProposal(
             proposal_id="PROP-03-R5-DDMD-TURBO",
@@ -156,7 +190,7 @@ def build_default_subagent_b_queue() -> list[OptimizationProposal]:
                 "acceleration.custom_ddmd_lora": True,
             },
             conditional_trigger="prior_turbo_quality_gap",
-            notes="Triggered only if official R2 Turbo LoRA fails ADR/Flow5 gate.",
+            notes="Triggered only if official R2 Turbo LoRA fails Flow5/AV-sync gate.",
         ),
     ]
 
@@ -306,6 +340,16 @@ def apply_config_patch(base_cfg_dict: dict[str, Any], patch: dict[str, Any]) -> 
     steps = int(out.get("inference", {}).get("num_inference_steps", 20))
     if steps <= 4 and out.get("acceleration", {}).get("cache_mode", "none") != "none":
         out.setdefault("acceleration", {})["cache_mode"] = "none"
+    # Guard Trap 1: changing quant_mode to w4a8_* must never silently reuse an incompatible w6a8/int8 checkpoint
+    mod = out.get("model", {})
+    q_mode = str(mod.get("quant_mode", ""))
+    ckpt = str(mod.get("dit_checkpoint", "")).lower()
+    if q_mode.startswith("w4a8") and any(bad in ckpt for bad in ("_w6a8", "_int8_convrot", "_fp8_scaled")):
+        if not mod.get("force_requantize_from_bf16", False):
+            raise ValueError(
+                f"Trap 1 guard: quant_mode={q_mode!r} cannot be paired with incompatible Comfy checkpoint "
+                f"{mod.get('dit_checkpoint')!r}; patch `model.dit_checkpoint` to exported W4A8 artifact."
+            )
     return out
 
 
@@ -392,9 +436,15 @@ class IterateOptimizeController:
         return out_path
 
     def run_round0_baselines(self) -> None:
-        """Execute Round 0 mandatory baselines: 5x4090 BF16 Teacher, 24GB INT8-ConvRot, 16GB-Sim."""
-        # 1. Multi-GPU Pruned BF16 Teacher first (serves as paired reference)
-        teacher_dict = DeployProfileConfig.from_yaml(self.base_profiles["5x4090"]).to_dict()
+        """Execute Round 0 mandatory baselines: 1+4 PP4 BF16 Teacher, 24GB INT8-ConvRot, 16GB-Sim."""
+        # 1. Multi-GPU 1+4 Zero-Swap Pipelined PP4 Pruned BF16 Teacher (PROP-09)
+        pp4_profile = self.project_root / "configs/deploy/multi_5x4090_pp4_bf16.yaml"
+        teacher_src = pp4_profile if pp4_profile.exists() else self.base_profiles["5x4090"]
+        teacher_dict = DeployProfileConfig.from_yaml(teacher_src).to_dict()
+        topo = teacher_dict.setdefault("topology", {})
+        topo["parallel_mode"] = "pipeline_4gpu"
+        topo["dit_pp_gpus"] = topo.get("dit_pp_gpus") or topo.get("dit_usp_gpus") or [1, 2, 3, 4]
+        topo["pipeline_microbatch_size"] = int(topo.get("pipeline_microbatch_size", 4))
         teacher_cfg_path = self._write_dynamic_config("round0_5x4090_teacher", teacher_dict)
         teacher_report = self._run_benchmark(
             BenchmarkConfig(

@@ -1,12 +1,15 @@
 """Multi-GPU deployment runner for 5x RTX 4090:
-1. Heterogeneous 1+4 stage-split (GPU 0 Enc/Dual-VAE + GPU 1..4 4-way Ulysses SP w/ FP8 All-to-All)
-2. Dynamic 1+2 intra-PIX fallback when 2 GPUs are occupied by external jobs
-3. Elastic 5-GPU batch-parallel worker pool via GPUPool
+1. Heterogeneous 1+4 PP4 (`pipeline_4gpu`: GPU 0 Enc/Dual-VAE + GPU 1..4 12+13+13+12 blocks,
+   zero-swap BF16 Teacher with up to 4 pipelined prompts in flight)
+2. Heterogeneous 1+4 Ulysses SP (`ulysses_sequence_parallel`: GPU 0 Enc/VAE + GPU 1..4 FP8 All-to-All)
+3. Dynamic 1+2 intra-PIX fallback (`1plus2_pix` / `1plus2_pp2`) when 2 GPUs are occupied
+4. Elastic 5-GPU batch-parallel worker pool via GPUPool
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import json
 import multiprocessing as mp
@@ -19,12 +22,26 @@ from minimax_h3_foundry.deploy.single_gpu_runner import (
     DeployProfileConfig,
     SingleGPURunner,
 )
+from minimax_h3_foundry.quant.ptq_engine import active_token_tags_context
 from minimax_h3_foundry.models.lifecycle_pipeline import (
+    ConditioningBundle,
+    LatentPair,
     LifecycleConfig,
     LifecyclePipeline,
+    MINIMAX_H3_AUDIO_CHANNELS,
+    MINIMAX_H3_AUDIO_TAG,
+    MINIMAX_H3_TEXT_TAG,
+    MINIMAX_H3_VIDEO_TAG,
+    _mux_av_mp4,
+    _write_audio_wav,
+    _write_video_mp4,
     align_num_frames,
     audio_latent_num_frames,
+    build_packed_sequence_layout,
+    compute_shifted_sigmas,
+    release_stage_memory,
     resolve_canvas_size,
+    video_latent_num_frames,
 )
 from minimax_h3_foundry.utils.env_guard import DEFAULT_PROJECT_ROOT, enforce_home_env, validate_path_under_home
 from minimax_h3_foundry.utils.gpu_pool import ContentionError, GPUPool, GPUStatus
@@ -33,25 +50,92 @@ from minimax_h3_foundry.utils.telemetry import TelemetryTracker, check_stage_rel
 try:
     import torch
     import torch.distributed as dist
+    import torch.nn as nn
 except ImportError:  # pragma: no cover
     torch = None  # type: ignore[assignment]
     dist = None  # type: ignore[assignment]
+    nn = None  # type: ignore[assignment]
 
 
 MINIMAX_H3_NUM_HEADS = 56
 MINIMAX_H3_HEAD_DIM = 128
+MINIMAX_H3_NUM_LAYERS = 50
+
+
+def compute_pp4_block_splits(num_layers: int = MINIMAX_H3_NUM_LAYERS, world_size: int = 4) -> list[tuple[int, int]]:
+    """Partition `num_layers` into balanced contiguous `[start, end)` stage slices.
+
+    For canonical `num_layers=50, world_size=4`, yields `[(0, 12), (12, 25), (25, 38), (38, 50)]`
+    (`12+13+13+12`), placing slightly lighter block counts on stage 0 (which also holds stem/refiner)
+    and stage 3 (which also holds norm_out/heads).
+    """
+    if world_size < 1:
+        raise ValueError(f"world_size must be >= 1, got {world_size}")
+    if num_layers < world_size:
+        raise ValueError(f"num_layers={num_layers} < world_size={world_size}")
+    if num_layers == 50 and world_size == 4:
+        return [(0, 12), (12, 25), (25, 38), (38, 50)]
+
+    base = num_layers // world_size
+    rem = num_layers % world_size
+    counts = [base] * world_size
+    # Assign remainder blocks to interior stages first (leaving endpoints slightly lighter)
+    interior = list(range(1, world_size - 1)) + [0, world_size - 1]
+    for i in range(rem):
+        counts[interior[i % len(interior)]] += 1
+
+    splits: list[tuple[int, int]] = []
+    cur = 0
+    for c in counts:
+        splits.append((cur, cur + c))
+        cur += c
+    return splits
+
+
+def propagate_adaln_timestep(
+    blocks: Sequence[Any],
+    timestep: Any,
+    norm_out: Any = None,
+) -> None:
+    """Explicitly propagate 1D `timestep` into Comfy-Org `AdalnTableModulation` & `norm_out` for PP4 stages.
+
+    In PP4, intermediate GPU workers invoke `blocks[start:end]` directly without running
+    `MiniMaxH3Transformer3DModel.forward()`, so the top-level `forward_pre_hook` does not fire.
+    This helper guarantees `ap._captured_timestep` and `norm_out._captured_timestep` stay valid.
+    """
+    if torch is None:
+        return
+    ts_f32 = timestep.detach().to(torch.float32)
+    for blk in blocks:
+        ap = getattr(blk, "adaln_proj", None)
+        if ap is not None and hasattr(ap, "_captured_timestep"):
+            ap._captured_timestep = ts_f32.to(device=ap.table.device if hasattr(ap, "table") else ts_f32.device)
+    if norm_out is not None and hasattr(norm_out, "_captured_timestep"):
+        dev = norm_out.table.device if getattr(norm_out, "table", None) is not None else ts_f32.device
+        norm_out._captured_timestep = ts_f32.to(device=dev)
+
+
+def clear_adaln_timestep(blocks: Sequence[Any], norm_out: Any = None) -> None:
+    """Clear `_captured_timestep` references after executing a PP4 stage slice."""
+    for blk in blocks:
+        ap = getattr(blk, "adaln_proj", None)
+        if ap is not None and hasattr(ap, "_captured_timestep"):
+            ap._captured_timestep = None
+    if norm_out is not None and hasattr(norm_out, "_captured_timestep"):
+        norm_out._captured_timestep = None
 
 
 @dataclass
 class MultiGPUPlacementPlan:
     """Resolved execution topology after live GPUPool & PCIe/NUMA checks."""
 
-    mode: str  # "1plus4_usp" | "1plus2_pix" | "batch_pool" | "single_gpu_fallback"
+    mode: str  # "1plus4_pp4" | "1plus2_pp2" | "1plus4_usp" | "1plus2_pix" | "batch_pool" | "single_gpu_fallback"
     encoder_vae_gpu: int
     dit_gpus: list[int]
     heads_per_rank: int
     use_fp8_all_to_all: bool
     interconnect_summary: str
+    block_splits: list[tuple[int, int]] | None = None
     diagnostics: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -63,13 +147,15 @@ def select_heterogeneous_placement(
     topo: dict[tuple[int, int], str] | None = None,
     *,
     num_heads: int = MINIMAX_H3_NUM_HEADS,
+    num_layers: int = MINIMAX_H3_NUM_LAYERS,
+    parallel_mode: str = "ulysses_sequence_parallel",
     require_idle: bool = True,
     min_free_mib: float = 18000.0,
     prefer_fp8_all_to_all: bool = True,
     allow_1plus2_pix_fallback: bool = True,
     allow_single_gpu_fallback: bool = False,
 ) -> MultiGPUPlacementPlan:
-    """Choose 1+4 Ulysses SP, 1+2 intra-PIX fallback, or raise ContentionError."""
+    """Choose 1+4 PP4, 1+4 Ulysses SP, 1+2 intra-PIX fallback, or raise ContentionError."""
     eligible = [
         s
         for s in statuses
@@ -77,6 +163,49 @@ def select_heterogeneous_placement(
     ]
     eligible_ids = [s.index for s in eligible]
     diag = "\n".join(s.diagnostic_line() for s in statuses)
+    is_pp = parallel_mode == "pipeline_4gpu"
+
+    if is_pp:
+        if len(eligible_ids) >= 5:
+            enc_gpu = 0 if 0 in eligible_ids else eligible_ids[0]
+            dit_gpus = [g for g in eligible_ids if g != enc_gpu][:4]
+            splits = compute_pp4_block_splits(num_layers=num_layers, world_size=4)
+            return MultiGPUPlacementPlan(
+                mode="1plus4_pp4",
+                encoder_vae_gpu=enc_gpu,
+                dit_gpus=dit_gpus,
+                heads_per_rank=num_heads,
+                use_fp8_all_to_all=False,
+                interconnect_summary=f"1+4 zero-swap PP4 (splits={splits}, GPUs={dit_gpus})",
+                block_splits=splits,
+                diagnostics=diag,
+            )
+        if allow_1plus2_pix_fallback and len(eligible_ids) >= 3:
+            topo_map = topo or {}
+            candidates = [
+                (a, b)
+                for i, a in enumerate(eligible_ids)
+                for b in eligible_ids[i + 1 :]
+                if topo_map.get((a, b)) == "PIX" or topo_map.get((b, a)) == "PIX"
+            ]
+            if candidates:
+                non_zero = [p for p in candidates if 0 not in p]
+                pix_pair = non_zero[0] if non_zero else candidates[0]
+            else:
+                pix_pair = (eligible_ids[-2], eligible_ids[-1])
+            remaining = [g for g in eligible_ids if g not in pix_pair]
+            enc_gpu = 0 if 0 in remaining else remaining[0]
+            splits = compute_pp4_block_splits(num_layers=num_layers, world_size=2)
+            return MultiGPUPlacementPlan(
+                mode="1plus2_pp2",
+                encoder_vae_gpu=enc_gpu,
+                dit_gpus=list(pix_pair),
+                heads_per_rank=num_heads,
+                use_fp8_all_to_all=False,
+                interconnect_summary=f"1+2 intra-PIX PP2 (splits={splits}, pair={pix_pair}, Enc={enc_gpu})",
+                block_splits=splits,
+                diagnostics=diag,
+            )
 
     if len(eligible_ids) >= 5 and num_heads % 4 == 0:
         enc_gpu = 0 if 0 in eligible_ids else eligible_ids[0]
@@ -95,8 +224,8 @@ def select_heterogeneous_placement(
 
     if allow_1plus2_pix_fallback and len(eligible_ids) >= 3 and num_heads % 2 == 0:
         topo_map = topo or {}
-        pix_pair: tuple[int, int] | None = None
-        candidates: list[tuple[int, int]] = []
+        pix_pair = None
+        candidates = []
         for i, a in enumerate(eligible_ids):
             for b in eligible_ids[i + 1 :]:
                 if topo_map.get((a, b)) == "PIX" or topo_map.get((b, a)) == "PIX":
@@ -132,7 +261,8 @@ def select_heterogeneous_placement(
 
     raise ContentionError(
         f"Insufficient eligible GPUs for multi-GPU placement "
-        f"(eligible={eligible_ids}, min_free_mib={min_free_mib:.0f}, require_idle={require_idle}):\n{diag}"
+        f"(eligible={eligible_ids}, parallel_mode={parallel_mode}, min_free_mib={min_free_mib:.0f}, "
+        f"require_idle={require_idle}):\n{diag}"
     )
 
 
@@ -269,6 +399,224 @@ def ulysses_all_to_all_head_to_seq(
     return recv_t.permute(1, 2, 0, 3, 4).reshape(b, s_local, world_size * h_local, d).contiguous()
 
 
+def _param_dtype(mod: Any, fallback: Any = None) -> Any:
+    for p in mod.parameters():
+        return p.dtype
+    for b in mod.buffers():
+        return b.dtype
+    return fallback if fallback is not None else torch.float32
+
+
+@dataclass
+class PP4StageShard:
+    """Zero-replication shard of MiniMaxH3Transformer3DModel for PP4 stage `rank`."""
+
+    rank: int
+    world_size: int
+    block_start: int
+    block_end: int
+    blocks: Any
+    # Stem modules (rank == 0 only)
+    rope: Any = None
+    proj_in: Any = None
+    audio_proj_in: Any = None
+    context_embedder: Any = None
+    token_refiner: Any = None
+    time_proj: Any = None
+    time_embedder: Any = None
+    # Tail modules (rank == world_size - 1 only)
+    norm_out: Any = None
+    proj_out: Any = None
+    audio_proj_out: Any = None
+
+
+def partition_transformer_for_pp(
+    transformer: Any,
+    rank: int,
+    world_size: int,
+    *,
+    device: Any = None,
+) -> PP4StageShard:
+    """Slice `transformer` into disjoint PP4 stage modules with zero weight replication."""
+    all_blocks = list(getattr(transformer, "transformer_blocks", []))
+    splits = compute_pp4_block_splits(len(all_blocks), world_size)
+    start, end = splits[rank]
+    local_blocks = nn.ModuleList(all_blocks[start:end])
+    if device is not None:
+        local_blocks.to(device)
+
+    shard = PP4StageShard(
+        rank=rank,
+        world_size=world_size,
+        block_start=start,
+        block_end=end,
+        blocks=local_blocks,
+    )
+    if rank == 0:
+        for attr in (
+            "rope",
+            "proj_in",
+            "audio_proj_in",
+            "context_embedder",
+            "token_refiner",
+            "time_proj",
+            "time_embedder",
+        ):
+            sub = getattr(transformer, attr, None)
+            if sub is not None and device is not None:
+                sub.to(device)
+            setattr(shard, attr, sub)
+    if rank == world_size - 1:
+        for attr in ("norm_out", "proj_out", "audio_proj_out"):
+            sub = getattr(transformer, attr, None)
+            if sub is not None and device is not None:
+                sub.to(device)
+            setattr(shard, attr, sub)
+
+    # Free non-owned transformer blocks on this rank immediately
+    for idx, blk in enumerate(all_blocks):
+        if not (start <= idx < end):
+            all_blocks[idx] = None  # type: ignore[call-overload]
+    return shard
+
+
+def pp4_run_stem(
+    shard: PP4StageShard,
+    *,
+    hidden_states: Any,
+    audio_hidden_states: Any,
+    encoder_hidden_states: Any,
+    timestep: Any,
+    timestep_indices: Any,
+    token_tags: Any,
+    position_ids: Any,
+    video_indices: Any,
+    audio_indices: Any,
+    text_indices: Any,
+) -> tuple[Any, Any, Any, tuple[Any, Any]]:
+    """Execute PP4 rank-0 stem -> `(packed_hidden_states, temb, adaln_indices, rotary_emb)`."""
+    seq_len = int(position_ids.shape[0])
+    rotary_emb = shard.rope(position_ids)
+    video_embeds = shard.proj_in(hidden_states.to(_param_dtype(shard.proj_in, hidden_states.dtype)))
+    audio_embeds = shard.audio_proj_in(audio_hidden_states.to(_param_dtype(shard.audio_proj_in, audio_hidden_states.dtype)))
+    text_embeds = shard.context_embedder(
+        encoder_hidden_states.to(_param_dtype(shard.context_embedder, encoder_hidden_states.dtype))
+    )
+    text_embeds = shard.token_refiner(text_embeds)
+
+    packed = text_embeds.new_zeros((text_embeds.shape[0], seq_len, text_embeds.shape[-1]))
+    packed = packed.index_copy(1, text_indices, text_embeds)
+    packed = packed.index_copy(1, video_indices, video_embeds.to(text_embeds.dtype))
+    packed = packed.index_copy(1, audio_indices, audio_embeds.to(text_embeds.dtype))
+
+    temb_in = shard.time_proj(timestep)
+    # If TimestepPassthrough is active, capture_timestep ensures temb == timestep (FP32)
+    if hasattr(shard.time_embedder, "capture_timestep"):
+        shard.time_embedder.capture_timestep(timestep)
+    temb = shard.time_embedder(temb_in.to(_param_dtype(shard.time_embedder, torch.float32)))
+    adaln_indices = timestep_indices * 3 + token_tags
+    return packed, temb, adaln_indices, rotary_emb
+
+
+def pp4_run_local_blocks(
+    shard: PP4StageShard,
+    *,
+    hidden_states: Any,
+    temb: Any,
+    adaln_indices: Any,
+    rotary_emb: tuple[Any, Any],
+    timestep: Any,
+    token_tags: Any = None,
+) -> Any:
+    """Run stage-local `transformer_blocks[start:end]` with explicit AdaLN timestep & token_tags contexts."""
+    propagate_adaln_timestep(shard.blocks, timestep)
+    ctx = active_token_tags_context(token_tags) if token_tags is not None else contextlib.nullcontext()
+    try:
+        with ctx:
+            h = hidden_states
+            for blk in shard.blocks:
+                h = blk(h, temb, adaln_indices, rotary_emb)
+            return h
+    finally:
+        clear_adaln_timestep(shard.blocks)
+
+
+def pp4_run_tail(
+    shard: PP4StageShard,
+    *,
+    hidden_states: Any,
+    temb: Any,
+    timestep_indices: Any,
+    timestep: Any,
+    video_indices: Any,
+    audio_indices: Any,
+    token_tags: Any = None,
+) -> tuple[Any, Any]:
+    """Run PP4 final stage `norm_out + proj_out + audio_proj_out` with explicit timestep & token_tags contexts."""
+    propagate_adaln_timestep((), timestep, norm_out=shard.norm_out)
+    ctx = active_token_tags_context(token_tags) if token_tags is not None else contextlib.nullcontext()
+    try:
+        with ctx:
+            h_out = shard.norm_out(hidden_states, temb, timestep_indices).to(
+                _param_dtype(shard.proj_out, hidden_states.dtype)
+            )
+            v_out = shard.proj_out(h_out).index_select(1, video_indices)
+            a_out = shard.audio_proj_out(h_out).index_select(1, audio_indices)
+            return v_out, a_out
+    finally:
+        clear_adaln_timestep((), norm_out=shard.norm_out)
+
+
+def run_pp4_single_step_local(
+    shards: Sequence[PP4StageShard],
+    *,
+    hidden_states: Any,
+    audio_hidden_states: Any,
+    encoder_hidden_states: Any,
+    timestep: Any,
+    timestep_indices: Any,
+    token_tags: Any,
+    position_ids: Any,
+    video_indices: Any,
+    audio_indices: Any,
+    text_indices: Any,
+) -> tuple[Any, Any]:
+    """Execute one 1-NFE forward pass sequentially across PP4 stage shards (for CPU/single-process parity checks)."""
+    h, temb, adaln_idx, rotary_emb = pp4_run_stem(
+        shards[0],
+        hidden_states=hidden_states,
+        audio_hidden_states=audio_hidden_states,
+        encoder_hidden_states=encoder_hidden_states,
+        timestep=timestep,
+        timestep_indices=timestep_indices,
+        token_tags=token_tags,
+        position_ids=position_ids,
+        video_indices=video_indices,
+        audio_indices=audio_indices,
+        text_indices=text_indices,
+    )
+    for sh in shards:
+        h = pp4_run_local_blocks(
+            sh,
+            hidden_states=h,
+            temb=temb,
+            adaln_indices=adaln_idx,
+            rotary_emb=rotary_emb,
+            timestep=timestep,
+            token_tags=token_tags,
+        )
+    return pp4_run_tail(
+        shards[-1],
+        hidden_states=h,
+        temb=temb,
+        timestep_indices=timestep_indices,
+        timestep=timestep,
+        video_indices=video_indices,
+        audio_indices=audio_indices,
+        token_tags=token_tags,
+    )
+
+
 def _find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -289,13 +637,484 @@ def _batch_worker_entry(gpu_id: int, shard: list[dict[str, Any]]) -> list[dict[s
             seed=int(item.get("seed", 42)),
             num_frames=item.get("num_frames"),
             output_dir=item.get("output_dir"),
-            # Pool already locked/allocated GPUs centrally; NEVER skip 16GB mem_fraction guard!
             skip_pool_lock=bool(item.get("skip_pool_lock", True)),
             skip_mem_guard=bool(item.get("skip_mem_guard", False)),
             dry_run=bool(item.get("dry_run", False)),
         )
         results.append(res.to_dict())
     return results
+
+
+def _pp4_rank_worker(
+    rank: int,
+    world_size: int,
+    master_port: int,
+    placement_dict: dict[str, Any],
+    profile_dict: dict[str, Any],
+    batch_jobs: list[dict[str, Any]],
+    project_root_str: str,
+    output_dir_str: str,
+    result_queue: Any,
+) -> None:
+    """Top-level picklable PP4 rank worker (zero weight replication, up to 4 prompts pipelined)."""
+    enforce_home_env(project_root=project_root_str)
+    dit_gpus: list[int] = list(placement_dict["dit_gpus"])
+    enc_gpu: int = int(placement_dict["encoder_vae_gpu"])
+    local_gpu = dit_gpus[rank]
+    use_cuda = bool(torch is not None and torch.cuda.is_available())
+    if use_cuda:
+        torch.cuda.set_device(local_gpu)
+
+    dist.init_process_group(
+        backend="nccl" if use_cuda else "gloo",
+        init_method=f"tcp://127.0.0.1:{master_port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        cfg = DeployProfileConfig(**profile_dict)
+        out_root = Path(output_dir_str)
+        all_devs = sorted(set([enc_gpu] + dit_gpus))
+        tracker = TelemetryTracker(device_indices=all_devs)
+        tracker.begin_run()
+
+        # 1. Stage 1 on GPU 0 (enc_gpu): load text encoder ONCE, encode all M prompts, then unload ONCE
+        cond_list_payload: list[Any] = [None]
+        if rank == 0:
+            enc_dev = f"cuda:{enc_gpu}" if use_cuda else "cpu"
+            pipe_enc = LifecyclePipeline.from_profile_dict(
+                profile_dict,
+                project_root=project_root_str,
+                device=enc_dev,
+                allow_synthetic_fallback=False,
+                output_dir=out_root,
+            )
+            encoded_items: list[dict[str, Any]] = []
+            with tracker.track_stage(1):
+                orig_offload = pipe_enc.config.stage1_offload_text_encoder
+                pipe_enc.config.stage1_offload_text_encoder = False
+                encode_fn = None
+                try:
+                    ckpt = pipe_enc._resolve_model_path(cfg.model.get("text_encoder_checkpoint"))
+                    if ckpt is not None and ckpt.exists():
+                        from minimax_h3_foundry.models.text_encoder_adapter import Qwen3VLAdapterLoader
+
+                        cfg_dir = pipe_enc._resolve_model_path(
+                            cfg.model.get("text_encoder_config_dir") or "models/MiniMax-H3/text_encoder"
+                        )
+                        tok_dir = pipe_enc._resolve_model_path(
+                            cfg.model.get("tokenizer_dir") or "models/MiniMax-H3/tokenizer"
+                        )
+                        proc_dir = pipe_enc._resolve_model_path(
+                            cfg.model.get("processor_dir") or "models/MiniMax-H3/processor"
+                        )
+                        encode_fn = Qwen3VLAdapterLoader().build_encode_fn(
+                            checkpoint_path=ckpt,
+                            config_path=cfg_dir,
+                            tokenizer_dir=tok_dir,
+                            processor_dir=proc_dir,
+                            device=enc_dev,
+                            torch_dtype=torch.bfloat16,
+                            lazy_load=False,
+                        )
+                        pipe_enc.components["text_encoder_fn"] = encode_fn
+                    for job in batch_jobs:
+                        cb = pipe_enc.encode_conditions(prompt=job["prompt"], backend_cfg=cfg.model)
+                        encoded_items.append({
+                            "prompt_embeds": cb.prompt_embeds.cpu(),
+                            "text_token_tags": cb.text_token_tags.cpu(),
+                        })
+                finally:
+                    pipe_enc.config.stage1_offload_text_encoder = orig_offload
+                    del encode_fn
+                    release_stage_memory(
+                        pipe_enc.components,
+                        ("text_encoder", "text_encoder_fn", "processor", "tokenizer"),
+                        device=enc_dev,
+                    )
+            cond_list_payload[0] = encoded_items
+            del pipe_enc
+            gc.collect()
+            if use_cuda:
+                torch.cuda.empty_cache()
+
+        dist.broadcast_object_list(cond_list_payload, src=0)
+        encoded_items = cond_list_payload[0]
+
+        # 2. Load full transformer on CPU once, then immediately shard ONLY local blocks onto `local_gpu`
+        local_dev = torch.device(f"cuda:{local_gpu}" if use_cuda else "cpu")
+        pipe_loader = LifecyclePipeline.from_profile_dict(
+            profile_dict,
+            project_root=project_root_str,
+            device="cpu",
+            allow_synthetic_fallback=False,
+            output_dir=out_root,
+        )
+        cpu_model = pipe_loader._load_transformer_from_cfg(cfg.model)
+        shard = partition_transformer_for_pp(cpu_model, rank=rank, world_size=world_size, device=local_dev)
+        del cpu_model, pipe_loader
+        gc.collect()
+
+        # 3. Prepare M microbatch latent trajectories on rank 0
+        m_batch = len(batch_jobs)
+        mb_states: list[dict[str, Any]] = []
+        steps = int(batch_jobs[0]["steps"])
+        fps = int(batch_jobs[0]["fps"])
+        v_shift = float(cfg.inference.get("video_shift", 12.0))
+        a_shift = float(cfg.inference.get("audio_shift", 3.0))
+        vid_sigmas, vid_timesteps = compute_shifted_sigmas(steps, v_shift)
+        aud_sigmas, aud_timesteps = compute_shifted_sigmas(steps, a_shift)
+
+        if rank == 0:
+            for m, job in enumerate(batch_jobs):
+                aligned_f = int(job["aligned_num_frames"])
+                height = int(job["height"])
+                width = int(job["width"])
+                n_vid_lat = video_latent_num_frames(aligned_f)
+                n_aud_lat = audio_latent_num_frames(aligned_f, fps, int(cfg.inference.get("audio_latents_per_second", 40)))
+                lh, lw = height // 16, width // 16
+                patch_t, patch_h, patch_w = (1, 2, 2)
+                n_aud_rows = n_aud_lat * MINIMAX_H3_AUDIO_CHANNELS
+                n_vid_rows = n_vid_lat * (lh // patch_h) * (lw // patch_w)
+                layout = build_packed_sequence_layout(
+                    encoded_items[m]["text_token_tags"],
+                    num_latent_frames=n_vid_lat,
+                    latent_height=lh,
+                    latent_width=lw,
+                    num_audio_latents=n_aud_lat,
+                    device=local_dev,
+                )
+                txt_idx = layout["text_indices"]
+                aud_idx = layout["audio_indices"]
+                vid_idx = layout["video_indices"]
+                tags = layout["token_tags"]
+                pos_ids = layout["position_ids"]
+                seq_len = int(pos_ids.shape[0])
+
+                gen = torch.Generator(device="cpu").manual_seed(int(job["seed"]))
+                v_lat = torch.randn((1, 24, n_vid_lat, lh, lw), generator=gen, dtype=torch.float32).to(local_dev)
+                a_lat = torch.randn((MINIMAX_H3_AUDIO_CHANNELS, 32, n_aud_lat), generator=gen, dtype=torch.float32).to(local_dev)
+                v_rows = (
+                    v_lat.reshape(1, 24, n_vid_lat // patch_t, patch_t, lh // patch_h, patch_h, lw // patch_w, patch_w)
+                    .permute(0, 2, 4, 6, 1, 3, 5, 7)
+                    .reshape(1, n_vid_rows, 24 * patch_t * patch_h * patch_w)
+                )
+                a_rows = a_lat.permute(0, 2, 1).reshape(1, n_aud_rows, 32)
+                mb_states.append({
+                    "v_rows": v_rows,
+                    "a_rows": a_rows,
+                    "prompt_embeds": encoded_items[m]["prompt_embeds"].to(local_dev),
+                    "txt_idx": txt_idx,
+                    "aud_idx": aud_idx,
+                    "vid_idx": vid_idx,
+                    "tags": tags,
+                    "pos_ids": pos_ids,
+                    "seq_len": seq_len,
+                    "n_vid_lat": n_vid_lat,
+                    "n_aud_lat": n_aud_lat,
+                    "lh": lh,
+                    "lw": lw,
+                    "height": height,
+                    "width": width,
+                    "aligned_f": aligned_f,
+                })
+
+        # Broadcast static per-microbatch index tensors once before denoising loop
+        static_meta: list[Any] = [None]
+        if rank == 0:
+            static_meta[0] = [
+                {
+                    "seq_len": mb["seq_len"],
+                    "aud_idx": mb["aud_idx"].cpu(),
+                    "vid_idx": mb["vid_idx"].cpu(),
+                    "tags": mb["tags"].cpu(),
+                }
+                for mb in mb_states
+            ]
+        dist.broadcast_object_list(static_meta, src=0)
+        static_mb = [
+            {
+                "seq_len": s["seq_len"],
+                "aud_idx": s["aud_idx"].to(local_dev),
+                "vid_idx": s["vid_idx"].to(local_dev),
+                "tags": s["tags"].to(local_dev),
+            }
+            for s in static_meta[0]
+        ]
+
+        # 4. Pipelined Stage 2 denoising across GPU 1 -> 2 -> 3 -> 4 (M microbatches in flight)
+        with tracker.track_stage(2):
+            with torch.no_grad():
+                for step_i in range(steps):
+                    t_v = float(vid_timesteps[step_i].item())
+                    t_a = float(aud_timesteps[step_i].item())
+                    dt_v = float(vid_sigmas[step_i].item() - vid_sigmas[step_i + 1].item())
+                    dt_a = float(aud_sigmas[step_i].item() - aud_sigmas[step_i + 1].item())
+
+                    if rank == 0:
+                        # Phase A: push all M microbatches into GPU 1 -> ... -> world_size-1 pipeline
+                        single_rank_preds: list[tuple[Any, Any]] = []
+                        for m in range(m_batch):
+                            sm = static_mb[m]
+                            seq_len = int(sm["seq_len"])
+                            row_t = torch.full((seq_len,), t_v, dtype=torch.float32, device=local_dev)
+                            row_t[sm["aud_idx"]] = t_a
+                            unique_t, t_idx = torch.unique(row_t, sorted=True, return_inverse=True)
+
+                            mb = mb_states[m]
+                            h, temb, adaln_idx, rotary_emb = pp4_run_stem(
+                                shard,
+                                hidden_states=mb["v_rows"],
+                                audio_hidden_states=mb["a_rows"],
+                                encoder_hidden_states=mb["prompt_embeds"],
+                                timestep=unique_t,
+                                timestep_indices=t_idx,
+                                token_tags=sm["tags"],
+                                position_ids=mb["pos_ids"],
+                                video_indices=mb["vid_idx"],
+                                audio_indices=mb["aud_idx"],
+                                text_indices=mb["txt_idx"],
+                            )
+                            h = pp4_run_local_blocks(
+                                shard,
+                                hidden_states=h,
+                                temb=temb,
+                                adaln_indices=adaln_idx,
+                                rotary_emb=rotary_emb,
+                                timestep=unique_t,
+                                token_tags=sm["tags"],
+                            )
+                            if world_size > 1:
+                                b_sz, s_len, d_hid = h.shape
+                                n_t = int(temb.shape[0])
+                                t_dim = int(temb.shape[1]) if temb.ndim == 2 else 0
+                                r_dim = int(rotary_emb[0].shape[-1])
+                                r_ndim = int(rotary_emb[0].ndim)
+                                shape_buf = torch.tensor(
+                                    [b_sz, s_len, d_hid, n_t, t_dim, r_dim, r_ndim],
+                                    dtype=torch.long,
+                                    device=local_dev,
+                                )
+                                dist.send(shape_buf, dst=1)
+                                dist.send(h.to(torch.bfloat16).contiguous(), dst=1)
+                                dist.send(temb.to(torch.float32).contiguous(), dst=1)
+                                dist.send(adaln_idx.to(torch.long).contiguous(), dst=1)
+                                dist.send(rotary_emb[0].to(torch.float32).contiguous(), dst=1)
+                                dist.send(rotary_emb[1].to(torch.float32).contiguous(), dst=1)
+                            else:
+                                v_pred, a_pred = pp4_run_tail(
+                                    shard,
+                                    hidden_states=h,
+                                    temb=temb,
+                                    timestep_indices=t_idx,
+                                    timestep=unique_t,
+                                    video_indices=sm["vid_idx"],
+                                    audio_indices=sm["aud_idx"],
+                                    token_tags=sm["tags"],
+                                )
+                                single_rank_preds.append((v_pred, a_pred))
+
+                        # Phase B: collect all M velocity predictions from final rank & apply Euler step
+                        for m in range(m_batch):
+                            mb = mb_states[m]
+                            if world_size > 1:
+                                v_pred = torch.empty((1, int(mb["vid_idx"].numel()), 96), dtype=torch.float32, device=local_dev)
+                                a_pred = torch.empty((1, int(mb["aud_idx"].numel()), 32), dtype=torch.float32, device=local_dev)
+                                dist.recv(v_pred, src=world_size - 1)
+                                dist.recv(a_pred, src=world_size - 1)
+                            else:
+                                v_pred, a_pred = single_rank_preds[m]
+                            mb["v_rows"] = mb["v_rows"] + dt_v * v_pred.float()
+                            mb["a_rows"] = mb["a_rows"] + dt_a * a_pred.float()
+                    else:
+                        # Intermediate/final PP stages process M microbatches concurrently as they arrive
+                        out_preds: list[tuple[Any, Any]] = []
+                        for m in range(m_batch):
+                            sm = static_mb[m]
+                            seq_len = int(sm["seq_len"])
+                            row_t = torch.full((seq_len,), t_v, dtype=torch.float32, device=local_dev)
+                            row_t[sm["aud_idx"]] = t_a
+                            unique_t, t_idx = torch.unique(row_t, sorted=True, return_inverse=True)
+
+                            shape_buf = torch.empty((7,), dtype=torch.long, device=local_dev)
+                            dist.recv(shape_buf, src=rank - 1)
+                            b_sz, s_len, d_hid, n_t, t_dim, r_dim, r_ndim = [int(x) for x in shape_buf.tolist()]
+                            h = torch.empty((b_sz, s_len, d_hid), dtype=torch.bfloat16, device=local_dev)
+                            temb = torch.empty((n_t, t_dim) if t_dim > 0 else (n_t,), dtype=torch.float32, device=local_dev)
+                            adaln_idx = torch.empty((s_len,), dtype=torch.long, device=local_dev)
+                            r_shape = (s_len, 1, 1, r_dim) if r_ndim == 4 else (s_len, r_dim)
+                            cos_buf = torch.empty(r_shape, dtype=torch.float32, device=local_dev)
+                            sin_buf = torch.empty(r_shape, dtype=torch.float32, device=local_dev)
+                            dist.recv(h, src=rank - 1)
+                            dist.recv(temb, src=rank - 1)
+                            dist.recv(adaln_idx, src=rank - 1)
+                            dist.recv(cos_buf, src=rank - 1)
+                            dist.recv(sin_buf, src=rank - 1)
+                            rotary_emb = (cos_buf, sin_buf)
+
+                            h = pp4_run_local_blocks(
+                                shard,
+                                hidden_states=h,
+                                temb=temb,
+                                adaln_indices=adaln_idx,
+                                rotary_emb=rotary_emb,
+                                timestep=unique_t,
+                                token_tags=sm["tags"],
+                            )
+
+                            if rank < world_size - 1:
+                                b_sz, s_len, d_hid = h.shape
+                                n_t = int(temb.shape[0])
+                                t_dim = int(temb.shape[1]) if temb.ndim == 2 else 0
+                                r_dim = int(rotary_emb[0].shape[-1])
+                                r_ndim = int(rotary_emb[0].ndim)
+                                out_shape_buf = torch.tensor(
+                                    [b_sz, s_len, d_hid, n_t, t_dim, r_dim, r_ndim],
+                                    dtype=torch.long,
+                                    device=local_dev,
+                                )
+                                dist.send(out_shape_buf, dst=rank + 1)
+                                dist.send(h.to(torch.bfloat16).contiguous(), dst=rank + 1)
+                                dist.send(temb.to(torch.float32).contiguous(), dst=rank + 1)
+                                dist.send(adaln_idx.to(torch.long).contiguous(), dst=rank + 1)
+                                dist.send(rotary_emb[0].to(torch.float32).contiguous(), dst=rank + 1)
+                                dist.send(rotary_emb[1].to(torch.float32).contiguous(), dst=rank + 1)
+                            else:
+                                v_pred, a_pred = pp4_run_tail(
+                                    shard,
+                                    hidden_states=h,
+                                    temb=temb,
+                                    timestep_indices=t_idx,
+                                    timestep=unique_t,
+                                    video_indices=sm["vid_idx"],
+                                    audio_indices=sm["aud_idx"],
+                                    token_tags=sm["tags"],
+                                )
+                                out_preds.append((
+                                    v_pred.to(torch.float32).contiguous(),
+                                    a_pred.to(torch.float32).contiguous(),
+                                ))
+
+                        if rank == world_size - 1:
+                            # Send queued tiny velocities (~12.6 MB each) after all M arrive (acyclic, zero-deadlock)
+                            for v_pred, a_pred in out_preds:
+                                dist.send(v_pred, dst=0)
+                                dist.send(a_pred, dst=0)
+
+        del shard
+        gc.collect()
+        if use_cuda:
+            torch.cuda.empty_cache()
+            check_stage_released(local_gpu, max_allowed_allocated_mib=512.0, strict=False)
+
+        # 5. Stage 3 Dual VAE decode on GPU 0 (enc_gpu): load VAEs ONCE, decode all M, unload ONCE
+        if rank == 0:
+            enc_dev = f"cuda:{enc_gpu}" if use_cuda else "cpu"
+            pipe_vae = LifecyclePipeline.from_profile_dict(
+                profile_dict,
+                project_root=project_root_str,
+                device=enc_dev,
+                allow_synthetic_fallback=False,
+                output_dir=out_root,
+            )
+            out_results: list[dict[str, Any]] = []
+            with tracker.track_stage(3):
+                video_vae, audio_vae = pipe_vae._load_vaes_from_cfg(cfg.model)
+                try:
+                    if bool(cfg.lifecycle.get("stage3_tiled_video_vae", True)) and hasattr(video_vae, "enable_tiling"):
+                        video_vae.enable_tiling()
+                    audio_vae.to(dtype=torch.float32, device=enc_dev)
+                    v_dtype = torch.float16
+                    try:
+                        v_dtype = next(video_vae.parameters()).dtype
+                    except StopIteration:
+                        pass
+                    v_cfg = getattr(video_vae, "config", None)
+                    a_cfg = getattr(audio_vae, "config", None)
+                    out_dir_p = validate_path_under_home(out_root, allow_missing=True)
+                    out_dir_p.mkdir(parents=True, exist_ok=True)
+
+                    for m, job in enumerate(batch_jobs):
+                        mb = mb_states[m]
+                        n_vl, lh, lw = mb["n_vid_lat"], mb["lh"], mb["lw"]
+                        n_al = mb["n_aud_lat"]
+                        v_lat = (
+                            mb["v_rows"]
+                            .reshape(1, n_vl, lh // 2, lw // 2, 24, 1, 2, 2)
+                            .permute(0, 4, 1, 5, 2, 6, 3, 7)
+                            .reshape(1, 24, n_vl, lh, lw)
+                            .cpu()
+                        )
+                        a_lat = mb["a_rows"].reshape(MINIMAX_H3_AUDIO_CHANNELS, n_al, 32).permute(0, 2, 1).cpu()
+
+                        with torch.no_grad():
+                            v_in = v_lat.to(device=enc_dev, dtype=v_dtype)
+                            if v_cfg is not None and getattr(v_cfg, "latents_mean", None) is not None:
+                                l_mean = torch.tensor(v_cfg.latents_mean, device=enc_dev, dtype=v_in.dtype).view(1, -1, 1, 1, 1)
+                                l_std = torch.tensor(v_cfg.latents_std, device=enc_dev, dtype=v_in.dtype).view(1, -1, 1, 1, 1)
+                                v_in = v_in * l_std + l_mean
+                            dec = video_vae.decode(v_in, return_dict=False)[0].float()
+                            if v_cfg is not None:
+                                px_mean = torch.tensor((0.485, 0.456, 0.406), device=dec.device).view(1, -1, 1, 1, 1)
+                                px_std = torch.tensor((0.229, 0.224, 0.225), device=dec.device).view(1, -1, 1, 1, 1)
+                                dec = (dec * px_std + px_mean).clamp(0.0, 1.0)
+                            video_tensor = dec.cpu()
+
+                            a_in = a_lat.to(device=enc_dev, dtype=torch.float32)
+                            if a_cfg is not None and getattr(a_cfg, "latents_mean", None) is not None:
+                                a_mean = torch.tensor(a_cfg.latents_mean, device=enc_dev, dtype=torch.float32).view(1, -1, 1)
+                                a_std = torch.tensor(a_cfg.latents_std, device=enc_dev, dtype=torch.float32).view(1, -1, 1)
+                                a_in = a_in * a_std + a_mean
+                            aud = audio_vae.decode(a_in, return_dict=False)[0]
+                            audio_tensor = aud.float().permute(1, 0, 2).cpu()
+
+                        stem = str(job["prompt_id"])
+                        v_path = out_dir_p / f"{stem}.mp4"
+                        a_path = out_dir_p / f"{stem}.wav"
+                        m_path = out_dir_p / f"{stem}_av.mp4"
+                        _write_video_mp4(video_tensor, v_path, fps=fps)
+                        _write_audio_wav(audio_tensor, a_path, sampling_rate=32000)
+                        _mux_av_mp4(v_path, a_path, m_path)
+
+                        out_results.append({
+                            "prompt_id": job["prompt_id"],
+                            "prompt": job["prompt"],
+                            "seed": int(job["seed"]),
+                            "profile_name": cfg.profile_name,
+                            "placement": placement_dict,
+                            "video_path": str(v_path),
+                            "audio_path": str(a_path),
+                            "muxed_mp4_path": str(m_path),
+                            "aligned_num_frames": mb["aligned_f"],
+                            "audio_latent_frames": n_al,
+                            "status": "ok",
+                        })
+                finally:
+                    vae_holder = {"video_vae": video_vae, "audio_vae": audio_vae}
+                    del video_vae, audio_vae
+                    release_stage_memory(vae_holder, ("video_vae", "audio_vae"), device=enc_dev)
+            del pipe_vae
+            gc.collect()
+            if use_cuda:
+                torch.cuda.empty_cache()
+            rec = tracker.end_run(
+                height=int(batch_jobs[0]["height"]),
+                width=int(batch_jobs[0]["width"]),
+                num_frames=int(batch_jobs[0]["aligned_num_frames"]),
+                fps=fps,
+                num_inference_steps=steps,
+            )
+            rec_dict = rec.to_dict()
+            # Per-prompt amortized latency for batch of M pipelined prompts
+            if m_batch > 1 and rec_dict.get("e2e_latency_s", 0.0) > 0:
+                rec_dict["batch_e2e_latency_s"] = rec_dict["e2e_latency_s"]
+                rec_dict["e2e_latency_s"] = round(rec_dict["e2e_latency_s"] / float(m_batch), 4)
+            for item_res in out_results:
+                item_res["telemetry"] = dict(rec_dict)
+            result_queue.put(out_results)
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 def _ulysses_sp_rank_worker(
@@ -331,7 +1150,6 @@ def _ulysses_sp_rank_worker(
         tracker = TelemetryTracker(device_indices=all_devs)
         tracker.begin_run()
 
-        # Rank 0 runs Stage 1 on encoder_vae_gpu and broadcasts ConditioningBundle to SP ranks
         cond_payload: list[Any] = [None]
         if rank == 0:
             enc_dev = f"cuda:{enc_gpu}" if use_cuda else "cpu"
@@ -356,8 +1174,6 @@ def _ulysses_sp_rank_worker(
             }
         dist.broadcast_object_list(cond_payload, src=0)
 
-        from minimax_h3_foundry.models.lifecycle_pipeline import ConditioningBundle
-
         c_obj = cond_payload[0]
         cond_bundle = ConditioningBundle(
             prompt_embeds=c_obj["prompt_embeds"],
@@ -367,7 +1183,6 @@ def _ulysses_sp_rank_worker(
             metadata=c_obj["metadata"],
         )
 
-        # Stage 2 on SP rank `local_gpu`
         dit_dev = f"cuda:{local_gpu}" if use_cuda else "cpu"
         pipe_dit = LifecyclePipeline.from_profile_dict(
             profile_dict,
@@ -381,8 +1196,6 @@ def _ulysses_sp_rank_worker(
             output_dir=out_root,
         )
         gen = torch.Generator(device="cpu").manual_seed(int(job_dict["seed"]))
-        # Pruned BF16 DiT is 40.23 GB; Ulysses shards sequence/heads, so auto-enable BlockSwap
-        # when BF16 runs on 24 GB RTX 4090s unless explicitly overridden.
         q_mode = str(cfg.model.get("quant_mode", "pruned_bf16"))
         cfg_swap = int(cfg.lifecycle.get("stage2_block_swap_blocks", 0))
         eff_swap = max(cfg_swap, 26) if q_mode in ("bf16", "pruned_bf16") else cfg_swap
@@ -423,7 +1236,6 @@ def _ulysses_sp_rank_worker(
             torch.cuda.empty_cache()
             check_stage_released(local_gpu, max_allowed_allocated_mib=512.0, strict=False)
 
-        # Rank 0 runs Stage 3 Dual VAE decode on encoder_vae_gpu
         if rank == 0:
             enc_dev = f"cuda:{enc_gpu}" if use_cuda else "cpu"
             pipe_vae = LifecyclePipeline.from_profile_dict(
@@ -475,7 +1287,7 @@ def _ulysses_sp_rank_worker(
 
 
 class MultiGPURunner:
-    """5x RTX 4090 Heterogeneous (1+4 USP / 1+2 PIX) & 5-GPU Batch-Parallel Runner."""
+    """5x RTX 4090 Heterogeneous (1+4 PP4 / 1+4 USP / 1+2 PIX) & 5-GPU Batch-Parallel Runner."""
 
     def __init__(
         self,
@@ -497,10 +1309,11 @@ class MultiGPURunner:
         require_idle: bool = True,
         min_free_mib: float | None = None,
         prefer_fp8_all_to_all: bool | None = None,
+        parallel_mode: str | None = None,
         allow_1plus2_pix_fallback: bool = True,
         allow_single_gpu_fallback: bool = False,
     ) -> MultiGPUPlacementPlan:
-        """Probe GPUPool & topology to select 1+4 Ulysses SP or 1+2 intra-PIX placement."""
+        """Probe GPUPool & topology to select 1+4 PP4, 1+4 Ulysses SP, or 1+2 intra-PIX placement."""
         statuses = self.gpu_pool.probe_gpus(double_poll=True)
         if candidate_gpus is not None:
             cand = set(candidate_gpus)
@@ -512,16 +1325,146 @@ class MultiGPURunner:
             if prefer_fp8_all_to_all is not None
             else bool(self.profile.topology.get("use_fp8_all_to_all", True))
         )
+        mode = parallel_mode or str(self.profile.topology.get("parallel_mode", "ulysses_sequence_parallel"))
         return select_heterogeneous_placement(
             statuses,
             topo,
             num_heads=MINIMAX_H3_NUM_HEADS,
+            num_layers=MINIMAX_H3_NUM_LAYERS,
+            parallel_mode=mode,
             require_idle=require_idle,
             min_free_mib=req_free,
             prefer_fp8_all_to_all=use_fp8,
             allow_1plus2_pix_fallback=allow_1plus2_pix_fallback,
             allow_single_gpu_fallback=allow_single_gpu_fallback,
         )
+
+    def run_pp4_batch_pipelined(
+        self,
+        prompts: Sequence[dict[str, Any]],
+        *,
+        output_dir: Path | str | None = None,
+        candidate_gpus: Sequence[int] | None = None,
+        microbatch_size: int = 4,
+        dry_run: bool = False,
+        skip_guards: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Execute pipelined 1+4 PP4 (GPU 0 Enc/VAE + GPU 1..4 12+13+13+12) up to 4 prompts in flight."""
+        if not prompts:
+            return []
+        out_root = validate_path_under_home(
+            Path(output_dir) if output_dir is not None else self.project_root / "outputs" / "deploy" / self.profile.profile_name
+        )
+        out_root.mkdir(parents=True, exist_ok=True)
+
+        if dry_run and skip_guards:
+            splits = compute_pp4_block_splits(MINIMAX_H3_NUM_LAYERS, 4)
+            placement = MultiGPUPlacementPlan(
+                mode="1plus4_pp4",
+                encoder_vae_gpu=0,
+                dit_gpus=[1, 2, 3, 4],
+                heads_per_rank=MINIMAX_H3_NUM_HEADS,
+                use_fp8_all_to_all=False,
+                interconnect_summary=f"dry-run 1+4 PP4 (splits={splits})",
+                block_splits=splits,
+            )
+        else:
+            placement = self.plan_heterogeneous(
+                candidate_gpus=candidate_gpus,
+                require_idle=not skip_guards,
+                parallel_mode="pipeline_4gpu",
+            )
+
+        fps = int(self.profile.inference.get("fps", 24))
+        short_edge = int(self.profile.inference.get("short_edge", 768))
+        max_pixels = int(self.profile.inference.get("max_pixels", 768 * 1344))
+        canvas_mult = int(self.profile.inference.get("canvas_multiple", 32))
+        height, width = resolve_canvas_size(16, 9, canvas_mult, short_edge, max_pixels)
+        steps = int(self.profile.inference.get("num_inference_steps", 20))
+
+        jobs: list[dict[str, Any]] = []
+        for i, p in enumerate(prompts):
+            req_f = int(p.get("num_frames") or self.profile.inference.get("num_frames", 124))
+            aligned_f = align_num_frames(req_f, 17, 5)
+            aud_lat_f = audio_latent_num_frames(
+                aligned_f,
+                fps=fps,
+                latents_per_second=int(self.profile.inference.get("audio_latents_per_second", 40)),
+            )
+            jobs.append({
+                "prompt_id": str(p.get("id", f"pp4_{i:03d}")),
+                "prompt": str(p["prompt"]),
+                "seed": int(p.get("seed", 42 + i)),
+                "aligned_num_frames": aligned_f,
+                "audio_latent_frames": aud_lat_f,
+                "height": height,
+                "width": width,
+                "fps": fps,
+                "steps": steps,
+            })
+
+        if dry_run:
+            all_devs = sorted(set([placement.encoder_vae_gpu] + placement.dit_gpus))
+            results: list[dict[str, Any]] = []
+            for j in jobs:
+                tracker = TelemetryTracker(device_indices=all_devs)
+                tracker.begin_run()
+                with tracker.track_stage(1):
+                    pass
+                with tracker.track_stage(2):
+                    pass
+                with tracker.track_stage(3):
+                    pass
+                rec = tracker.end_run(
+                    height=j["height"],
+                    width=j["width"],
+                    num_frames=j["aligned_num_frames"],
+                    fps=j["fps"],
+                    num_inference_steps=j["steps"],
+                )
+                results.append({
+                    "prompt_id": j["prompt_id"],
+                    "prompt": j["prompt"],
+                    "seed": j["seed"],
+                    "profile_name": self.profile.profile_name,
+                    "placement": placement.to_dict(),
+                    "aligned_num_frames": j["aligned_num_frames"],
+                    "audio_latent_frames": j["audio_latent_frames"],
+                    "telemetry": rec.to_dict(),
+                    "status": "dry_run",
+                })
+            return results
+
+        if torch is None:
+            raise RuntimeError("PyTorch is required for non-dry-run PP4 execution.")
+        probe_runner = SingleGPURunner(self.profile, device_index=placement.encoder_vae_gpu, project_root=self.project_root)
+        probe_runner._validate_required_weights_exist()
+
+        mb_sz = max(1, int(microbatch_size))
+        world_size = len(placement.dit_gpus)
+        ctx = mp.get_context("spawn")
+        all_results: list[dict[str, Any]] = []
+        for s_idx in range(0, len(jobs), mb_sz):
+            batch_jobs = jobs[s_idx : s_idx + mb_sz]
+            master_port = _find_free_port()
+            result_queue = ctx.Queue()
+            torch.multiprocessing.spawn(
+                _pp4_rank_worker,
+                args=(
+                    world_size,
+                    master_port,
+                    placement.to_dict(),
+                    self.profile.to_dict(),
+                    batch_jobs,
+                    str(self.project_root),
+                    str(out_root),
+                    result_queue,
+                ),
+                nprocs=world_size,
+                join=True,
+            )
+            all_results.extend(result_queue.get(timeout=60))
+        return all_results
 
     def run_heterogeneous_prompt(
         self,
@@ -536,7 +1479,19 @@ class MultiGPURunner:
         dry_run: bool = False,
         skip_guards: bool = False,
     ) -> dict[str, Any]:
-        """Run 1+4 (GPU 0 Enc/VAE + GPU 1..4 Ulysses SP) or 1+2 PIX fallback."""
+        """Run 1+4 (PP4 or Ulysses SP) or 1+2 PIX fallback for a single prompt."""
+        mode = str(self.profile.topology.get("parallel_mode", "ulysses_sequence_parallel"))
+        if mode == "pipeline_4gpu":
+            res_list = self.run_pp4_batch_pipelined(
+                [{"id": prompt_id, "prompt": prompt, "seed": seed, "num_frames": num_frames}],
+                output_dir=output_dir,
+                candidate_gpus=candidate_gpus,
+                microbatch_size=1,
+                dry_run=dry_run,
+                skip_guards=skip_guards,
+            )
+            return res_list[0]
+
         out_root = validate_path_under_home(
             Path(output_dir) if output_dir is not None else self.project_root / "outputs" / "deploy" / self.profile.profile_name
         )
@@ -607,7 +1562,6 @@ class MultiGPURunner:
                 "status": "dry_run",
             }
 
-        # Fail loudly on missing model weights before spawning distributed workers
         probe_runner = SingleGPURunner(self.profile, device_index=placement.encoder_vae_gpu, project_root=self.project_root)
         probe_runner._validate_required_weights_exist()
 
@@ -668,7 +1622,6 @@ class MultiGPURunner:
                 "seed": int(p.get("seed", 42 + i)),
                 "num_frames": p.get("num_frames"),
                 "output_dir": str(out_root),
-                # Pool guards devices centrally; workers keep 16GB mem_fraction guard active!
                 "skip_pool_lock": True,
                 "skip_mem_guard": False,
                 "dry_run": dry_run,
@@ -693,7 +1646,7 @@ class MultiGPURunner:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="MiniMax-H3 5x RTX 4090 Multi-GPU Runner (1+4 Ulysses SP / 1+2 PIX / 5-GPU Batch Pool)"
+        description="MiniMax-H3 5x RTX 4090 Multi-GPU Runner (1+4 PP4 / 1+4 Ulysses SP / 1+2 PIX / 5-GPU Batch Pool)"
     )
     parser.add_argument(
         "--profile",
@@ -704,7 +1657,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--mode",
         type=str,
-        choices=["1plus4_usp", "1plus2_pix", "batch_pool"],
+        choices=["pipeline_4gpu", "1plus4_usp", "1plus2_pix", "batch_pool"],
         default="1plus4_usp",
         help="Multi-GPU execution mode",
     )
@@ -725,7 +1678,15 @@ def main(argv: list[str] | None = None) -> int:
     cfg = DeployProfileConfig.from_yaml(args.profile)
     gpus = [int(g.strip()) for g in args.gpus.split(",") if g.strip()]
     runner = MultiGPURunner(cfg)
-    if args.mode == "batch_pool":
+    if args.mode == "pipeline_4gpu":
+        res: Any = runner.run_pp4_batch_pipelined(
+            [{"id": args.prompt_id, "prompt": args.prompt, "seed": args.seed}],
+            output_dir=args.output_dir,
+            candidate_gpus=gpus,
+            dry_run=args.dry_run,
+            skip_guards=args.skip_guards,
+        )
+    elif args.mode == "batch_pool":
         res = runner.run_batch_parallel(
             [{"id": args.prompt_id, "prompt": args.prompt, "seed": args.seed}],
             profile_path=args.profile,

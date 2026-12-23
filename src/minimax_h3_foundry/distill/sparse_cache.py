@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import importlib.util
 import math
+import warnings
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Callable
 
 import torch
@@ -30,6 +32,15 @@ def has_sageattention() -> bool:
 
 def has_flash_attn() -> bool:
     return importlib.util.find_spec("flash_attn") is not None
+
+
+@lru_cache(maxsize=2)
+def _get_flex_attention_fn(*, compiled: bool) -> Any:
+    from torch.nn.attention.flex_attention import flex_attention
+
+    if compiled:
+        return torch.compile(flex_attention)
+    return flex_attention
 
 
 @dataclass
@@ -242,10 +253,10 @@ class VEDAModalityAwareAttention(nn.Module):
         value: torch.Tensor,
         token_tags: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Execute attention over `(B, H, S, D)` with dense Audio/Text & tiled block-sparse Video.
+        """Execute attention over `(B, H, S, D)` with dense Audio/Text & BlockMask `flex_attention` Video.
 
         Never materializes a global `(B, H, n_vid, s_pad)` 4D bool mask (`75+ GB` OOM):
-        processes Video query tiles in small chunks gathering only kept `K/V` blocks.
+        uses `BlockMask.from_kv_blocks(...)` + `flex_attention` (`torch.compile` on CUDA).
         """
         backend = self.config.attention_backend
         if token_tags is None or backend == "sdpa":
@@ -255,6 +266,22 @@ class VEDAModalityAwareAttention(nn.Module):
             try:
                 from sageattention import sageattn
 
+                tags_dev = token_tags.to(device=query.device, dtype=torch.long)
+                ta_mask = tags_dev != 0
+                vid_mask = tags_dev == 0
+                if bool(ta_mask.any()) and bool(vid_mask.any()):
+                    # Protect 1.25% Audio/Text rows in dense BF16/FP32 SDPA while running Video via SageAttn2
+                    out = query.new_empty(query.shape)
+                    out[:, :, ta_mask] = F.scaled_dot_product_attention(
+                        query[:, :, ta_mask].float(),
+                        key.float(),
+                        value.float(),
+                        is_causal=False,
+                    ).to(query.dtype)
+                    out[:, :, vid_mask] = sageattn(
+                        query[:, :, vid_mask], key, value, tensor_layout="HND", is_causal=False
+                    )
+                    return out
                 return sageattn(query, key, value, tensor_layout="HND", is_causal=False)
             except Exception:
                 pass
@@ -304,89 +331,98 @@ class VEDAModalityAwareAttention(nn.Module):
                 q_ta.float(), k_valid_all.float(), v_valid_all.float(), is_causal=False
             ).to(qp.dtype)
 
-        # Zone A + Zone B2: Tiled block-sparse SDPA over Video queries (zero 4D global mask!)
+        # Zone A + Zone B2: Compiled FlexAttention BlockMask over Video queries (zero q_chunk loop / zero 4D mask!)
         n_vid = vid_slice.stop - vid_slice.start
         if n_vid > 0:
+            from torch.nn.attention.flex_attention import BlockMask
+
             q_vid = qp[:, :, vid_slice]
             k_vid = kp[:, :, vid_slice]
             v_vid = vp[:, :, vid_slice]
             blk = self.config.block_size
             n_blk = max(1, (n_vid + blk - 1) // blk)
             topk_idx = self.select_topk_video_blocks(q_vid, k_vid)  # (B, H, n_blk, keep_k)
-            keep_k = topk_idx.shape[-1]
 
             pad_vid = n_blk * blk - n_vid
             q_vp = F.pad(q_vid, (0, 0, 0, pad_vid)) if pad_vid > 0 else q_vid
             k_vp = F.pad(k_vid, (0, 0, 0, pad_vid)) if pad_vid > 0 else k_vid
             v_vp = F.pad(v_vid, (0, 0, 0, pad_vid)) if pad_vid > 0 else v_vid
 
-            q_blocks = q_vp.view(bsz, heads, n_blk, blk, head_dim)
-            k_blocks = k_vp.view(bsz, heads, n_blk, blk, head_dim)
-            v_blocks = v_vp.view(bsz, heads, n_blk, blk, head_dim)
+            ta_blk = (ta_valid_len + blk - 1) // blk if ta_valid_len > 0 else 0
+            if ta_blk > 0:
+                ta_pad = ta_blk * blk - ta_valid_len
+                k_ta_src = kp[:, :, :ta_valid_len]
+                v_ta_src = vp[:, :, :ta_valid_len]
+                k_ta_blk = F.pad(k_ta_src, (0, 0, 0, ta_pad)) if ta_pad > 0 else k_ta_src
+                v_ta_blk = F.pad(v_ta_src, (0, 0, 0, ta_pad)) if ta_pad > 0 else v_ta_src
+                k_flex = torch.cat([k_ta_blk, k_vp], dim=2).contiguous()
+                v_flex = torch.cat([v_ta_blk, v_vp], dim=2).contiguous()
+            else:
+                k_flex = k_vp.contiguous()
+                v_flex = v_vp.contiguous()
 
-            # Key validity per block (1 if real video token, 0 if trailing video padding)
-            vid_tok_valid = torch.ones((n_blk * blk,), dtype=torch.bool, device=qp.device)
-            if pad_vid > 0:
-                vid_tok_valid[n_vid:] = False
-            vid_blk_valid = vid_tok_valid.view(n_blk, blk)  # (n_blk, blk)
+            s_flex = (ta_blk + n_blk) * blk
+            valid_flex = torch.zeros((s_flex,), dtype=torch.bool, device=qp.device)
+            if ta_valid_len > 0:
+                valid_flex[:ta_valid_len] = True
+            valid_flex[ta_blk * blk : ta_blk * blk + n_vid] = True
 
-            k_ta = kp[:, :, :ta_valid_len] if ta_valid_len > 0 else None
-            v_ta = vp[:, :, :ta_valid_len] if ta_valid_len > 0 else None
+            vid_cols = topk_idx.to(torch.int32) + ta_blk
+            if ta_blk > 0:
+                ta_cols = (
+                    torch.arange(ta_blk, dtype=torch.int32, device=qp.device)
+                    .view(1, 1, 1, ta_blk)
+                    .expand(bsz, heads, n_blk, ta_blk)
+                )
+                keep_cols = torch.cat([ta_cols, vid_cols], dim=-1)
+            else:
+                keep_cols = vid_cols
+            keep_cols = keep_cols.sort(dim=-1).values
 
-            out_vid_blocks = q_blocks.new_empty(q_blocks.shape)
-            q_chunk = 4  # Bounded transient chunk (<= ~150-500 MiB even at 768p 124f!)
-            for q0 in range(0, n_blk, q_chunk):
-                q1 = min(n_blk, q0 + q_chunk)
-                qc = q1 - q0
-                idx_c = topk_idx[:, :, q0:q1, :]  # (B, H, qc, keep_k)
-                gather_idx = idx_c.unsqueeze(-1).unsqueeze(-1).expand(bsz, heads, qc, keep_k, blk, head_dim)
+            total_kv_blk = ta_blk + n_blk
+            kv_num = torch.full((bsz, heads, n_blk), keep_cols.shape[-1], dtype=torch.int32, device=qp.device)
+            kv_idx = torch.zeros((bsz, heads, n_blk, total_kv_blk), dtype=torch.int32, device=qp.device)
+            kv_idx[..., : keep_cols.shape[-1]] = keep_cols
 
-                k_sel = torch.gather(
-                    k_blocks.unsqueeze(2).expand(bsz, heads, qc, n_blk, blk, head_dim),
-                    dim=3,
-                    index=gather_idx,
-                ).reshape(bsz, heads, qc, keep_k * blk, head_dim)
-                v_sel = torch.gather(
-                    v_blocks.unsqueeze(2).expand(bsz, heads, qc, n_blk, blk, head_dim),
-                    dim=3,
-                    index=gather_idx,
-                ).reshape(bsz, heads, qc, keep_k * blk, head_dim)
+            blk_keep = torch.zeros((bsz, heads, n_blk, total_kv_blk), dtype=torch.bool, device=qp.device)
+            blk_keep.scatter_(-1, keep_cols.long(), True)
 
-                if k_ta is not None and v_ta is not None:
-                    k_tile = torch.cat(
-                        [k_ta.unsqueeze(2).expand(bsz, heads, qc, ta_valid_len, head_dim), k_sel], dim=3
-                    )
-                    v_tile = torch.cat(
-                        [v_ta.unsqueeze(2).expand(bsz, heads, qc, ta_valid_len, head_dim), v_sel], dim=3
+            def _score_mod(
+                score: torch.Tensor,
+                b: torch.Tensor,
+                h: torch.Tensor,
+                q_idx: torch.Tensor,
+                kv_idx_t: torch.Tensor,
+            ) -> torch.Tensor:
+                keep = blk_keep[b, h, q_idx // blk, kv_idx_t // blk] & valid_flex[kv_idx_t]
+                return torch.where(keep, score, float("-inf"))
+
+            block_mask = BlockMask.from_kv_blocks(
+                kv_num,
+                kv_idx,
+                BLOCK_SIZE=(blk, blk),
+                seq_lengths=(n_blk * blk, s_flex),
+            )
+            flex_fn = _get_flex_attention_fn(compiled=bool(qp.is_cuda))
+            if qp.is_cuda:
+                kernel_opts = {"BLOCK_M": blk, "BLOCK_N": blk} if blk in (64, 128) else None
+                if kernel_opts is not None:
+                    vid_out = flex_fn(
+                        q_vp,
+                        k_flex,
+                        v_flex,
+                        block_mask=block_mask,
+                        score_mod=_score_mod,
+                        kernel_options=kernel_opts,
                     )
                 else:
-                    k_tile, v_tile = k_sel, v_sel
+                    vid_out = flex_fn(q_vp, k_flex, v_flex, block_mask=block_mask, score_mod=_score_mod)
+            else:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    vid_out = flex_fn(q_vp, k_flex, v_flex, block_mask=block_mask, score_mod=_score_mod)
 
-                q_tile = q_blocks[:, :, q0:q1]  # (B, H, qc, blk, head_dim)
-                if pad_vid > 0:
-                    sel_valid = vid_blk_valid[idx_c].reshape(bsz, heads, qc, keep_k * blk)
-                    if ta_valid_len > 0:
-                        ta_val = torch.ones((bsz, heads, qc, ta_valid_len), dtype=torch.bool, device=qp.device)
-                        tile_mask = torch.cat([ta_val, sel_valid], dim=-1).unsqueeze(-2)  # (B, H, qc, 1, K_tile)
-                    else:
-                        tile_mask = sel_valid.unsqueeze(-2)
-                    tile_out = F.scaled_dot_product_attention(
-                        q_tile.reshape(bsz, heads * qc, blk, head_dim),
-                        k_tile.reshape(bsz, heads * qc, -1, head_dim),
-                        v_tile.reshape(bsz, heads * qc, -1, head_dim),
-                        attn_mask=tile_mask.reshape(bsz, heads * qc, 1, -1),
-                        is_causal=False,
-                    )
-                else:
-                    tile_out = F.scaled_dot_product_attention(
-                        q_tile.reshape(bsz, heads * qc, blk, head_dim),
-                        k_tile.reshape(bsz, heads * qc, -1, head_dim),
-                        v_tile.reshape(bsz, heads * qc, -1, head_dim),
-                        is_causal=False,
-                    )
-                out_vid_blocks[:, :, q0:q1] = tile_out.view(bsz, heads, qc, blk, head_dim)
-
-            out_packed[:, :, vid_slice] = out_vid_blocks.reshape(bsz, heads, n_blk * blk, head_dim)[:, :, :n_vid]
+            out_packed[:, :, vid_slice] = vid_out[:, :, :n_vid]
 
         out_seq = out_packed.permute(0, 2, 1, 3).reshape(bsz, s_pad, heads * head_dim)
         unpacked = unpack_modality_tile_aligned(out_seq, q_lay)

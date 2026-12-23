@@ -375,3 +375,37 @@ def test_nvfp4_high_low_nibble_unpack_and_scale_unswizzle() -> None:
     base_pattern = torch.tensor([1.0, 1.5] * (in_f // 2), dtype=torch.float32).unsqueeze(0).expand(m_rows, in_f)
     expected_scale = orig_scale.repeat_interleave(16, dim=1) * 0.5
     assert torch.allclose(w_deq, base_pattern * expected_scale, atol=1e-5)
+
+
+def test_as_svd_audio_only_residual_zero_diff_on_text_video() -> None:
+    import torch.nn.functional as F
+
+    torch.manual_seed(29)
+    lin = nn.Linear(64, 48, bias=True)
+    qlin = QuantizedLinear.from_linear(
+        lin, QuantConfig(mode="int8_convrot", rotation_block_size=32), name="blk"
+    )
+    x = torch.randn(2, 10, 64, dtype=torch.float32)
+    tags = torch.tensor([0, 0, 0, 0, 1, 1, 2, 2, 0, 2])  # 0=Video, 1=Text, 2=Audio
+    non_aud = tags != 2
+    aud = tags == 2
+
+    with torch.no_grad():
+        y_base = qlin(x, token_tags=tags)
+
+    u_a = torch.randn(48, 16, dtype=torch.bfloat16) * 0.25
+    v_a = torch.randn(16, 64, dtype=torch.bfloat16) * 0.25
+    qlin.set_audio_subspace_residual(u_a, v_a)
+
+    with torch.no_grad():
+        y_as = qlin(x, token_tags=tags)
+
+    # Video & Text rows must be bit-identical (0.0 diff)
+    assert torch.equal(y_as[:, non_aud, :], y_base[:, non_aud, :])
+
+    # Audio rows (tag == 2) receive exact rank-16 U_a @ V_a residual in ConvRot basis
+    x_rot = apply_convrot(x / qlin.smooth_scales, block_size=32, kind=qlin.cfg.convrot_kind)
+    expected_delta = F.linear(F.linear(x_rot[:, aud, :], v_a.float()), u_a.float())
+    actual_delta = y_as[:, aud, :] - y_base[:, aud, :]
+    assert actual_delta.abs().max().item() > 1e-2
+    assert torch.allclose(actual_delta, expected_delta, atol=1e-4)

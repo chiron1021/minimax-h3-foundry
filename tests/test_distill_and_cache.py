@@ -115,7 +115,7 @@ def test_veda_chunked_execution_avoids_4d_mask_and_lifecycle_fires_dual_spectrum
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     torch.manual_seed(19)
-    # n_vid = 320 > 4 * block_size(64) -> exercises multi-chunk tiled loop without (B, H, n_vid, s_pad) mask
+    # n_vid = 320 -> exercises FlexAttention BlockMask.from_kv_blocks without any dense 4D mask
     bsz, heads, seq_len, head_dim = 1, 2, 340, 16
     tags = torch.zeros((seq_len,), dtype=torch.long)
     tags[:10] = 1
@@ -123,20 +123,46 @@ def test_veda_chunked_execution_avoids_4d_mask_and_lifecycle_fires_dual_spectrum
     n_vid = int((tags == 0).sum().item())
     s_pad_expected = 64 + 384
 
+    from torch.nn.attention.flex_attention import BlockMask
+
     observed_sdpa_calls: list[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...] | None]] = []
+    observed_block_masks: list[tuple[tuple[int, ...], tuple[int, int] | None]] = []
+    observed_flex_calls: list[tuple[tuple[int, ...], tuple[int, ...], bool]] = []
     orig_sdpa = F.scaled_dot_product_attention
+    orig_from_kv = BlockMask.from_kv_blocks
 
     def spy_sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs: object) -> torch.Tensor:
         mask = kwargs.get("attn_mask")
         mask_shape = tuple(mask.shape) if isinstance(mask, torch.Tensor) else None
         if mask is not None and isinstance(mask, torch.Tensor):
-            # Never allocate a global (B, H, n_vid, s_pad) 4D mask!
+            # Never allocate a global (B, H, n_vid, s_pad) 4D dense attention bias!
             assert not (mask.shape[-2] == n_vid and mask.shape[-1] == s_pad_expected)
             assert mask.shape[-2] <= 4 * 64
         observed_sdpa_calls.append((tuple(q.shape), tuple(k.shape), mask_shape))
         return orig_sdpa(q, k, v, **kwargs)
 
+    def spy_from_kv(kv_num_blocks: torch.Tensor, kv_indices: torch.Tensor, *args: object, **kwargs: object) -> BlockMask:
+        bm = orig_from_kv(kv_num_blocks, kv_indices, *args, **kwargs)
+        observed_block_masks.append((tuple(kv_indices.shape), kwargs.get("seq_lengths")))  # type: ignore[arg-type]
+        return bm
+
+    from minimax_h3_foundry.distill import sparse_cache as sc_mod
+
+    orig_get_flex = sc_mod._get_flex_attention_fn
+
+    def spy_get_flex(*, compiled: bool = False):  # type: ignore[no-untyped-def]
+        fn = orig_get_flex(compiled=compiled)
+
+        def _wrapped(q_f: torch.Tensor, k_f: torch.Tensor, v_f: torch.Tensor, **kw: object) -> torch.Tensor:
+            observed_flex_calls.append((tuple(q_f.shape), tuple(k_f.shape), isinstance(kw.get("block_mask"), BlockMask)))
+            return fn(q_f, k_f, v_f, **kw)
+
+        return _wrapped
+
     monkeypatch.setattr(F, "scaled_dot_product_attention", spy_sdpa)
+    monkeypatch.setattr(BlockMask, "from_kv_blocks", spy_from_kv)
+    monkeypatch.setattr(sc_mod, "_get_flex_attention_fn", spy_get_flex)
+
     veda = VEDAModalityAwareAttention(
         SparseAndCacheConfig(attention_backend="veda_modality_aware", video_sparsity=0.75, block_size=64)
     )
@@ -145,39 +171,122 @@ def test_veda_chunked_execution_avoids_4d_mask_and_lifecycle_fires_dual_spectrum
     v = torch.randn(bsz, heads, seq_len, head_dim)
     out = veda(q, k, v, token_tags=tags)
     assert out.shape == q.shape and torch.isfinite(out).all()
-    # 1 Zone-B1 [Text|Audio] call + >=2 Video chunk calls (each with q_len=64 < n_vid and zero dense 4D mask)
-    vid_chunk_calls = [c for c in observed_sdpa_calls if c[0][-2] == 64]
-    assert len(vid_chunk_calls) >= 2
-    assert all(c[1][-2] < n_vid + 20 for c in vid_chunk_calls)
-    assert all(c[2] is None for c in vid_chunk_calls)
+    # Zone B1 [Text|Audio] stays 100% dense SDPA (q_len=20, k_len=340, no mask); Video uses BlockMask + flex_attention
+    assert len(observed_sdpa_calls) == 1
+    assert observed_sdpa_calls[0][0][-2] == 20
+    assert observed_sdpa_calls[0][1][-2] == seq_len
+    assert observed_sdpa_calls[0][2] is None
+    assert len(observed_block_masks) == 1
+    assert len(observed_flex_calls) == 1 and observed_flex_calls[0][2] is True
 
-    # Also check pad_vid > 0 uses bounded 1-row tile_mask (never n_vid x s_pad)
+    # Also check pad_vid > 0 uses BlockMask + flex_attention cleanly (no dense 4D mask)
     observed_sdpa_calls.clear()
+    observed_block_masks.clear()
+    observed_flex_calls.clear()
     out_pad = veda(q[:, :, :310, :], k[:, :, :310, :], v[:, :, :310, :], token_tags=tags[:310])
-    assert out_pad.shape == (bsz, heads, 310, head_dim)
-    masked_calls = [c for c in observed_sdpa_calls if c[2] is not None]
-    assert len(masked_calls) >= 2 and all(c[2][-2] == 1 for c in masked_calls)
+    assert out_pad.shape == (bsz, heads, 310, head_dim) and torch.isfinite(out_pad).all()
+    assert len(observed_sdpa_calls) == 1 and observed_sdpa_calls[0][2] is None
+    assert len(observed_block_masks) == 1 and len(observed_flex_calls) == 1
 
-    # Verify DualSpectrumCacheManager.record_step_state fires inside LifecyclePipeline.denoise_latents
+    # Verify DualSpectrum fires BOTH "audio_micro_pass" (with h_vid_in cache) AND "full_skip" (forecast_hidden_states)
+    actions_seen: list[str] = []
+    micro_pass_layer_calls: list[int] = []
+    forecast_calls: list[str] = []
     recorded_calls: list[int] = []
+
+    orig_decide = DualSpectrumCacheManager.decide_step_action
+    orig_micro = DualSpectrumCacheManager.run_audio_micro_pass_layer
+    orig_forecast = DualSpectrumCacheManager.forecast_hidden_states
     orig_record = DualSpectrumCacheManager.record_step_state
+
+    def spy_decide(self_mgr: DualSpectrumCacheManager, step_idx: int) -> str:
+        act = orig_decide(self_mgr, step_idx)
+        actions_seen.append(act)
+        return act
+
+    def spy_micro(self_mgr: DualSpectrumCacheManager, *args: object, **kwargs: object) -> torch.Tensor:
+        micro_pass_layer_calls.append(1)
+        return orig_micro(self_mgr, *args, **kwargs)  # type: ignore[arg-type]
+
+    def spy_forecast(self_mgr: DualSpectrumCacheManager, device: torch.device | str, dtype: torch.dtype) -> torch.Tensor:
+        forecast_calls.append(str(dtype))
+        return orig_forecast(self_mgr, device, dtype)
 
     def spy_record(self_mgr: DualSpectrumCacheManager, hidden_states: torch.Tensor, tok_tags: torch.Tensor) -> tuple[float, float]:
         recorded_calls.append(int(tok_tags.numel()))
         return orig_record(self_mgr, hidden_states, tok_tags)
 
+    monkeypatch.setattr(DualSpectrumCacheManager, "decide_step_action", spy_decide)
+    monkeypatch.setattr(DualSpectrumCacheManager, "run_audio_micro_pass_layer", spy_micro)
+    monkeypatch.setattr(DualSpectrumCacheManager, "forecast_hidden_states", spy_forecast)
     monkeypatch.setattr(DualSpectrumCacheManager, "record_step_state", spy_record)
 
-    class _ConstDummyDiT(nn.Module):
+    class _ToyMicroAttn(nn.Module):
+        def __init__(self, dim: int = 16, head_dim_v: int = 8) -> None:
+            super().__init__()
+            self.head_dim = head_dim_v
+            self.to_q = nn.Linear(dim, dim, bias=False)
+            self.to_k = nn.Linear(dim, dim, bias=False)
+            self.to_v = nn.Linear(dim, dim, bias=False)
+            self.norm_q = nn.Identity()
+            self.norm_k = nn.Identity()
+            self.to_out = nn.ModuleList([nn.Linear(dim, dim, bias=False), nn.Identity()])
+
+    class _ToyMicroBlock(nn.Module):
+        def __init__(self, dim: int = 16) -> None:
+            super().__init__()
+            self.norm1 = nn.LayerNorm(dim)
+            self.norm2 = nn.LayerNorm(dim)
+            self.attn = _ToyMicroAttn(dim=dim, head_dim_v=8)
+            self.ff = nn.Linear(dim, dim, bias=False)
+
+        def adaln_proj(self, temb: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            z = torch.zeros((temb.shape[0] * 3, 16), dtype=temb.dtype, device=temb.device)
+            return z, z, z, z, z, z
+
+        def forward(self, hs: torch.Tensor) -> torch.Tensor:
+            return hs
+
+    class _ToyDualSpecDiT(nn.Module):
         def __init__(self) -> None:
             super().__init__()
             self.nfe = 0
+            self.transformer_blocks = nn.ModuleList([_ToyMicroBlock(16)])
+            self.context_embedder = nn.Linear(5120, 16, bias=False)
+            self.token_refiner = nn.Identity()
+            self.audio_proj_in = nn.Linear(32, 16, bias=False)
+            self.time_embedder = nn.Linear(16, 16, bias=False)
+            self.audio_proj_out = nn.Linear(16, 32, bias=True)
+            with torch.no_grad():
+                self.audio_proj_out.weight.zero_()
+                self.audio_proj_out.bias.fill_(2.0)
 
-        def forward(self, *, hidden_states: torch.Tensor, audio_hidden_states: torch.Tensor, **kwargs: object) -> tuple[torch.Tensor, torch.Tensor]:
+        def time_proj(self, t: torch.Tensor) -> torch.Tensor:
+            return torch.zeros((t.shape[0], 16), dtype=torch.float32, device=t.device)
+
+        def rope(self, pos_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            n = pos_ids.shape[0]
+            return torch.ones((n, 8), dtype=torch.float32), torch.zeros((n, 8), dtype=torch.float32)
+
+        def norm_out(self, h: torch.Tensor, temb: torch.Tensor, t_idx: torch.Tensor) -> torch.Tensor:
+            return h
+
+        def forward(
+            self,
+            *,
+            hidden_states: torch.Tensor,
+            audio_hidden_states: torch.Tensor,
+            token_tags: torch.Tensor | None = None,
+            **kwargs: object,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            seq_total = int(token_tags.numel()) if token_tags is not None else 10
+            # Invoke block[0] so LifecyclePipeline's h_vid_in snap pre-hook populates cached_h_vid_blocks
+            _ = self.transformer_blocks[0](torch.zeros((1, seq_total, 16), dtype=torch.float32))
             self.nfe += 1
-            return torch.zeros_like(hidden_states), torch.zeros_like(audio_hidden_states)
+            aud_val = 1.0 if self.nfe == 1 else 2.0
+            return torch.ones_like(hidden_states), torch.full_like(audio_hidden_states, aud_val)
 
-    dit = _ConstDummyDiT()
+    dit = _ToyDualSpecDiT()
     pipe = LifecyclePipeline(
         LifecycleConfig(
             num_inference_steps=6,
@@ -197,7 +306,12 @@ def test_veda_chunked_execution_avoids_4d_mask_and_lifecycle_fires_dual_spectrum
         step_cfg={"attention_backend": "sdpa", "cache_mode": "dual_spectrum"},
     )
     assert len(recorded_calls) == 6
-    assert dit.nfe < 6 and lat.metadata["nfe_executed"] == dit.nfe
+    assert "audio_micro_pass" in actions_seen
+    assert "full_skip" in actions_seen
+    assert len(micro_pass_layer_calls) >= 1
+    assert len(forecast_calls) >= 2
+    assert dit.nfe == 2
+    assert lat.metadata["nfe_executed"] == dit.nfe + len(micro_pass_layer_calls) < 6
 
 
 def test_dual_spectrum_layerwise_micro_pass_and_step_decision() -> None:

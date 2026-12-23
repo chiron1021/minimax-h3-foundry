@@ -425,3 +425,43 @@ def test_round0_baselines_normalize_sdpa_none_cache_and_null_lora(tmp_path: Path
         assert cfg_yaml["acceleration"]["attention_backend"] == "sdpa"
         assert cfg_yaml["acceleration"]["cache_mode"] == "none"
         assert cfg_yaml["acceleration"]["lora_checkpoint"] is None
+
+
+def test_apply_config_patch_trap1_guard_and_r1a_queue_contracts() -> None:
+    import yaml
+
+    base_16gb = yaml.safe_load((PROJECT_ROOT / "configs/deploy/pc_16gb_sim_w4a8.yaml").read_text(encoding="utf-8"))
+    base_16gb.setdefault("model", {})["dit_checkpoint"] = (
+        "models/Comfy-Org-MiniMax-H3/diffusion_models/minimax_h3_fl2va_pruned_w6a8.safetensors"
+    )
+    base_16gb["model"]["quant_mode"] = "w6a8"
+
+    # Trap 1: patching quant_mode=w4a8* without updating incompatible w6a8 dit_checkpoint must fail
+    with pytest.raises(ValueError, match="Trap 1 guard"):
+        apply_config_patch(base_16gb, {"model.quant_mode": "w4a8_fwht32_svd"})
+
+    # Updating both dit_checkpoint and quant_mode succeeds
+    patched_ok = apply_config_patch(
+        base_16gb,
+        {
+            "model.dit_checkpoint": "outputs/quantized/minimax_h3_fl2va_ma_w4a8_assvd.pt",
+            "model.quant_mode": "w4a8_fwht32_svd",
+        },
+    )
+    assert patched_ok["model"]["quant_mode"] == "w4a8_fwht32_svd"
+
+    q = {p.proposal_id: p for p in build_default_subagent_b_queue()}
+    assert "PROP-08A-R1A-W6A8-ASSVD" in q
+    p8a = q["PROP-08A-R1A-W6A8-ASSVD"]
+    assert p8a.verdict == "GO" and p8a.target_tier == "16gb"
+    assert p8a.config_patch["model.quant_mode"] == "w6a8"
+    assert "as_svd" in p8a.config_patch["model.as_svd_checkpoint"]
+    assert "pruned_bf16" in p8a.config_patch["model.restore_protected_from_bf16"]
+
+    assert "PROP-01-R1-W4A8-G128" in q
+    p01 = q["PROP-01-R1-W4A8-G128"]
+    assert p01.config_patch["model.quant_mode"] == "w4a8_fwht32_svd"
+    assert "model.dit_checkpoint" in p01.config_patch
+    # Applying PROP-01-R1-W4A8-G128 over w6a8 base must succeed because dit_checkpoint is updated
+    applied_p01 = apply_config_patch(base_16gb, p01.config_patch)
+    assert applied_p01["model"]["dit_checkpoint"] == p01.config_patch["model.dit_checkpoint"]

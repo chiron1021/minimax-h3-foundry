@@ -770,6 +770,28 @@ def convert_minimax_h3_state_dict(
     return converted, info
 
 
+def set_captured_timestep(model: nn.Module, timestep: torch.Tensor | None) -> None:
+    """Explicitly set or clear `_captured_timestep` on `time_embedder`, `AdalnTableModulation`, and `norm_out`.
+
+    Essential for `1+4 PP4` (`PROP-09`) stage workers executing `transformer_blocks[start:end]`
+    directly without invoking top-level `MiniMaxH3Transformer3DModel.forward()`.
+    """
+    te = getattr(model, "time_embedder", None)
+    if isinstance(te, TimestepPassthrough):
+        if timestep is None:
+            te.clear_timestep()
+        else:
+            te.capture_timestep(timestep)
+    ts_f32 = timestep.detach().to(torch.float32) if timestep is not None else None
+    for blk in getattr(model, "transformer_blocks", []):
+        ap = getattr(blk, "adaln_proj", None)
+        if isinstance(ap, AdalnTableModulation):
+            ap._captured_timestep = ts_f32
+    no = getattr(model, "norm_out", None)
+    if isinstance(no, PrunedSafeAdaLayerNormOut):
+        no._captured_timestep = ts_f32
+
+
 class UnifiedCheckpointLoader:
     """Unified loader bridging Diffusers sharded checkpoints and Comfy-Org single-file checkpoints."""
 
@@ -959,30 +981,11 @@ class UnifiedCheckpointLoader:
             ts = kwargs.get("timestep")
             if ts is None and len(args) >= 4:
                 ts = args[3]
-            if ts is None:
-                return
-            te = getattr(mod, "time_embedder", None)
-            if isinstance(te, TimestepPassthrough):
-                te.capture_timestep(ts)
-            for blk in getattr(mod, "transformer_blocks", []):
-                ap = getattr(blk, "adaln_proj", None)
-                if isinstance(ap, AdalnTableModulation):
-                    ap._captured_timestep = ts.detach().to(torch.float32)
-            no = getattr(mod, "norm_out", None)
-            if isinstance(no, PrunedSafeAdaLayerNormOut):
-                no._captured_timestep = ts.detach().to(torch.float32)
+            if ts is not None:
+                set_captured_timestep(mod, ts)
 
         def _clear_timestep_post_hook(mod: nn.Module, _args: tuple[Any, ...], _out: Any) -> None:
-            te = getattr(mod, "time_embedder", None)
-            if isinstance(te, TimestepPassthrough):
-                te.clear_timestep()
-            for blk in getattr(mod, "transformer_blocks", []):
-                ap = getattr(blk, "adaln_proj", None)
-                if isinstance(ap, AdalnTableModulation):
-                    ap._captured_timestep = None
-            no = getattr(mod, "norm_out", None)
-            if isinstance(no, PrunedSafeAdaLayerNormOut):
-                no._captured_timestep = None
+            set_captured_timestep(mod, None)
 
         model._adaln_timestep_pre_hook = model.register_forward_pre_hook(  # type: ignore[attr-defined]
             _capture_timestep_pre_hook, with_kwargs=True
@@ -991,6 +994,211 @@ class UnifiedCheckpointLoader:
             _clear_timestep_post_hook
         )
         return model
+
+    set_captured_timestep = staticmethod(set_captured_timestep)
+
+    @staticmethod
+    def apply_as_svd_residuals(
+        model: nn.Module,
+        residuals: dict[str, dict[str, torch.Tensor]] | Path | str,
+    ) -> int:
+        """Attach saved `PROP-08A` `{layer_name: {'U_a': ..., 'V_a': ...}}` audio residuals."""
+        if isinstance(residuals, (str, Path)):
+            p = validate_path_under_home(residuals, allow_missing=False)
+            loaded = torch.load(str(p), map_location="cpu", weights_only=False)
+            if isinstance(loaded, dict) and "as_svd_residuals" in loaded:
+                residuals_map = loaded["as_svd_residuals"]
+            else:
+                residuals_map = loaded
+        else:
+            residuals_map = residuals
+
+        attached = 0
+        for name, mod in model.named_modules():
+            if isinstance(mod, QuantizedLinear) and name in residuals_map:
+                entry = residuals_map[name]
+                u_a = entry.get("U_a") if isinstance(entry, dict) else entry[0]
+                v_a = entry.get("V_a") if isinstance(entry, dict) else entry[1]
+                if u_a is not None and v_a is not None:
+                    mod.set_audio_subspace_residual(u_a, v_a)
+                    attached += 1
+        return attached
+
+    def _restore_protected_from_bf16(
+        self,
+        model: nn.Module,
+        donor_path: str | Path,
+        *,
+        qkv_layout: str = "stacked",
+        torch_dtype: torch.dtype = torch.bfloat16,
+    ) -> int:
+        """Selectively restore `token_refiner.*` (BF16) and `proj_out` (FP32) from `pruned_bf16`."""
+        donor_p = self._validate_path(donor_path)
+        donor_prefixes = (
+            "token_refiner.",
+            "diffusion_model.token_refiner.",
+            "model.diffusion_model.token_refiner.",
+            "final_layer.video_out.",
+            "diffusion_model.final_layer.video_out.",
+            "model.diffusion_model.final_layer.video_out.",
+            "proj_out.",
+        )
+        raw_sub: dict[str, torch.Tensor] = {}
+        with safe_open(str(donor_p), framework="pt", device="cpu") as f:
+            for k in f.keys():
+                if k.startswith(donor_prefixes):
+                    raw_sub[k] = f.get_tensor(k)
+        if not raw_sub:
+            return 0
+        conv_sd, _ = convert_minimax_h3_state_dict(
+            raw_sub, qkv_layout=qkv_layout, allow_pruned_adaln=True, dequantize=False
+        )
+
+        restored = 0
+
+        def _walk_restore(parent: nn.Module, prefix: str) -> None:
+            nonlocal restored
+            for child_name, child in list(parent.named_children()):
+                full_name = f"{prefix}.{child_name}" if prefix else child_name
+                w_key = f"{full_name}.weight"
+                b_key = f"{full_name}.bias"
+                if (
+                    isinstance(child, (nn.Linear, QuantizedLinear))
+                    and w_key in conv_sd
+                    and conv_sd[w_key].ndim == 2
+                    and (full_name.startswith("token_refiner.") or full_name == "proj_out")
+                ):
+                    w_t = conv_sd[w_key]
+                    b_t = conv_sd.get(b_key)
+                    t_dt = torch.float32 if full_name == "proj_out" else torch_dtype
+                    lin = nn.Linear(w_t.shape[1], w_t.shape[0], bias=(b_t is not None), dtype=t_dt)
+                    lin.weight = nn.Parameter(w_t.to(dtype=t_dt, device="cpu"), requires_grad=False)
+                    if b_t is not None:
+                        lin.bias = nn.Parameter(b_t.to(dtype=t_dt, device="cpu"), requires_grad=False)
+                    setattr(parent, child_name, lin)
+                    restored += 1
+                else:
+                    # Also restore non-linear weights like token_refiner LayerNorms if present
+                    for p_name, p_val in list(child.named_parameters(recurse=False)):
+                        pk = f"{full_name}.{p_name}"
+                        if pk in conv_sd and (full_name.startswith("token_refiner.") or full_name == "proj_out"):
+                            t_dt = torch.float32 if full_name == "proj_out" else torch_dtype
+                            setattr(child, p_name, nn.Parameter(conv_sd[pk].to(dtype=t_dt, device="cpu"), requires_grad=False))
+                    _walk_restore(child, full_name)
+
+        _walk_restore(model, "")
+        return restored
+
+    def load_quantized_pt_transformer(
+        self,
+        pt_path: str | Path,
+        config_path: str | Path | None = None,
+        *,
+        device: str | torch.device = "cpu",
+        torch_dtype: torch.dtype = torch.bfloat16,
+        protect_audio_tokens: bool = True,
+    ) -> tuple[nn.Module, CheckpointBundle]:
+        """Load pre-exported `MA-W4A8` (+ optional `AS-SVD`) `.pt` checkpoint in `< 3 s`."""
+        from diffusers.models.transformers.transformer_minimax_h3 import (
+            MiniMaxH3RotaryPosEmbed,
+            MiniMaxH3Transformer3DModel,
+        )
+        from minimax_h3_foundry.quant.ptq_engine import QuantConfig
+
+        p = self._validate_path(pt_path)
+        payload = torch.load(str(p), map_location="cpu", weights_only=False)
+        q_cfg_d = dict(payload.get("quant_config", {}))
+        q_cfg = QuantConfig(
+            mode=str(q_cfg_d.get("mode", "w4a8_convrot")),
+            group_size=int(q_cfg_d.get("group_size", 128)),
+            double_quant=bool(q_cfg_d.get("double_quant", True)),
+            rotation_block_size=int(q_cfg_d.get("rotation_block_size", 32)),
+            convrot_kind=str(q_cfg_d.get("convrot_kind", "b4_kronecker")),
+            svd_rank=int(q_cfg_d.get("svd_rank", 0)),
+            protect_audio_tokens=protect_audio_tokens,
+        )
+        sd: dict[str, torch.Tensor] = dict(payload["state_dict"])
+
+        model_cfg = {k: v for k, v in MINIMAX_H3_CONFIG.items() if k != "modality_num"}
+        if config_path is not None:
+            cfg_p = self._validate_path(config_path)
+            cfg_file = cfg_p / "config.json" if cfg_p.is_dir() else cfg_p
+            if cfg_file.exists():
+                with cfg_file.open("r", encoding="utf-8") as fh:
+                    loaded_cfg = json.load(fh)
+                for k in list(model_cfg.keys()):
+                    if k in loaded_cfg:
+                        model_cfg[k] = tuple(loaded_cfg[k]) if isinstance(loaded_cfg[k], list) else loaded_cfg[k]
+
+        with torch.device("meta"):
+            model = MiniMaxH3Transformer3DModel(**model_cfg)
+
+        buf_names = (
+            "smooth_scales", "pre_quant_scale", "qweight", "w_scale", "w_s_rel",
+            "w_min", "super_scale", "input_scale", "lora_u", "lora_v", "as_svd_u", "as_svd_v",
+        )
+
+        def _install_pt_quant(parent: nn.Module, prefix: str) -> None:
+            for child_name, child in list(parent.named_children()):
+                full_name = f"{prefix}.{child_name}" if prefix else child_name
+                qw_k = f"{full_name}.qweight"
+                if isinstance(child, nn.Linear) and qw_k in sd:
+                    b_k = f"{full_name}.bias"
+                    has_b = b_k in sd
+                    ql = QuantizedLinear(child.in_features, child.out_features, q_cfg, bias=has_b, name=full_name)
+                    for bn in buf_names:
+                        bk = f"{full_name}.{bn}"
+                        if bk in sd:
+                            setattr(ql, bn, sd.pop(bk).detach().contiguous())
+                    if has_b:
+                        ql.bias = nn.Parameter(sd.pop(b_k).detach().to(dtype=torch_dtype), requires_grad=False)
+                    setattr(parent, child_name, ql)
+                else:
+                    _install_pt_quant(child, full_name)
+
+        _install_pt_quant(model, "")
+
+        if payload.get("adaln_t_table") is not None:
+            self.attach_adaln_t_table(
+                model,
+                payload["adaln_t_table"],
+                t_grid=payload.get("t_grid"),
+                norm_out_table=payload.get("norm_out_table"),
+                table_dtype=torch_dtype,
+                state_dict=sd,
+            )
+
+        keep_fp32 = MINIMAX_H3_KEEP_IN_FP32_PATTERNS
+        for name, param in list(model.named_parameters()):
+            if param.device.type != "meta":
+                continue
+            target_dt = torch.float32 if any(pat in name for pat in keep_fp32) else torch_dtype
+            tensor = sd.pop(name).to(dtype=target_dt, device="cpu") if name in sd else torch.zeros(param.shape, dtype=target_dt)
+            parts = name.split(".")
+            sub = model
+            for part in parts[:-1]:
+                sub = getattr(sub, part)
+            setattr(sub, parts[-1], nn.Parameter(tensor, requires_grad=False))
+
+        if hasattr(model, "rope"):
+            model.rope = MiniMaxH3RotaryPosEmbed(
+                rope_freq_dim=model_cfg["rope_freq_dim"],
+                rope_theta=model_cfg["rope_theta"],
+            )
+        if payload.get("as_svd_residuals"):
+            self.apply_as_svd_residuals(model, payload["as_svd_residuals"])
+        attach_token_tags_hook(model)
+        model.to(device=device)
+        bundle = CheckpointBundle(
+            format="comfy_single_file",
+            state_dict=sd,
+            adaln_t_table=payload.get("adaln_t_table"),
+            t_grid=payload.get("t_grid"),
+            comfy_quant_meta={},
+            qkv_layout=str(payload.get("qkv_layout", "stacked")),
+            config={**MINIMAX_H3_CONFIG, "_prequantized_pt_mode": q_cfg.mode},
+        )
+        return model, bundle
 
     def load_comfy_transformer(
         self,
@@ -1002,6 +1210,7 @@ class UnifiedCheckpointLoader:
         torch_dtype: torch.dtype = torch.bfloat16,
         protect_audio_tokens: bool = True,
         group_size: int = 128,
+        restore_protected_from_bf16: str | Path | None = None,
     ) -> tuple[nn.Module, CheckpointBundle]:
         """Instantiate `MiniMaxH3Transformer3DModel` from a `Comfy-Org` or Diffusers checkpoint."""
         from diffusers.models.transformers.transformer_minimax_h3 import MiniMaxH3Transformer3DModel
@@ -1097,6 +1306,13 @@ class UnifiedCheckpointLoader:
             )
 
         attach_token_tags_hook(model)
+        if restore_protected_from_bf16 is not None:
+            self._restore_protected_from_bf16(
+                model,
+                restore_protected_from_bf16,
+                qkv_layout=bundle.qkv_layout,
+                torch_dtype=torch_dtype,
+            )
         model.to(device=device)
         return model, bundle
 

@@ -9,7 +9,10 @@ import torch
 import torch.nn as nn
 
 from minimax_h3_foundry.deploy.multi_gpu_runner import (
+    compute_pp4_block_splits,
     pack_and_shard_modality_sequence,
+    partition_transformer_for_pp,
+    run_pp4_single_step_local,
     select_heterogeneous_placement,
 )
 from minimax_h3_foundry.deploy.single_gpu_runner import (
@@ -613,3 +616,203 @@ def test_decode_av_casts_video_latents_to_video_vae_dtype_and_keeps_audio_fp32()
     assert avae.observed_input_dtype == torch.float32
     assert av_out.video_tensor is not None and av_out.video_tensor.dtype == torch.float32
     assert av_out.audio_tensor is not None and av_out.audio_tensor.dtype == torch.float32
+
+
+def test_trap1_quant_mode_mismatch_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    fake_ckpt = tmp_path / "fake_w6a8.safetensors"
+    fake_ckpt.write_bytes(b"stub")
+
+    class _FakeW6A8Loader:
+        def load_comfy_transformer(self, ckpt_path: Path, **kwargs: object) -> tuple[nn.Module, object]:
+            meta = {"blk.weight": types.SimpleNamespace(format="w6a8_int8")}
+            return _DummyTransformer(num_blocks=2), types.SimpleNamespace(comfy_quant_meta=meta)
+
+    monkeypatch.setattr("minimax_h3_foundry.models.checkpoint_io.UnifiedCheckpointLoader", _FakeW6A8Loader)
+    monkeypatch.setattr("minimax_h3_foundry.models.lifecycle_pipeline.UnifiedCheckpointLoader", _FakeW6A8Loader)
+
+    pipe = LifecyclePipeline(
+        LifecycleConfig(quant_mode="w4a8_fwht32_svd", allow_synthetic_fallback=True),
+        model_paths={"dit_checkpoint": str(fake_ckpt)},
+        device="cpu",
+    )
+    with pytest.raises(ValueError, match="Trap 1 quant_mode mismatch"):
+        pipe._load_transformer_from_cfg(None)
+
+
+def test_pp4_block_splits_local_parity_with_adaln_and_benchmark_dry_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import copy
+    import json
+    import yaml
+    from minimax_h3_foundry.eval.benchmark_suite import BenchmarkConfig, BenchmarkSuite
+    from minimax_h3_foundry.models.checkpoint_io import AdalnTableModulation, PrunedSafeAdaLayerNormOut
+    from minimax_h3_foundry.quant.ptq_engine import (
+        QuantConfig,
+        QuantizedLinear,
+        active_token_tags_context,
+        get_active_token_tags,
+    )
+
+    # 1. Canonical 50-layer PP4 split is 12+13+13+12
+    assert compute_pp4_block_splits(50, 4) == [(0, 12), (12, 25), (25, 38), (38, 50)]
+
+    torch.manual_seed(31)
+    dim, rank = 32, 4
+    n_t = 17
+    t_table = torch.randn(n_t, rank, dtype=torch.float32)
+
+    class _ToyPPBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.adaln_proj = AdalnTableModulation(
+                t_table,
+                hidden_size=dim,
+                proj_weight=torch.randn(6 * 3 * dim, rank, dtype=torch.float32) * 0.1,
+            )
+            qlin = QuantizedLinear.from_linear(
+                nn.Linear(dim, dim, bias=False),
+                QuantConfig(mode="int8_convrot", rotation_block_size=32, protect_audio_tokens=True),
+                name="blk.proj",
+            )
+            qlin.set_audio_subspace_residual(
+                torch.randn(dim, 4, dtype=torch.bfloat16) * 0.25,
+                torch.randn(4, dim, dtype=torch.bfloat16) * 0.25,
+            )
+            self.proj = qlin
+
+        def forward(
+            self,
+            h: torch.Tensor,
+            temb: torch.Tensor,
+            adaln_idx: torch.Tensor,
+            rotary_emb: tuple[torch.Tensor, torch.Tensor],
+        ) -> torch.Tensor:
+            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaln_proj(temb)
+            h_mod = h * (1.0 + scale_msa.index_select(0, adaln_idx)) + shift_msa.index_select(0, adaln_idx)
+            h = h + gate_msa.index_select(0, adaln_idx) * self.proj(h_mod)
+            return h + gate_mlp.index_select(0, adaln_idx) * (
+                h * (1.0 + scale_mlp.index_select(0, adaln_idx)) + shift_mlp.index_select(0, adaln_idx)
+            )
+
+    class _ToyRawNormOut(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.norm = nn.LayerNorm(dim)
+
+    class _ToyPPModel(nn.Module):
+        def __init__(self, num_blocks: int = 6) -> None:
+            super().__init__()
+            self.transformer_blocks = nn.ModuleList([_ToyPPBlock() for _ in range(num_blocks)])
+            self.proj_in = nn.Linear(8, dim, bias=False)
+            self.audio_proj_in = nn.Linear(8, dim, bias=False)
+            self.context_embedder = nn.Linear(8, dim, bias=False)
+            self.token_refiner = nn.Identity()
+            self.time_embedder = nn.Linear(8, 8, bias=False)
+            self.norm_out = PrunedSafeAdaLayerNormOut(
+                _ToyRawNormOut(),
+                adaln_out_table=t_table,
+                proj_weight=torch.randn(2 * dim, rank, dtype=torch.float32) * 0.1,
+            )
+            self.proj_out = nn.Linear(dim, 8, bias=False)
+            self.audio_proj_out = nn.Linear(dim, 8, bias=False)
+
+        def time_proj(self, t: torch.Tensor) -> torch.Tensor:
+            return torch.ones((t.shape[0], 8), dtype=torch.float32, device=t.device)
+
+        def rope(self, pos_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            n = pos_ids.shape[0]
+            return torch.ones((n, 4)), torch.zeros((n, 4))
+
+    model_ref = _ToyPPModel(num_blocks=6)
+    model_pp = copy.deepcopy(model_ref)
+
+    v_in = torch.randn(1, 4, 8)
+    a_in = torch.randn(1, 3, 8)
+    t_in = torch.randn(1, 2, 8)
+    ts = torch.tensor([0.25, 0.75], dtype=torch.float32)
+    tags = torch.tensor([1, 1, 2, 2, 2, 0, 0, 0, 0], dtype=torch.long)
+    t_idx = torch.tensor([0, 0, 1, 1, 1, 0, 0, 0, 0], dtype=torch.long)
+    pos_ids = torch.zeros((9, 3), dtype=torch.long)
+    t_rows = torch.tensor([0, 1])
+    a_rows = torch.tensor([2, 3, 4])
+    v_rows = torch.tensor([5, 6, 7, 8])
+
+    # Unsharded reference with explicit _captured_timestep and active_token_tags_context
+    def _run_ref(use_tags_ctx: bool) -> tuple[torch.Tensor, torch.Tensor]:
+        ctx = active_token_tags_context(tags) if use_tags_ctx else active_token_tags_context(None)
+        with torch.no_grad(), ctx:
+            temb = model_ref.time_embedder(model_ref.time_proj(ts))
+            adaln_idx = t_idx * 3 + tags
+            rot = model_ref.rope(pos_ids)
+            h_ref = torch.zeros((1, 9, dim))
+            h_ref = h_ref.index_copy(1, t_rows, model_ref.token_refiner(model_ref.context_embedder(t_in)))
+            h_ref = h_ref.index_copy(1, v_rows, model_ref.proj_in(v_in))
+            h_ref = h_ref.index_copy(1, a_rows, model_ref.audio_proj_in(a_in))
+            for blk in model_ref.transformer_blocks:
+                blk.adaln_proj._captured_timestep = ts
+                h_ref = blk(h_ref, temb, adaln_idx, rot)
+            model_ref.norm_out._captured_timestep = ts
+            h_out = model_ref.norm_out(h_ref, temb, t_idx)
+            return model_ref.proj_out(h_out).index_select(1, v_rows), model_ref.audio_proj_out(h_out).index_select(1, a_rows)
+
+    v_ref, a_ref = _run_ref(use_tags_ctx=True)
+    _, a_no_ctx = _run_ref(use_tags_ctx=False)
+    assert not torch.allclose(a_ref, a_no_ctx, atol=1e-3)
+
+    with torch.no_grad():
+        shards = [partition_transformer_for_pp(copy.deepcopy(model_pp), r, 4) for r in range(4)]
+        v_pp, a_pp = run_pp4_single_step_local(
+            shards,
+            hidden_states=v_in,
+            audio_hidden_states=a_in,
+            encoder_hidden_states=t_in,
+            timestep=ts,
+            timestep_indices=t_idx,
+            token_tags=tags,
+            position_ids=pos_ids,
+            video_indices=v_rows,
+            audio_indices=a_rows,
+            text_indices=t_rows,
+        )
+
+    cos_v = torch.nn.functional.cosine_similarity(v_pp.flatten(), v_ref.flatten(), dim=0).item()
+    cos_a = torch.nn.functional.cosine_similarity(a_pp.flatten(), a_ref.flatten(), dim=0).item()
+    assert cos_v >= 0.999999 and cos_a >= 0.999999
+    assert torch.allclose(v_pp, v_ref, atol=1e-6) and torch.allclose(a_pp, a_ref, atol=1e-6)
+    assert all(blk.adaln_proj._captured_timestep is None for sh in shards for blk in sh.blocks)
+    assert shards[-1].norm_out._captured_timestep is None
+    assert get_active_token_tags() is None
+
+    # 2. BenchmarkSuite pipeline_4gpu dry-run
+    monkeypatch.setattr(
+        "minimax_h3_foundry.eval.audio_av_metrics.AudioAVEvaluator._lazy_init_clap",
+        lambda self: None,
+    )
+    prof_data = yaml.safe_load((PROJECT_ROOT / "configs/deploy/multi_5x4090_usp_bf16.yaml").read_text(encoding="utf-8"))
+    prof_data["profile_name"] = "multi_5x4090_pp4_bf16_test"
+    prof_data.setdefault("topology", {})["parallel_mode"] = "pipeline_4gpu"
+    prof_path = tmp_path / "pp4_profile.yaml"
+    prof_path.write_text(yaml.safe_dump(prof_data, sort_keys=False), encoding="utf-8")
+
+    smoke_data = json.loads((PROJECT_ROOT / "configs/eval/prompts_smoke.json").read_text(encoding="utf-8"))
+    smoke_data["prompts"] = smoke_data["prompts"][:2]
+    manifest_path = tmp_path / "pp4_manifest.json"
+    manifest_path.write_text(json.dumps(smoke_data), encoding="utf-8")
+
+    rep = BenchmarkSuite(
+        BenchmarkConfig(
+            run_id="pp4_dry",
+            profile_path=prof_path,
+            manifest_path=manifest_path,
+            output_root=tmp_path / "pp4_out",
+            gpus=[0, 1, 2, 3, 4],
+            dry_run=True,
+            skip_guards=True,
+            use_heavy_visual_backbones=False,
+        )
+    ).run()
+    assert rep["n_completed"] == 2
+    assert all(s["status"] == "dry_run" for s in rep["samples"])

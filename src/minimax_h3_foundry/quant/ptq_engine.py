@@ -25,6 +25,7 @@ import importlib.util
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Iterator
 
 import torch
@@ -55,6 +56,8 @@ PROTECTED_HEAD_PATTERNS: tuple[str, ...] = (
     "proj_out",
     "audio_proj_out",
     "time_embedder",
+    "adaln_proj",
+    "norm_out",
     "norm_q",
     "norm_k",
 )
@@ -394,6 +397,8 @@ class QuantizedLinear(nn.Module):
         self.register_buffer("input_scale", torch.empty(0, dtype=torch.float32), persistent=True)
         self.register_buffer("lora_u", torch.empty(0, dtype=torch.float16), persistent=True)
         self.register_buffer("lora_v", torch.empty(0, dtype=torch.float16), persistent=True)
+        self.register_buffer("as_svd_u", torch.empty(0, dtype=torch.bfloat16), persistent=True)
+        self.register_buffer("as_svd_v", torch.empty(0, dtype=torch.bfloat16), persistent=True)
         self._lora_adapters: list[tuple[torch.Tensor, torch.Tensor, float]] = []
 
         if bias:
@@ -771,6 +776,49 @@ class QuantizedLinear(nn.Module):
     def clear_lora_adapters(self) -> None:
         self._lora_adapters.clear()
 
+    def set_audio_subspace_residual(self, u_a: torch.Tensor, v_a: torch.Tensor) -> None:
+        """Attach `PROP-08A` audio-only rank-r residual `(U_a @ V_a)` (`(out, r)`, `(r, in)`)."""
+        if u_a.shape[0] != self.out_features or v_a.shape[1] != self.in_features or u_a.shape[1] != v_a.shape[0]:
+            raise ValueError(
+                f"AS-SVD shape mismatch for ({self.out_features}, {self.in_features}): "
+                f"U_a={tuple(u_a.shape)}, V_a={tuple(v_a.shape)}"
+            )
+        dev = self.qweight.device
+        self.as_svd_u = u_a.detach().to(device=dev, dtype=torch.bfloat16).contiguous()
+        self.as_svd_v = v_a.detach().to(device=dev, dtype=torch.bfloat16).contiguous()
+
+    def clear_audio_subspace_residual(self) -> None:
+        self.as_svd_u = torch.empty(0, dtype=torch.bfloat16, device=self.qweight.device)
+        self.as_svd_v = torch.empty(0, dtype=torch.bfloat16, device=self.qweight.device)
+
+    def _apply_as_svd_residual(
+        self,
+        out: torch.Tensor,
+        x_rot_basis: torch.Tensor,
+        eff_tags: torch.Tensor,
+        compute_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        tags = eff_tags.to(device=x_rot_basis.device)
+        aud_mask = tags == 2
+        if not bool(aud_mask.any()):
+            return out
+        u = self.as_svd_u.to(device=out.device, dtype=compute_dtype)
+        v = self.as_svd_v.to(device=out.device, dtype=compute_dtype)
+        if x_rot_basis.ndim == 3 and tags.numel() == x_rot_basis.shape[1]:
+            x_aud = x_rot_basis[:, aud_mask, :].to(compute_dtype)
+            delta_aud = F.linear(F.linear(x_aud, v), u)
+            out_next = out.clone()
+            out_next[:, aud_mask, :] = (out_next[:, aud_mask, :].to(compute_dtype) + delta_aud).to(out.dtype)
+            return out_next
+        x_2d = x_rot_basis.reshape(-1, x_rot_basis.shape[-1])
+        if x_2d.shape[0] == tags.numel():
+            x_aud = x_2d[aud_mask].to(compute_dtype)
+            delta_aud = F.linear(F.linear(x_aud, v), u)
+            out_2d = out.reshape(-1, out.shape[-1]).clone()
+            out_2d[aud_mask] = (out_2d[aud_mask].to(compute_dtype) + delta_aud).to(out.dtype)
+            return out_2d.reshape(out.shape)
+        return out
+
     def forward(
         self,
         x: torch.Tensor,
@@ -796,6 +844,8 @@ class QuantizedLinear(nn.Module):
                 kind=self.cfg.convrot_kind,
             )
 
+        x_rot_basis = x_eff
+
         if self.mode == "int8_convrot":
             fast_out = self._try_cuda_int8_mm(x_eff, eff_tags)
             if fast_out is not None:
@@ -805,6 +855,8 @@ class QuantizedLinear(nn.Module):
                         la_c = la.to(device=x.device, dtype=compute_dtype)
                         lb_c = lb.to(device=x.device, dtype=compute_dtype)
                         out = out + (F.linear(F.linear(x.to(compute_dtype), la_c), lb_c) * lscale).to(orig_dtype)
+                if self.as_svd_u.numel() > 0 and eff_tags is not None:
+                    out = self._apply_as_svd_residual(out, x_rot_basis, eff_tags, compute_dtype)
                 return out
 
         if self.mode in ("int8_convrot", "w6a8", "w4a8_convrot", "w4a8_fwht32_svd") and (
@@ -825,6 +877,8 @@ class QuantizedLinear(nn.Module):
                 la_c = la.to(device=x.device, dtype=compute_dtype)
                 lb_c = lb.to(device=x.device, dtype=compute_dtype)
                 out = out + F.linear(F.linear(x.to(compute_dtype), la_c), lb_c) * lscale
+        if self.as_svd_u.numel() > 0 and eff_tags is not None:
+            out = self._apply_as_svd_residual(out, x_rot_basis, eff_tags, compute_dtype)
         return out.to(orig_dtype)
 
 
@@ -909,3 +963,171 @@ class PTQEngine:
         for b in model.buffers():
             total += b.numel() * b.element_size()
         return total
+
+
+@torch.no_grad()
+def build_as_svd_residual(
+    w_bf16: torch.Tensor,
+    w_quant_rot: torch.Tensor,
+    audio_acts: torch.Tensor,
+    *,
+    basis_rank: int = 64,
+    residual_rank: int = 16,
+    rotation_block_size: int = 256,
+    convrot_kind: str = "b4_kronecker",
+    smooth_scales: torch.Tensor | None = None,
+    pre_quant_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute closed-form `PROP-08A` Audio-Subspace-Weighted SVD residual `(U_a, V_a)`.
+
+    Uses thin SVD on `M <= 2048` sampled audio activation rows (`~22-58 MB/layer`) instead of
+    materializing `300 x [14336, 14336]` FP32 covariance matrices (`~180 GB`).
+    Inputs `x_aud_rot` in `QuantizedLinear` are already post-scale & post-ConvRot, matching
+    `w_bf16_rot` and `w_quant_rot` in the exact same basis.
+    """
+    if audio_acts.ndim != 2:
+        audio_acts = audio_acts.reshape(-1, audio_acts.shape[-1])
+    if audio_acts.shape[0] > 2048:
+        idx = torch.linspace(0, audio_acts.shape[0] - 1, steps=2048, dtype=torch.long, device=audio_acts.device)
+        audio_acts = audio_acts.index_select(0, idx)
+
+    in_f = int(w_bf16.shape[1])
+    x_f = audio_acts.detach().to(torch.float32)
+    w_f = w_bf16.detach().to(torch.float32)
+    if pre_quant_scale is not None and pre_quant_scale.numel() == in_f:
+        pqs = pre_quant_scale.detach().to(device=x_f.device, dtype=torch.float32).view(1, in_f)
+        x_f = x_f * pqs
+        w_f = w_f / pqs.clamp(min=1e-6)
+    if smooth_scales is not None and smooth_scales.numel() == in_f:
+        ss = smooth_scales.detach().to(device=x_f.device, dtype=torch.float32).view(1, in_f)
+        x_f = x_f / ss.clamp(min=1e-6)
+        w_f = w_f * ss
+
+    if rotation_block_size > 0 and in_f % rotation_block_size == 0:
+        x_rot = apply_convrot(x_f, block_size=rotation_block_size, kind=convrot_kind)
+        w_rot = apply_convrot(w_f, block_size=rotation_block_size, kind=convrot_kind)
+    else:
+        x_rot = x_f
+        w_rot = w_f
+
+    # 1. Activation-weighted orthonormal audio subspace PCA basis (Q_a, Sigma_x) minimizing E[||(dW - UV)x||^2]
+    _, s_act, vt_act = torch.linalg.svd(x_rot, full_matrices=False)
+    k_basis = min(int(basis_rank), int(vt_act.shape[0]))
+    q_a = vt_act[:k_basis].T.contiguous()  # (in_f, k_basis)
+    s_keep = s_act[:k_basis]
+    s_floor = float(s_keep[0].item()) * 1e-4 if s_keep.numel() > 0 else 1e-6
+    s_safe = s_keep.clamp(min=max(s_floor, 1e-6))
+
+    # 2. Weighted projection (dW @ Q_a @ Sigma_x) and closed-form optimal rank-r factorization
+    delta_w = w_rot - w_quant_rot.detach().to(device=w_rot.device, dtype=torch.float32)
+    m_proj = (delta_w @ q_a) * s_safe.unsqueeze(0)  # (out_f, k_basis)
+    u_p, s_p, vh_p = torch.linalg.svd(m_proj, full_matrices=False)
+    k_res = min(int(residual_rank), int(s_p.numel()))
+    s_sqrt = torch.sqrt(s_p[:k_res].clamp(min=0.0))
+    u_a = (u_p[:, :k_res] * s_sqrt.unsqueeze(0)).to(torch.bfloat16).contiguous()
+    v_coeff = (s_sqrt.unsqueeze(1) * vh_p[:k_res]) / s_safe.unsqueeze(0)
+    v_a = (v_coeff @ q_a.T).to(torch.bfloat16).contiguous()
+    return u_a, v_a
+
+
+@torch.no_grad()
+def export_ma_w4a8_with_as_svd(
+    bf16_checkpoint_path: str | Path,
+    output_path: str | Path,
+    *,
+    transformer_config_dir: str | Path | None = None,
+    group_size: int = 128,
+    rotation_block_size: int = 32,
+    convrot_kind: str = "b4_kronecker",
+    double_quant: bool = True,
+    audio_activations: dict[str, torch.Tensor] | None = None,
+    as_svd_rank: int = 16,
+    device: str = "cpu",
+) -> dict[str, Any]:
+    """Offline export of `pruned_bf16` -> `MA-W4A8-g128` (`svd_rank=0`) + optional `AS-SVD` `.pt`.
+
+    Avoids running `30+ min` full-matrix SVD on CPU during inference/benchmark startup (Trap 1 fix).
+    """
+    from minimax_h3_foundry.models.checkpoint_io import UnifiedCheckpointLoader
+    from minimax_h3_foundry.utils.env_guard import validate_path_under_home
+
+    out_p = validate_path_under_home(output_path, allow_missing=True)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+
+    loader = UnifiedCheckpointLoader()
+    model, bundle = loader.load_comfy_transformer(
+        bf16_checkpoint_path,
+        config_path=transformer_config_dir,
+        device=device,
+        torch_dtype=torch.bfloat16,
+    )
+
+    q_cfg = QuantConfig(
+        mode="w4a8_convrot",
+        group_size=group_size,
+        double_quant=double_quant,
+        rotation_block_size=rotation_block_size,
+        convrot_kind=convrot_kind,
+        svd_rank=0,
+        protect_audio_tokens=True,
+        protect_output_heads=True,
+    )
+    engine = PTQEngine(q_cfg)
+    # Also protect `token_refiner` in BF16 alongside `proj_out`/`audio_proj_out`/`time_embedder`
+    named_mods = dict(model.named_modules())
+    orig_bf16_weights: dict[str, torch.Tensor] = {}
+    if audio_activations:
+        for mod_name in audio_activations:
+            mod = named_mods.get(mod_name)
+            if isinstance(mod, nn.Linear) and not engine.is_protected_module(mod_name) and "token_refiner" not in mod_name:
+                orig_bf16_weights[mod_name] = mod.weight.detach().cpu()
+
+    # Quantize strictly transformer_blocks.* linears (leaving token_refiner & heads in BF16/FP32)
+    quantized_layers = 0
+    for blk_idx, blk in enumerate(getattr(model, "transformer_blocks", [])):
+        _, rep = engine.quantize_model(blk, q_cfg)
+        quantized_layers += int(rep["quantized_layers"])
+
+    as_svd_residuals: dict[str, dict[str, torch.Tensor]] = {}
+    if audio_activations:
+        for name, mod in model.named_modules():
+            if isinstance(mod, QuantizedLinear) and name in audio_activations and name in orig_bf16_weights:
+                w_q_rot = mod.dequantize_weight(torch.float32)
+                u_a, v_a = build_as_svd_residual(
+                    orig_bf16_weights[name],
+                    w_q_rot,
+                    audio_activations[name],
+                    residual_rank=as_svd_rank,
+                    rotation_block_size=mod.cfg.rotation_block_size if mod._use_rotation else 0,
+                    convrot_kind=mod.cfg.convrot_kind,
+                    smooth_scales=mod.smooth_scales,
+                    pre_quant_scale=mod.pre_quant_scale if mod.pre_quant_scale.numel() > 0 else None,
+                )
+                mod.set_audio_subspace_residual(u_a, v_a)
+                as_svd_residuals[name] = {"U_a": u_a.cpu(), "V_a": v_a.cpu()}
+
+    payload = {
+        "format": "ma_w4a8_pt",
+        "quant_config": {
+            "mode": q_cfg.mode,
+            "group_size": q_cfg.group_size,
+            "double_quant": q_cfg.double_quant,
+            "rotation_block_size": q_cfg.rotation_block_size,
+            "convrot_kind": q_cfg.convrot_kind,
+            "svd_rank": 0,
+        },
+        "state_dict": {k: v.cpu() for k, v in model.state_dict().items()},
+        "adaln_t_table": bundle.adaln_t_table.cpu() if bundle.adaln_t_table is not None else None,
+        "norm_out_table": bundle.config.get("_norm_out_table"),
+        "t_grid": bundle.t_grid.cpu() if bundle.t_grid is not None else None,
+        "qkv_layout": bundle.qkv_layout,
+        "as_svd_residuals": as_svd_residuals,
+        "quantized_layers": quantized_layers,
+    }
+    torch.save(payload, out_p)
+    return {
+        "output_path": str(out_p),
+        "quantized_layers": quantized_layers,
+        "as_svd_layers": len(as_svd_residuals),
+        "size_bytes": out_p.stat().st_size,
+    }

@@ -1,0 +1,911 @@
+"""Post-Training Quantization (PTQ) Engine for MiniMax-H3.
+
+Supports:
+- `bf16`, `pruned_bf16`
+- `int8_convrot` (W8A8 with Block-32/256 ConvRot; parses `convrot_groupsize`)
+- `fp8_scaled` (E4M3FN with per-channel/tensor scale)
+- `w6a8` (genuinely packed 6-bit weights: 4 values -> 3 uint8 bytes = 0.75 B/param)
+- `w4a8_convrot` (packed INT4 weight with `g128` / double-quant 16GB budget + FWHT-32)
+- `w4a8_fwht32_svd` (packed INT4 + FWHT-32 + SVD low-rank residual branch)
+- `nf4` (4-bit NormalFloat codebook with `g128` + double-quantization)
+
+Enforces:
+- Strict protection for output/input heads (`proj_out`, `audio_proj_out`, `proj_in`, `audio_proj_in`,
+  `time_embedder`, `norm_q`, `norm_k`).
+- Strict protection for audio token rows (`token_tags == 2`) via model-level `ContextVar` + forward
+  hook (`attach_token_tags_hook`), splitting audio rows out of `torch._int_mm` rather than
+  disabling CUDA INT8 acceleration on the whole sequence.
+- Memory-safe BF16/FP16 GEMM execution (plus CUDA `torch._int_mm` dispatch), never inflating
+  20.1B weights to FP32 during forward passes.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Any, Iterator
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from minimax_h3_foundry.quant.convrot import (
+    apply_convrot,
+    compute_modality_aware_smooth_scales,
+    convrot_transform_weights,
+    fwht_block,
+)
+
+SUPPORTED_QUANT_MODES: tuple[str, ...] = (
+    "bf16",
+    "pruned_bf16",
+    "int8_convrot",
+    "fp8_scaled",
+    "w6a8",
+    "w4a8_convrot",
+    "w4a8_fwht32_svd",
+    "nf4",
+)
+
+PROTECTED_HEAD_PATTERNS: tuple[str, ...] = (
+    "proj_in",
+    "audio_proj_in",
+    "proj_out",
+    "audio_proj_out",
+    "time_embedder",
+    "norm_q",
+    "norm_k",
+)
+
+NF4_CODEBOOK: tuple[float, ...] = (
+    -1.0,
+    -0.6961928009986877,
+    -0.5250730514526367,
+    -0.39491748809814453,
+    -0.28444138169288635,
+    -0.18477343022823334,
+    -0.09105003625154495,
+    0.0,
+    0.07958029955625534,
+    0.16093020141124725,
+    0.24611230194568634,
+    0.33791524171829224,
+    0.44070982933044434,
+    0.5626170039176941,
+    0.7229568362236023,
+    1.0,
+)
+
+_NVFP4_E2M1_LUT: tuple[float, ...] = (
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+)
+
+_ACTIVE_TOKEN_TAGS: ContextVar[torch.Tensor | None] = ContextVar("_ACTIVE_TOKEN_TAGS", default=None)
+
+
+def set_active_token_tags(token_tags: torch.Tensor | None) -> Any:
+    """Set active sequence `token_tags` in ContextVar for automatic `QuantizedLinear` modality protection."""
+    return _ACTIVE_TOKEN_TAGS.set(token_tags)
+
+
+def get_active_token_tags() -> torch.Tensor | None:
+    """Retrieve currently active sequence `token_tags`, if set."""
+    return _ACTIVE_TOKEN_TAGS.get()
+
+
+@contextmanager
+def active_token_tags_context(token_tags: torch.Tensor | None) -> Iterator[None]:
+    """Scoped context setting active `token_tags` for all nested `QuantizedLinear` calls."""
+    tok = _ACTIVE_TOKEN_TAGS.set(token_tags)
+    try:
+        yield
+    finally:
+        _ACTIVE_TOKEN_TAGS.reset(tok)
+
+
+def attach_token_tags_hook(model: nn.Module) -> nn.Module:
+    """Attach forward pre/post hooks on `model` to propagate `token_tags` automatically."""
+    prev_pre = getattr(model, "_token_tags_pre_hook", None)
+    prev_post = getattr(model, "_token_tags_post_hook", None)
+    if prev_pre is not None:
+        prev_pre.remove()
+    if prev_post is not None:
+        prev_post.remove()
+
+    tokens_stack: list[Any] = []
+
+    def _pre_hook(_mod: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+        tags = kwargs.get("token_tags")
+        if tags is None and len(args) >= 6:
+            tags = args[5]
+        tokens_stack.append(_ACTIVE_TOKEN_TAGS.set(tags))
+
+    def _post_hook(_mod: nn.Module, _args: tuple[Any, ...], _output: Any) -> None:
+        if tokens_stack:
+            _ACTIVE_TOKEN_TAGS.reset(tokens_stack.pop())
+
+    model._token_tags_pre_hook = model.register_forward_pre_hook(_pre_hook, with_kwargs=True)  # type: ignore[attr-defined]
+    model._token_tags_post_hook = model.register_forward_hook(_post_hook)  # type: ignore[attr-defined]
+    return model
+
+
+def has_triton() -> bool:
+    return importlib.util.find_spec("triton") is not None
+
+
+def has_cu130_kernels() -> bool:
+    return importlib.util.find_spec("comfy_kitchen") is not None
+
+
+def pack_int4_uint8(q_int4: torch.Tensor) -> torch.Tensor:
+    """Pack unsigned 4-bit values `[0..15]` (`uint8`) two per byte along the last dim."""
+    q = q_int4.to(torch.uint8) & 0x0F
+    if q.shape[-1] % 2 != 0:
+        q = F.pad(q, (0, 1))
+    low = q[..., 0::2]
+    high = q[..., 1::2]
+    return (low | (high << 4)).contiguous()
+
+
+def unpack_int4_uint8(packed: torch.Tensor, orig_last_dim: int) -> torch.Tensor:
+    """Unpack 2-per-byte `uint8` tensor back to `[0..15]` `uint8` values."""
+    low = packed & 0x0F
+    high = (packed >> 4) & 0x0F
+    out = torch.stack([low, high], dim=-1).reshape(*packed.shape[:-1], packed.shape[-1] * 2)
+    return out[..., :orig_last_dim].contiguous()
+
+
+def pack_int6_uint8(q_int6: torch.Tensor) -> torch.Tensor:
+    """Pack unsigned 6-bit values `[0..63]` (`uint8`) 4 values into 3 `uint8` bytes (6.0 bpw)."""
+    q = q_int6.to(torch.uint8) & 0x3F
+    pad = (-q.shape[-1]) % 4
+    if pad > 0:
+        q = F.pad(q, (0, pad))
+    v0 = q[..., 0::4]
+    v1 = q[..., 1::4]
+    v2 = q[..., 2::4]
+    v3 = q[..., 3::4]
+    b0 = v0 | ((v1 & 0x03) << 6)
+    b1 = (v1 >> 2) | ((v2 & 0x0F) << 4)
+    b2 = (v2 >> 4) | (v3 << 2)
+    return torch.stack([b0, b1, b2], dim=-1).reshape(*q.shape[:-1], (q.shape[-1] // 4) * 3).contiguous()
+
+
+def unpack_int6_uint8(packed: torch.Tensor, orig_last_dim: int) -> torch.Tensor:
+    """Unpack 3-byte-per-4-element `uint8` buffer back to `[0..63]` `uint8` values."""
+    groups = packed.shape[-1] // 3
+    p = packed.reshape(*packed.shape[:-1], groups, 3)
+    b0 = p[..., 0]
+    b1 = p[..., 1]
+    b2 = p[..., 2]
+    v0 = b0 & 0x3F
+    v1 = (b0 >> 6) | ((b1 & 0x0F) << 2)
+    v2 = (b1 >> 4) | ((b2 & 0x03) << 4)
+    v3 = b2 >> 2
+    out = torch.stack([v0, v1, v2, v3], dim=-1).reshape(*packed.shape[:-1], groups * 4)
+    return out[..., :orig_last_dim].contiguous()
+
+
+def unswizzle_nvfp4_weight_scale(scale: torch.Tensor) -> torch.Tensor:
+    """Unswizzle Comfy/CUTLASS `(M//128, K16//4, 32, 4, 4)` NVFP4 block scales to `(M, K16)`."""
+    if scale.ndim != 2:
+        return scale
+    m_rows, k_blocks = scale.shape
+    if m_rows % 128 == 0 and k_blocks >= 4 and k_blocks % 4 == 0:
+        return (
+            scale.reshape(m_rows // 128, k_blocks // 4, 32, 4, 4)
+            .permute(0, 3, 2, 1, 4)
+            .reshape(m_rows, k_blocks)
+            .contiguous()
+        )
+    return scale
+
+
+def unpack_w6a8_split_int8(packed: torch.Tensor, in_features: int) -> torch.Tensor:
+    """Unpack Comfy-Org `w6a8_int8` (`split_4_2_off`) `[out, in*3/4]` int8 into signed `[-32, 31]`."""
+    raw_u8 = packed.view(torch.uint8)
+    n4 = in_features // 2
+    p4 = raw_u8[..., :n4]
+    p2 = raw_u8[..., n4:]
+    low4 = torch.stack([p4 & 0x0F, (p4 >> 4) & 0x0F], dim=-1).reshape(*packed.shape[:-1], in_features).to(torch.int16)
+    hi2 = torch.stack(
+        [p2 & 0x03, (p2 >> 2) & 0x03, (p2 >> 4) & 0x03, (p2 >> 6) & 0x03], dim=-1
+    ).reshape(*packed.shape[:-1], in_features).to(torch.int16)
+    return (low4 | (hi2 << 4)) - 32
+
+
+@dataclass
+class QuantConfig:
+    """Unified quantization configuration across PTQ & 16GB/24GB deployment tiers."""
+
+    mode: str = "int8_convrot"
+    group_size: int = 128
+    double_quant: bool = True
+    rotation_block_size: int = 32
+    convrot_kind: str = "sylvester"
+    svd_rank: int = 32
+    protect_audio_tokens: bool = True
+    protect_output_heads: bool = True
+    modality_weights: tuple[float, float, float] = (0.45, 0.20, 0.35)
+    prefer_triton_fallback: bool = True
+
+    def __post_init__(self) -> None:
+        if self.mode not in SUPPORTED_QUANT_MODES:
+            raise ValueError(
+                f"Unsupported quant mode {self.mode!r}; supported: {SUPPORTED_QUANT_MODES}"
+            )
+        if self.group_size < 16 or (self.group_size & (self.group_size - 1)) != 0:
+            raise ValueError(f"group_size must be a power of 2 >= 16, got {self.group_size}")
+
+
+def _quantize_groupwise_asymmetric(
+    w: torch.Tensor,
+    bits: int,
+    group_size: int,
+    double_quant: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Asymmetric group-wise integer quantization returning `(q_int, scale, w_min, super_scale)`."""
+    out_f, in_f = w.shape
+    pad = (-in_f) % group_size
+    w_fp32 = F.pad(w.to(torch.float32), (0, pad)) if pad > 0 else w.to(torch.float32)
+    num_groups = w_fp32.shape[1] // group_size
+    wg = w_fp32.view(out_f, num_groups, group_size)
+
+    w_min = wg.amin(dim=-1)
+    w_max = wg.amax(dim=-1)
+    qmax = float((1 << bits) - 1)
+    scale = ((w_max - w_min) / qmax).clamp(min=1e-8)
+    q = torch.clamp(torch.round((wg - w_min.unsqueeze(-1)) / scale.unsqueeze(-1)), 0, qmax)
+
+    super_scale: torch.Tensor | None = None
+    if double_quant:
+        s_max = scale.amax(dim=-1, keepdim=True).clamp(min=1e-8)
+        super_scale = (s_max / 255.0).squeeze(-1)
+        scale_q = torch.clamp(torch.round(scale / s_max * 255.0), 1, 255).to(torch.uint8)
+        scale_out = scale_q
+    else:
+        scale_out = scale.to(torch.float16)
+
+    return q.reshape(out_f, -1)[:, :in_f].contiguous(), scale_out, w_min.to(torch.float16), super_scale
+
+
+def _dequantize_groupwise_asymmetric(
+    q_vals: torch.Tensor,
+    scale: torch.Tensor,
+    w_min: torch.Tensor,
+    super_scale: torch.Tensor | None,
+    group_size: int,
+    in_features: int,
+    *,
+    dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    out_f = q_vals.shape[0]
+    pad = (-in_features) % group_size
+    qf = F.pad(q_vals.to(dtype), (0, pad)) if pad > 0 else q_vals.to(dtype)
+    qg = qf.view(out_f, -1, group_size)
+
+    if super_scale is not None:
+        s_eff = scale.to(dtype) * super_scale.to(dtype).unsqueeze(-1)
+    else:
+        s_eff = scale.to(dtype)
+
+    w_deq = qg * s_eff.unsqueeze(-1) + w_min.to(dtype).unsqueeze(-1)
+    return w_deq.reshape(out_f, -1)[:, :in_features]
+
+
+def _quantize_nf4(
+    w: torch.Tensor,
+    group_size: int,
+    double_quant: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """NF4 codebook quantization with `group_size` and optional double-quantization."""
+    out_f, in_f = w.shape
+    pad = (-in_f) % group_size
+    w_fp32 = F.pad(w.to(torch.float32), (0, pad)) if pad > 0 else w.to(torch.float32)
+    wg = w_fp32.view(out_f, -1, group_size)
+
+    absmax = wg.abs().amax(dim=-1).clamp(min=1e-8)
+    normed = wg / absmax.unsqueeze(-1)
+    codebook = torch.tensor(NF4_CODEBOOK, dtype=torch.float32, device=w.device)
+    idx = (normed.unsqueeze(-1) - codebook).abs().argmin(dim=-1).to(torch.uint8)
+    packed = pack_int4_uint8(idx.reshape(out_f, -1)[:, :in_f])
+
+    super_scale: torch.Tensor | None = None
+    if double_quant:
+        s_max = absmax.amax(dim=-1, keepdim=True).clamp(min=1e-8)
+        super_scale = (s_max / 255.0).squeeze(-1)
+        scale_out = torch.clamp(torch.round(absmax / s_max * 255.0), 1, 255).to(torch.uint8)
+    else:
+        scale_out = absmax.to(torch.float16)
+
+    return packed, scale_out, super_scale
+
+
+def _quantize_activations_modality_aware(
+    x: torch.Tensor,
+    token_tags: torch.Tensor | None,
+    *,
+    protect_audio_tokens: bool,
+    bits: int = 8,
+) -> torch.Tensor:
+    """Dynamic per-modality activation quantization protecting `token_tags == 2` audio rows."""
+    if x.ndim < 2:
+        return x
+    qmax = float((1 << (bits - 1)) - 1)  # 127 for INT8
+
+    if token_tags is None or x.shape[-2] != token_tags.numel():
+        amax = x.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
+        scale = amax / qmax
+        return torch.clamp(torch.round(x / scale), -qmax, qmax) * scale
+
+    tags = token_tags.to(device=x.device)
+    out = torch.empty_like(x)
+    for tag_val in (0, 1, 2):
+        mask = tags == tag_val
+        if not bool(mask.any()):
+            continue
+        x_slice = x[..., mask, :]
+        if tag_val == 2 and protect_audio_tokens:
+            out[..., mask, :] = x_slice
+            continue
+        amax = x_slice.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
+        scale = amax / qmax
+        out[..., mask, :] = torch.clamp(torch.round(x_slice / scale), -qmax, qmax) * scale
+    return out
+
+
+class QuantizedLinear(nn.Module):
+    """Unified quantized linear layer with ConvRot/FWHT, Comfy-Org loading, and audio protection."""
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        cfg: QuantConfig,
+        *,
+        bias: bool = False,
+        name: str = "",
+    ) -> None:
+        super().__init__()
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        self.cfg = cfg
+        self.layer_name = name
+        self.mode = cfg.mode
+        self.backend_path = (
+            "cu130"
+            if has_cu130_kernels()
+            else ("triton_fallback" if has_triton() else "pytorch_fallback")
+        )
+        self._use_rotation = cfg.mode in ("int8_convrot", "w4a8_convrot", "w4a8_fwht32_svd") and (
+            in_features % cfg.rotation_block_size == 0
+        )
+
+        self.register_buffer("smooth_scales", torch.ones(in_features, dtype=torch.float32), persistent=True)
+        self.register_buffer("pre_quant_scale", torch.empty(0, dtype=torch.float32), persistent=True)
+        self.register_buffer("qweight", torch.empty(0, dtype=torch.uint8), persistent=True)
+        self.register_buffer("w_scale", torch.empty(0, dtype=torch.float16), persistent=True)
+        self.register_buffer("w_s_rel", torch.empty(0, dtype=torch.float16), persistent=True)
+        self.register_buffer("w_min", torch.empty(0, dtype=torch.float16), persistent=True)
+        self.register_buffer("super_scale", torch.empty(0, dtype=torch.float32), persistent=True)
+        self.register_buffer("input_scale", torch.empty(0, dtype=torch.float32), persistent=True)
+        self.register_buffer("lora_u", torch.empty(0, dtype=torch.float16), persistent=True)
+        self.register_buffer("lora_v", torch.empty(0, dtype=torch.float16), persistent=True)
+        self._lora_adapters: list[tuple[torch.Tensor, torch.Tensor, float]] = []
+
+        if bias:
+            self.bias = nn.Parameter(torch.zeros(out_features, dtype=torch.bfloat16))
+        else:
+            self.register_parameter("bias", None)
+
+    @classmethod
+    @torch.no_grad()
+    def from_comfy_quant(
+        cls,
+        weight: torch.Tensor,
+        meta: Any,
+        *,
+        bias: torch.Tensor | None = None,
+        name: str = "",
+        group_size: int = 128,
+        rotation_block_size: int = 32,
+        protect_audio_tokens: bool = True,
+    ) -> "QuantizedLinear":
+        """Instantiate `QuantizedLinear` directly from pre-quantized `Comfy-Org` weights & scales.
+
+        Handles:
+        - `int8_convrot` / `int8_tensorwise` (`convrot_groupsize=256`, 1D-squeezed `(out,)` scale)
+        - `w6a8_int8` (`I8 [out, in*3/4]` split 4+2 packed + `weight_s_channel` + `weight_s_rel`)
+        - `nvfp4_awq` / `nvfp4` (packed `U8 [out, in/2]` + `weight_scale` + `weight_scale_2` + `pre_quant_scale`)
+        - `fp8_scaled`
+        """
+        raw_fmt = str(getattr(meta, "format", "int8_convrot"))
+        extra = getattr(meta, "extra", None)
+        is_convrot = (
+            getattr(meta, "convrot", None)
+            if getattr(meta, "convrot", None) is not None
+            else (
+                extra.get("convrot", "convrot" in raw_fmt)
+                if isinstance(extra, dict)
+                else ("convrot" in raw_fmt)
+            )
+        )
+
+        if raw_fmt == "w6a8_int8":
+            mapped_mode = "w6a8"
+        elif raw_fmt == "int8_tensorwise":
+            mapped_mode = "int8_convrot"
+        elif raw_fmt in ("nvfp4_awq", "nvfp4"):
+            mapped_mode = "w4a8_convrot"
+        elif raw_fmt in SUPPORTED_QUANT_MODES:
+            mapped_mode = raw_fmt
+        else:
+            mapped_mode = "fp8_scaled"
+
+        convrot_gs = getattr(meta, "convrot_groupsize", None)
+        if convrot_gs is None and isinstance(extra, dict):
+            convrot_gs = extra.get("convrot_groupsize")
+
+        eff_rot_bs = int(convrot_gs or rotation_block_size)
+        eff_gs = int(getattr(meta, "group_size", None) or (32 if raw_fmt == "w6a8_int8" else group_size))
+        convrot_kind = getattr(meta, "convrot_kind", None) or "b4_kronecker"
+
+        if raw_fmt in ("nvfp4_awq", "nvfp4") and weight.dtype == torch.uint8:
+            in_f = weight.shape[1] * 2
+        elif raw_fmt == "w6a8_int8":
+            in_f = (weight.shape[1] * 4) // 3
+        else:
+            in_f = weight.shape[1]
+        out_f = weight.shape[0]
+
+        cfg = QuantConfig(
+            mode=mapped_mode,
+            group_size=eff_gs,
+            double_quant=getattr(meta, "weight_scale_2", None) is not None,
+            rotation_block_size=eff_rot_bs,
+            convrot_kind=str(convrot_kind),
+            protect_audio_tokens=protect_audio_tokens,
+        )
+        layer = cls(in_f, out_f, cfg, bias=bias is not None, name=name)
+        layer._comfy_raw_format = "nvfp4_awq" if raw_fmt in ("nvfp4_awq", "nvfp4") else raw_fmt
+        layer._use_rotation = bool(is_convrot) and (in_f % eff_rot_bs == 0)
+
+        layer.qweight = weight.detach().contiguous()
+        pqs = getattr(meta, "pre_quant_scale", None)
+        if isinstance(pqs, torch.Tensor):
+            layer.pre_quant_scale = pqs.detach().contiguous()
+
+        ws_ch = getattr(meta, "weight_s_channel", None)
+        ws_rel = getattr(meta, "weight_s_rel", None)
+        ws = ws_ch if ws_ch is not None else getattr(meta, "weight_scale", None)
+        if ws is not None:
+            if isinstance(ws, torch.Tensor):
+                ws_t = ws.detach()
+                if ws_t.ndim == 2 and ws_t.shape[1] == 1:
+                    ws_t = ws_t.squeeze(-1)
+                if raw_fmt in ("nvfp4_awq", "nvfp4"):
+                    ws_t = unswizzle_nvfp4_weight_scale(ws_t)
+                layer.w_scale = ws_t.contiguous()
+            else:
+                layer.w_scale = torch.tensor([float(ws)], dtype=torch.float32)
+        if isinstance(ws_rel, torch.Tensor):
+            layer.w_s_rel = ws_rel.detach().contiguous()
+
+        ws2 = getattr(meta, "weight_scale_2", None)
+        if ws2 is not None:
+            layer.super_scale = (
+                ws2.detach().contiguous()
+                if isinstance(ws2, torch.Tensor)
+                else torch.tensor([float(ws2)], dtype=torch.float32)
+            )
+        inp_s = getattr(meta, "input_scale", None)
+        if inp_s is not None:
+            layer.input_scale = (
+                inp_s.detach().contiguous()
+                if isinstance(inp_s, torch.Tensor)
+                else torch.tensor([float(inp_s)], dtype=torch.float32)
+            )
+        if bias is not None:
+            layer.bias = nn.Parameter(bias.detach().clone())
+        return layer
+
+    @classmethod
+    @torch.no_grad()
+    def from_linear(
+        cls,
+        linear: nn.Linear,
+        cfg: QuantConfig,
+        *,
+        act_stats: dict[int, torch.Tensor] | None = None,
+        name: str = "",
+    ) -> "QuantizedLinear":
+        layer = cls(
+            linear.in_features,
+            linear.out_features,
+            cfg,
+            bias=linear.bias is not None,
+            name=name,
+        )
+        if linear.bias is not None:
+            layer.bias = nn.Parameter(linear.bias.detach().clone())
+
+        w = linear.weight.detach()
+        mod_w = {0: cfg.modality_weights[0], 1: cfg.modality_weights[1], 2: cfg.modality_weights[2]}
+        use_rot = (
+            cfg.mode in ("int8_convrot", "w4a8_convrot", "w4a8_fwht32_svd")
+            and (w.shape[1] % cfg.rotation_block_size == 0)
+        )
+        if use_rot:
+            scales = (
+                compute_modality_aware_smooth_scales(act_stats, w, modality_weights=mod_w)
+                if act_stats
+                else torch.ones(w.shape[1], dtype=torch.float32, device=w.device)
+            )
+            w_eff, scales = convrot_transform_weights(
+                w,
+                block_size=cfg.rotation_block_size,
+                smooth_scales=scales,
+                kind=cfg.convrot_kind,
+            )
+            layer.smooth_scales = scales.cpu()
+        else:
+            w_eff = w
+            layer.smooth_scales = torch.ones(w.shape[1], dtype=torch.float32)
+
+        layer._use_rotation = use_rot
+
+        if cfg.mode == "int8_convrot":
+            w_f = w_eff.to(torch.float32)
+            row_max = w_f.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+            s = row_max / 127.0
+            q = torch.clamp(torch.round(w_f / s), -127, 127).to(torch.int8)
+            layer.qweight = q.cpu()
+            layer.w_scale = s.squeeze(-1).to(torch.float16).cpu()
+
+        elif cfg.mode == "fp8_scaled":
+            w_f = w_eff.to(torch.float32)
+            fp8_max = 448.0
+            row_max = w_f.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+            s = row_max / fp8_max
+            fp8_dtype = getattr(torch, "float8_e4m3fn", torch.float16)
+            layer.qweight = (w_f / s).to(fp8_dtype).cpu()
+            layer.w_scale = s.squeeze(-1).to(torch.float32).cpu()
+
+        elif cfg.mode == "w6a8":
+            q_vals, s, w_min, sup = _quantize_groupwise_asymmetric(
+                w_eff, bits=6, group_size=cfg.group_size, double_quant=cfg.double_quant
+            )
+            layer.qweight = pack_int6_uint8(q_vals).cpu()
+            layer.w_scale = s.cpu()
+            layer.w_min = w_min.cpu()
+            if sup is not None:
+                layer.super_scale = sup.cpu()
+
+        elif cfg.mode in ("w4a8_convrot", "w4a8_fwht32_svd"):
+            q_vals, s, w_min, sup = _quantize_groupwise_asymmetric(
+                w_eff, bits=4, group_size=cfg.group_size, double_quant=cfg.double_quant
+            )
+            layer.qweight = pack_int4_uint8(q_vals).cpu()
+            layer.w_scale = s.cpu()
+            layer.w_min = w_min.cpu()
+            if sup is not None:
+                layer.super_scale = sup.cpu()
+
+            if cfg.mode == "w4a8_fwht32_svd" and cfg.svd_rank > 0:
+                w_deq = _dequantize_groupwise_asymmetric(
+                    q_vals, s, w_min, sup, cfg.group_size, w_eff.shape[1], dtype=torch.float32
+                )
+                residual = (w_eff.to(torch.float32) - w_deq).cpu()
+                r = min(cfg.svd_rank, residual.shape[0], residual.shape[1])
+                u, sv, vh = torch.linalg.svd(residual, full_matrices=False)
+                sqrt_s = torch.sqrt(sv[:r].clamp(min=0.0))
+                layer.lora_u = (u[:, :r] * sqrt_s.unsqueeze(0)).to(torch.float16).contiguous()
+                layer.lora_v = (sqrt_s.unsqueeze(1) * vh[:r, :]).to(torch.float16).contiguous()
+
+        elif cfg.mode == "nf4":
+            packed, s, sup = _quantize_nf4(w_eff, group_size=cfg.group_size, double_quant=cfg.double_quant)
+            layer.qweight = packed.cpu()
+            layer.w_scale = s.cpu()
+            if sup is not None:
+                layer.super_scale = sup.cpu()
+
+        return layer
+
+    def _apply_scale_broadcast(self, w: torch.Tensor, s: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        s_cast = s.to(device=w.device, dtype=dtype)
+        if s_cast.ndim == 0 or s_cast.numel() == 1:
+            return w * s_cast
+        if s_cast.ndim == 1 and s_cast.shape[0] == w.shape[0]:
+            return w * s_cast.unsqueeze(-1)
+        if s_cast.ndim == 2 and s_cast.shape[0] == w.shape[0] and s_cast.shape[1] != w.shape[1]:
+            if s_cast.shape[1] == 1:
+                return w * s_cast
+            gs = max(1, w.shape[1] // s_cast.shape[1])
+            if gs * s_cast.shape[1] == w.shape[1]:
+                return (w.view(w.shape[0], s_cast.shape[1], gs) * s_cast.unsqueeze(-1)).reshape_as(w)
+        return w * s_cast
+
+    def dequantize_weight(self, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+        dev = self.qweight.device
+        raw_fmt = getattr(self, "_comfy_raw_format", None)
+        if raw_fmt == "nvfp4_awq" and self.qweight.dtype == torch.uint8:
+            high_nib = ((self.qweight >> 4) & 0x0F).to(torch.long)
+            low_nib = (self.qweight & 0x0F).to(torch.long)
+            lut = torch.tensor(_NVFP4_E2M1_LUT, dtype=dtype, device=dev)
+            w = torch.stack([lut[high_nib], lut[low_nib]], dim=-1).reshape(self.out_features, self.in_features)
+            if self.w_scale.numel() > 0:
+                w = self._apply_scale_broadcast(w, self.w_scale, dtype)
+            if self.super_scale.numel() > 0:
+                w = w * self.super_scale.to(device=dev, dtype=dtype)
+            return w
+
+        if raw_fmt == "w6a8_int8":
+            q_signed = unpack_w6a8_split_int8(self.qweight, self.in_features).to(dtype)
+            s_ch = self.w_scale.to(device=dev, dtype=dtype).view(self.out_features, 1)
+            if self.w_s_rel.numel() > 0:
+                s_rel = self.w_s_rel.to(device=dev, dtype=dtype)
+                gs = max(1, self.in_features // s_rel.shape[1])
+                scale_full = (s_ch * s_rel).repeat_interleave(gs, dim=1)[:, : self.in_features]
+            else:
+                scale_full = s_ch
+            return q_signed * scale_full
+
+        if self.mode in ("int8_convrot", "fp8_scaled"):
+            w = self.qweight.to(dtype)
+            if self.w_scale.numel() > 0:
+                w = self._apply_scale_broadcast(w, self.w_scale, dtype)
+            return w
+        if self.mode == "w6a8":
+            if self.w_min.numel() == 0:
+                w = self.qweight.to(dtype)
+                return self._apply_scale_broadcast(w, self.w_scale, dtype) if self.w_scale.numel() > 0 else w
+            unpacked = unpack_int6_uint8(self.qweight, self.in_features)
+            sup = self.super_scale if self.super_scale.numel() > 0 else None
+            return _dequantize_groupwise_asymmetric(
+                unpacked, self.w_scale, self.w_min, sup, self.cfg.group_size, self.in_features, dtype=dtype
+            )
+        if self.mode in ("w4a8_convrot", "w4a8_fwht32_svd"):
+            unpacked = unpack_int4_uint8(self.qweight, self.in_features)
+            sup = self.super_scale if self.super_scale.numel() > 0 else None
+            w = _dequantize_groupwise_asymmetric(
+                unpacked, self.w_scale, self.w_min, sup, self.cfg.group_size, self.in_features, dtype=dtype
+            )
+            if self.mode == "w4a8_fwht32_svd" and self.lora_u.numel() > 0:
+                w = w + self.lora_u.to(dtype) @ self.lora_v.to(dtype)
+            return w
+        if self.mode == "nf4":
+            idx = unpack_int4_uint8(self.qweight, self.in_features).to(torch.long)
+            pad = (-self.in_features) % self.cfg.group_size
+            if pad > 0:
+                idx = F.pad(idx, (0, pad))
+            idx_g = idx.view(self.out_features, -1, self.cfg.group_size)
+            codebook = torch.tensor(NF4_CODEBOOK, dtype=dtype, device=dev)
+            vals = codebook[idx_g]
+            if self.super_scale.numel() > 0:
+                s = self.w_scale.to(dtype) * self.super_scale.to(dtype).unsqueeze(-1)
+            else:
+                s = self.w_scale.to(dtype)
+            return (vals * s.unsqueeze(-1)).reshape(self.out_features, -1)[:, : self.in_features]
+        raise RuntimeError(f"Unexpected mode {self.mode!r}")
+
+    def _cuda_int8_mm_2d(self, x_2d: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+        m = x_2d.shape[0]
+        pad_m = (-m) % 8
+        x_pad = F.pad(x_2d, (0, 0, 0, pad_m)) if pad_m > 0 else x_2d
+        if x_pad.shape[0] <= 16:
+            pad_extra = 24 - x_pad.shape[0]
+            x_pad = F.pad(x_pad, (0, 0, 0, pad_extra))
+        amax = x_pad.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
+        x_scale = amax / 127.0
+        x_int8 = torch.clamp(torch.round(x_pad / x_scale), -127, 127).to(torch.int8)
+        acc_i32 = torch._int_mm(x_int8, self.qweight.t())
+
+        ws = self.w_scale.to(device=acc_i32.device, dtype=out_dtype)
+        if ws.ndim == 2 and ws.shape[1] == 1:
+            ws = ws.squeeze(-1)
+        ws_row = ws.unsqueeze(0) if ws.numel() == self.out_features else ws.view(1, 1)
+        out_pad = acc_i32.to(out_dtype) * x_scale.to(out_dtype) * ws_row
+        if self.bias is not None:
+            out_pad = out_pad + self.bias.to(device=out_pad.device, dtype=out_dtype)
+        return out_pad[:m]
+
+    def _try_cuda_int8_mm(
+        self,
+        x_rot: torch.Tensor,
+        token_tags: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        """Fast CUDA `torch._int_mm` path for `int8_convrot` splitting out protected audio rows."""
+        if (
+            not x_rot.is_cuda
+            or getattr(self, "_comfy_raw_format", None) == "w6a8_int8"
+            or self.qweight.dtype != torch.int8
+            or not hasattr(torch, "_int_mm")
+            or x_rot.ndim < 2
+            or (self.in_features % 8 != 0)
+            or (self.out_features % 8 != 0)
+        ):
+            return None
+
+        ws = self.w_scale
+        if ws.numel() not in (1, self.out_features):
+            return None
+
+        compute_dtype = x_rot.dtype if x_rot.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+        has_audio_split = (
+            token_tags is not None
+            and self.cfg.protect_audio_tokens
+            and x_rot.shape[-2] == token_tags.numel()
+            and bool((token_tags == 2).any())
+        )
+        if not has_audio_split:
+            x_2d = x_rot.reshape(-1, self.in_features)
+            if x_2d.shape[0] <= 16:
+                return None
+            return self._cuda_int8_mm_2d(x_2d, compute_dtype).reshape(*x_rot.shape[:-1], self.out_features).to(x_rot.dtype)
+
+        # Isolate protected audio rows (`token_tags == 2`) while running 98.75% of tokens via _int_mm
+        tags = token_tags.to(device=x_rot.device)
+        non_aud_mask = tags != 2
+        aud_mask = ~non_aud_mask
+        out = x_rot.new_empty((*x_rot.shape[:-1], self.out_features), dtype=compute_dtype)
+
+        if bool(non_aud_mask.any()):
+            x_na = x_rot[..., non_aud_mask, :].reshape(-1, self.in_features)
+            out[..., non_aud_mask, :] = self._cuda_int8_mm_2d(x_na, compute_dtype).reshape(
+                *x_rot.shape[:-2], int(non_aud_mask.sum().item()), self.out_features
+            )
+
+        if bool(aud_mask.any()):
+            w_deq = self.dequantize_weight(dtype=compute_dtype).to(device=x_rot.device)
+            b = self.bias.to(device=x_rot.device, dtype=compute_dtype) if self.bias is not None else None
+            out[..., aud_mask, :] = F.linear(x_rot[..., aud_mask, :].to(compute_dtype), w_deq, b)
+
+        return out.to(x_rot.dtype)
+
+    def add_lora_adapter(self, lora_a: torch.Tensor, lora_b: torch.Tensor, scale: float) -> None:
+        self._lora_adapters.append((lora_a.detach(), lora_b.detach(), float(scale)))
+
+    def clear_lora_adapters(self) -> None:
+        self._lora_adapters.clear()
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        token_tags: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        orig_dtype = x.dtype
+        eff_tags = token_tags if token_tags is not None else get_active_token_tags()
+
+        compute_dtype = orig_dtype if orig_dtype in (torch.bfloat16, torch.float16) else (
+            torch.bfloat16 if x.is_cuda else torch.float32
+        )
+
+        x_eff = x
+        if self.pre_quant_scale.numel() > 0:
+            x_eff = x_eff * self.pre_quant_scale.to(device=x.device, dtype=x.dtype)
+        if not torch.all(self.smooth_scales == 1.0):
+            x_eff = x_eff / self.smooth_scales.to(device=x.device, dtype=x.dtype)
+
+        if self._use_rotation and self.in_features % self.cfg.rotation_block_size == 0:
+            x_eff = apply_convrot(
+                x_eff,
+                block_size=self.cfg.rotation_block_size,
+                kind=self.cfg.convrot_kind,
+            )
+
+        if self.mode == "int8_convrot":
+            fast_out = self._try_cuda_int8_mm(x_eff, eff_tags)
+            if fast_out is not None:
+                out = fast_out
+                if self._lora_adapters:
+                    for la, lb, lscale in self._lora_adapters:
+                        la_c = la.to(device=x.device, dtype=compute_dtype)
+                        lb_c = lb.to(device=x.device, dtype=compute_dtype)
+                        out = out + (F.linear(F.linear(x.to(compute_dtype), la_c), lb_c) * lscale).to(orig_dtype)
+                return out
+
+        if self.mode in ("int8_convrot", "w6a8", "w4a8_convrot", "w4a8_fwht32_svd") and (
+            getattr(self, "_comfy_raw_format", None) != "nvfp4_awq"
+        ):
+            x_eff = _quantize_activations_modality_aware(
+                x_eff,
+                eff_tags,
+                protect_audio_tokens=self.cfg.protect_audio_tokens,
+                bits=8,
+            )
+
+        w_deq = self.dequantize_weight(dtype=compute_dtype).to(device=x.device)
+        b = self.bias.to(device=x.device, dtype=compute_dtype) if self.bias is not None else None
+        out = F.linear(x_eff.to(compute_dtype), w_deq, b)
+        if self._lora_adapters:
+            for la, lb, lscale in self._lora_adapters:
+                la_c = la.to(device=x.device, dtype=compute_dtype)
+                lb_c = lb.to(device=x.device, dtype=compute_dtype)
+                out = out + F.linear(F.linear(x.to(compute_dtype), la_c), lb_c) * lscale
+        return out.to(orig_dtype)
+
+
+class PTQEngine:
+    """Applies PTQ quantization across MiniMax-H3 modules with modality & head protection."""
+
+    def __init__(self, config: QuantConfig | None = None) -> None:
+        self.config = config or QuantConfig()
+
+    @staticmethod
+    def is_protected_module(name: str) -> bool:
+        """Protect input/output heads (`proj_out`, `audio_proj_out`, etc.) and norms from quantization."""
+        return any(pat in name for pat in PROTECTED_HEAD_PATTERNS)
+
+    def quantize_linear(
+        self,
+        linear: nn.Linear,
+        cfg: QuantConfig | None = None,
+        *,
+        act_stats: dict[int, torch.Tensor] | None = None,
+        name: str = "",
+    ) -> nn.Module:
+        eff_cfg = cfg or self.config
+        if eff_cfg.protect_output_heads and self.is_protected_module(name):
+            return linear
+        if eff_cfg.mode in ("bf16", "pruned_bf16"):
+            return linear.to(torch.bfloat16) if not self.is_protected_module(name) else linear
+        return QuantizedLinear.from_linear(linear, eff_cfg, act_stats=act_stats, name=name)
+
+    def quantize_model(
+        self,
+        model: nn.Module,
+        cfg: QuantConfig | None = None,
+        *,
+        calib_stats: dict[str, dict[int, torch.Tensor]] | None = None,
+    ) -> tuple[nn.Module, dict[str, Any]]:
+        eff_cfg = cfg or self.config
+        quantized_count = 0
+        protected_count = 0
+
+        def _replace(parent: nn.Module, prefix: str) -> None:
+            nonlocal quantized_count, protected_count
+            for child_name, child in list(parent.named_children()):
+                full_name = f"{prefix}.{child_name}" if prefix else child_name
+                if isinstance(child, nn.Linear):
+                    if eff_cfg.protect_output_heads and self.is_protected_module(full_name):
+                        protected_count += 1
+                        continue
+                    act_s = calib_stats.get(full_name) if calib_stats else None
+                    new_mod = self.quantize_linear(child, eff_cfg, act_stats=act_s, name=full_name)
+                    if new_mod is not child:
+                        setattr(parent, child_name, new_mod)
+                        quantized_count += 1
+                    else:
+                        quantized_count += 1
+                else:
+                    _replace(child, full_name)
+
+        _replace(model, "")
+        attach_token_tags_hook(model)
+        report = {
+            "mode": eff_cfg.mode,
+            "group_size": eff_cfg.group_size,
+            "double_quant": eff_cfg.double_quant,
+            "quantized_layers": quantized_count,
+            "protected_layers": protected_count,
+            "protect_audio_tokens": eff_cfg.protect_audio_tokens,
+            "backend_path": (
+                "cu130"
+                if has_cu130_kernels()
+                else ("triton_fallback" if has_triton() else "pytorch_fallback")
+            ),
+            "estimated_vram_bytes": self.estimate_vram_bytes(model),
+        }
+        return model, report
+
+    @staticmethod
+    def estimate_vram_bytes(model: nn.Module) -> int:
+        total = 0
+        for p in model.parameters():
+            total += p.numel() * p.element_size()
+        for b in model.buffers():
+            total += b.numel() * b.element_size()
+        return total

@@ -1,0 +1,658 @@
+"""Qwen3-VL Text Encoder Adapter & `MC-ARA` (4B/8B -> 5120) Conditioning Bridge.
+
+Enforces:
+- `num_hidden_layers >= 51` contract for native 32B conditioning (`hidden_states[50]` pre-norm,
+  matching `diffusers/modular_pipelines/minimax_h3/encoders.py:63-70`).
+- Real `Qwen3VLForConditionalGeneration` instantiation + `hidden_states[50]` extraction from
+  Diffusers `text_encoder` OR `Comfy-Org` `nvfp4_awq` / `int8_convrot` `.safetensors`
+  (via `QuantizedLinear.from_comfy_quant` so 15.7 GB `nvfp4_awq` fits on 1x RTX 4090).
+- `MC-ARA`: 2-layer SwiGLU + residual `ConditioningAdapter` projecting dynamically detected
+  `hidden_size` (4B=2560, 8B=4096, 32B=5120) -> `5120`, with `3x` acoustic/Ref2VA weighting.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from safetensors import safe_open
+
+from minimax_h3_foundry.models.checkpoint_io import (
+    ComfyQuantTensorMeta,
+    dequantize_comfy_tensor,
+    parse_comfy_quant_metadata,
+    read_safetensors_header,
+)
+from minimax_h3_foundry.quant.ptq_engine import QuantizedLinear
+from minimax_h3_foundry.utils.env_guard import validate_path_under_home
+
+MINIMAX_H3_TEXT_DIM = 5120
+MINIMAX_H3_TEXT_ENCODER_LAYER = 50
+MIN_QWEN3VL_HIDDEN_LAYERS = 51
+MINIMAX_H3_VIDEO_TAG = 0
+MINIMAX_H3_TEXT_TAG = 1
+
+
+def validate_qwen3vl_layer_contract(num_hidden_layers: int, target_layer: int = MINIMAX_H3_TEXT_ENCODER_LAYER) -> None:
+    """Enforce `num_hidden_layers > target_layer` (`>= 51` for `hidden_states[50]` pre-norm)."""
+    if int(num_hidden_layers) <= int(target_layer):
+        raise ValueError(
+            f"MiniMax-H3 conditions on `hidden_states[{target_layer}]` of Qwen3-VL, which requires "
+            f"`num_hidden_layers >= {target_layer + 1}` (layers 0..{target_layer} pre-norm), "
+            f"but got num_hidden_layers={num_hidden_layers}."
+        )
+
+
+def detect_qwen3vl_hidden_size(config_or_path: Any) -> int:
+    """Dynamically detect Qwen3-VL `hidden_size` from a config object, dict, or directory/file path."""
+    if isinstance(config_or_path, (str, Path)):
+        p = validate_path_under_home(config_or_path, allow_missing=False)
+        cfg_file = p / "config.json" if p.is_dir() else p
+        with cfg_file.open("r", encoding="utf-8") as fh:
+            cfg_dict = json.load(fh)
+        return detect_qwen3vl_hidden_size(cfg_dict)
+
+    if isinstance(config_or_path, dict):
+        text_cfg = config_or_path.get("text_config")
+        if isinstance(text_cfg, dict) and "hidden_size" in text_cfg:
+            return int(text_cfg["hidden_size"])
+        if "hidden_size" in config_or_path:
+            return int(config_or_path["hidden_size"])
+        raise KeyError("Could not find `hidden_size` or `text_config.hidden_size` in Qwen3-VL config.")
+
+    text_cfg = getattr(config_or_path, "text_config", None)
+    if text_cfg is not None and hasattr(text_cfg, "hidden_size"):
+        return int(text_cfg.hidden_size)
+    if hasattr(config_or_path, "hidden_size"):
+        return int(config_or_path.hidden_size)
+    raise TypeError(f"Unsupported config_or_path type for hidden_size detection: {type(config_or_path)}")
+
+
+def detect_qwen3vl_num_hidden_layers(config_or_path: Any) -> int:
+    """Extract `num_hidden_layers` from a Qwen3-VL config object, dict, or path."""
+    if isinstance(config_or_path, (str, Path)):
+        p = validate_path_under_home(config_or_path, allow_missing=False)
+        cfg_file = p / "config.json" if p.is_dir() else p
+        with cfg_file.open("r", encoding="utf-8") as fh:
+            cfg_dict = json.load(fh)
+        return detect_qwen3vl_num_hidden_layers(cfg_dict)
+
+    if isinstance(config_or_path, dict):
+        text_cfg = config_or_path.get("text_config")
+        if isinstance(text_cfg, dict) and "num_hidden_layers" in text_cfg:
+            return int(text_cfg["num_hidden_layers"])
+        if "num_hidden_layers" in config_or_path:
+            return int(config_or_path["num_hidden_layers"])
+        raise KeyError("Could not find `num_hidden_layers` in Qwen3-VL config.")
+
+    text_cfg = getattr(config_or_path, "text_config", None)
+    if text_cfg is not None and hasattr(text_cfg, "num_hidden_layers"):
+        return int(text_cfg.num_hidden_layers)
+    if hasattr(config_or_path, "num_hidden_layers"):
+        return int(config_or_path.num_hidden_layers)
+    raise TypeError(f"Unsupported config_or_path type for num_hidden_layers detection: {type(config_or_path)}")
+
+
+class ConditioningAdapter(nn.Module):
+    """MC-ARA 2-layer SwiGLU + Residual ConditioningAdapter (`in_dim -> 5120`)."""
+
+    def __init__(
+        self,
+        in_dim: int,
+        out_dim: int = MINIMAX_H3_TEXT_DIM,
+        hidden_dim: int | None = None,
+        *,
+        norm_eps: float = 1e-5,
+    ) -> None:
+        super().__init__()
+        self.in_dim = int(in_dim)
+        self.out_dim = int(out_dim)
+        self.hidden_dim = int(hidden_dim or max(self.in_dim, self.out_dim))
+
+        self.in_norm = nn.RMSNorm(self.in_dim, eps=norm_eps)
+        self.proj_res = (
+            nn.Identity() if self.in_dim == self.out_dim else nn.Linear(self.in_dim, self.out_dim, bias=False)
+        )
+        self.w_gate = nn.Linear(self.in_dim, self.hidden_dim, bias=False)
+        self.w_up = nn.Linear(self.in_dim, self.hidden_dim, bias=False)
+        self.w_down = nn.Linear(self.hidden_dim, self.out_dim, bias=False)
+        self.out_norm = nn.RMSNorm(self.out_dim, eps=norm_eps)
+
+        nn.init.normal_(self.w_down.weight, mean=0.0, std=0.01)
+
+    @classmethod
+    def from_config(
+        cls,
+        config_or_path: Any,
+        *,
+        out_dim: int = MINIMAX_H3_TEXT_DIM,
+        hidden_dim: int | None = None,
+    ) -> "ConditioningAdapter":
+        in_dim = detect_qwen3vl_hidden_size(config_or_path)
+        return cls(in_dim=in_dim, out_dim=out_dim, hidden_dim=hidden_dim)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        normed = self.in_norm(hidden_states)
+        swiglu = F.silu(self.w_gate(normed)) * self.w_up(normed)
+        residual = self.proj_res(hidden_states)
+        return self.out_norm(residual + self.w_down(swiglu))
+
+
+def _centered_linear_cka(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    x_f = x.to(torch.float32)
+    y_f = y.to(torch.float32)
+    x_c = x_f - x_f.mean(dim=0, keepdim=True)
+    y_c = y_f - y_f.mean(dim=0, keepdim=True)
+    hsic_xy = torch.linalg.matrix_norm(x_c.transpose(0, 1) @ y_c) ** 2
+    hsic_xx = torch.linalg.matrix_norm(x_c.transpose(0, 1) @ x_c)
+    hsic_yy = torch.linalg.matrix_norm(y_c.transpose(0, 1) @ y_c)
+    denom = (hsic_xx * hsic_yy).clamp(min=1e-12)
+    return hsic_xy / denom
+
+
+def mc_ara_distillation_loss(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    token_tags: torch.Tensor | None = None,
+    acoustic_ref_mask: torch.Tensor | None = None,
+    *,
+    acoustic_weight: float = 3.0,
+    cosine_weight: float = 1.0,
+    l2_weight: float = 1.0,
+    cka_weight: float = 0.2,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Compute `MC-ARA` alignment loss with `3x` weighting on acoustic & Ref2VA/vision tokens."""
+    pred_f = pred.to(torch.float32)
+    target_f = target.to(torch.float32)
+
+    weights = torch.ones(pred_f.shape[:-1], dtype=torch.float32, device=pred_f.device)
+    if token_tags is not None:
+        tags = token_tags.to(device=pred_f.device)
+        if tags.ndim == 1:
+            tags = tags.unsqueeze(0).expand_as(weights)
+        weights = torch.where(tags != 1, float(acoustic_weight), weights)
+    if acoustic_ref_mask is not None:
+        mask = acoustic_ref_mask.to(device=pred_f.device, dtype=torch.bool)
+        if mask.ndim == 1:
+            mask = mask.unsqueeze(0).expand_as(weights)
+        weights = torch.where(mask, float(acoustic_weight), weights)
+
+    norm_weights = weights / weights.mean().clamp(min=1e-8)
+
+    cos_sim = F.cosine_similarity(pred_f, target_f, dim=-1)
+    cos_loss = ((1.0 - cos_sim) * norm_weights).mean()
+
+    l2_per_tok = (pred_f - target_f).pow(2).mean(dim=-1)
+    l2_loss = (l2_per_tok * norm_weights).mean()
+
+    cka_sim = _centered_linear_cka(pred_f.reshape(-1, pred_f.shape[-1]), target_f.reshape(-1, target_f.shape[-1]))
+    cka_loss = 1.0 - cka_sim
+
+    total = cosine_weight * cos_loss + l2_weight * l2_loss + cka_weight * cka_loss
+    metrics = {
+        "loss": float(total.detach().item()),
+        "cosine_loss": float(cos_loss.detach().item()),
+        "l2_loss": float(l2_loss.detach().item()),
+        "cka_loss": float(cka_loss.detach().item()),
+        "mean_cosine_sim": float(cos_sim.detach().mean().item()),
+        "mean_token_weight": float(weights.mean().item()),
+        "max_token_weight": float(weights.max().item()),
+    }
+    return total, metrics
+
+
+@dataclass
+class TextEncoderArtifact:
+    """Loaded text encoder weights/config or lightweight MC-ARA adapter bundle."""
+
+    variant: str
+    hidden_size: int
+    num_hidden_layers: int
+    target_layer: int
+    quant_format: str
+    state_dict: dict[str, torch.Tensor] | None = None
+    comfy_quant_meta: dict[str, ComfyQuantTensorMeta] | None = None
+    adapter: ConditioningAdapter | None = None
+    model: nn.Module | None = None
+
+
+def _remap_qwen3vl_key(raw_key: str, model_keys: set[str]) -> str:
+    """Map Comfy-Org / HF Qwen3-VL tensor key names to `Qwen3VLForConditionalGeneration` keys."""
+    k = raw_key
+    for prefix in ("text_encoder.", "conditioner."):
+        if k.startswith(prefix):
+            k = k[len(prefix) :]
+    candidates = (
+        k,
+        f"model.{k}",
+        f"model.language_model.{k}",
+        k.replace("language_model.model.", "model.language_model."),
+        k.replace("model.", "model.language_model."),
+        k.replace("model.layers.", "model.language_model.layers."),
+        k.replace("layers.", "model.language_model.layers."),
+        k.replace("visual.", "model.visual."),
+    )
+    for cand in candidates:
+        if cand in model_keys:
+            return cand
+    return k
+
+
+class Qwen3VLAdapterLoader:
+    """Loader for Qwen3-VL-32B (>=51L), Comfy-Org `nvfp4_awq`/`int8_convrot`, and `MC-ARA` 4B/8B."""
+
+    def __init__(
+        self,
+        adapter: ConditioningAdapter | None = None,
+        quant_format: str = "bf16",
+        *,
+        enforce_home_paths: bool = True,
+    ) -> None:
+        self.adapter = adapter
+        self.quant_format = quant_format
+        self.enforce_home_paths = enforce_home_paths
+
+    def _check_path(self, path: str | Path) -> Path:
+        p = Path(path)
+        return validate_path_under_home(p, allow_missing=False) if self.enforce_home_paths else p
+
+    def load_comfy_text_encoder_weights(
+        self,
+        checkpoint_path: str | Path,
+        config_path: str | Path | None = None,
+        *,
+        dequantize: bool = False,
+        target_dtype: torch.dtype = torch.bfloat16,
+        device: str = "cpu",
+    ) -> TextEncoderArtifact:
+        """Load Comfy-Org `qwen3vl_32b_minimax_h3_{nvfp4_awq,int8_convrot}.safetensors`."""
+        ckpt = self._check_path(checkpoint_path)
+        hdr = read_safetensors_header(ckpt)
+
+        raw_sd: dict[str, torch.Tensor] = {}
+        with safe_open(str(ckpt), framework="pt", device=device) as f:
+            for key in f.keys():
+                raw_sd[key] = f.get_tensor(key)
+
+        cq_meta = parse_comfy_quant_metadata(header_meta=hdr, state_dict=raw_sd)
+        clean_sd: dict[str, torch.Tensor] = {}
+        detected_fmt = self.quant_format
+
+        for k, v in raw_sd.items():
+            if k.endswith((
+                ".comfy_quant", ".weight_scale", ".weight_scale_2", ".input_scale",
+                ".pre_quant_scale", ".weight_s_channel", ".weight_s_rel",
+            )):
+                continue
+            if k in cq_meta:
+                detected_fmt = cq_meta[k].format
+                clean_sd[k] = (
+                    dequantize_comfy_tensor(v, cq_meta[k], target_dtype=target_dtype) if dequantize else v
+                )
+            else:
+                clean_sd[k] = v
+
+        hidden_size = MINIMAX_H3_TEXT_DIM
+        num_layers = MIN_QWEN3VL_HIDDEN_LAYERS
+        if config_path is not None:
+            cfg_p = self._check_path(config_path)
+            hidden_size = detect_qwen3vl_hidden_size(cfg_p)
+            num_layers = detect_qwen3vl_num_hidden_layers(cfg_p)
+            validate_qwen3vl_layer_contract(num_layers, MINIMAX_H3_TEXT_ENCODER_LAYER)
+
+        return TextEncoderArtifact(
+            variant="qwen3vl_32b",
+            hidden_size=hidden_size,
+            num_hidden_layers=num_layers,
+            target_layer=MINIMAX_H3_TEXT_ENCODER_LAYER,
+            quant_format=detected_fmt,
+            state_dict=clean_sd,
+            comfy_quant_meta=cq_meta,
+            adapter=self.adapter,
+        )
+
+    def instantiate_comfy_qwen3vl_model(
+        self,
+        checkpoint_path: str | Path,
+        config_path: str | Path,
+        *,
+        device: str | torch.device = "cpu",
+        torch_dtype: torch.dtype = torch.bfloat16,
+    ) -> nn.Module:
+        """Instantiate `Qwen3VLForConditionalGeneration` from a Comfy-Org quantized `.safetensors`."""
+        from transformers import Qwen3VLConfig, Qwen3VLForConditionalGeneration
+
+        cfg_p = self._check_path(config_path)
+        cfg_file = cfg_p / "config.json" if cfg_p.is_dir() else cfg_p
+        qwen_cfg = Qwen3VLConfig.from_json_file(str(cfg_file))
+        num_layers = detect_qwen3vl_num_hidden_layers(qwen_cfg)
+        hidden_size = detect_qwen3vl_hidden_size(qwen_cfg)
+        if hidden_size == MINIMAX_H3_TEXT_DIM:
+            validate_qwen3vl_layer_contract(num_layers, MINIMAX_H3_TEXT_ENCODER_LAYER)
+
+        artifact = self.load_comfy_text_encoder_weights(
+            checkpoint_path, cfg_file, dequantize=False, device="cpu"
+        )
+        assert artifact.state_dict is not None
+        cq_meta = artifact.comfy_quant_meta or {}
+
+        with torch.device("meta"):
+            model = Qwen3VLForConditionalGeneration(qwen_cfg)
+
+        model_keys = set(model.state_dict().keys())
+        remapped_sd = {_remap_qwen3vl_key(k, model_keys): v for k, v in artifact.state_dict.items()}
+        remapped_meta = {_remap_qwen3vl_key(k, model_keys): v for k, v in cq_meta.items()}
+
+        def _install_quant(parent: nn.Module, prefix: str) -> None:
+            for child_name, child in list(parent.named_children()):
+                full_name = f"{prefix}.{child_name}" if prefix else child_name
+                w_key = f"{full_name}.weight"
+                b_key = f"{full_name}.bias"
+                if isinstance(child, nn.Embedding) and w_key in remapped_meta:
+                    emb_w = dequantize_comfy_tensor(
+                        remapped_sd.pop(w_key),
+                        remapped_meta[w_key],
+                        target_dtype=torch_dtype,
+                    )
+                    child.weight = nn.Parameter(emb_w, requires_grad=False)
+                elif isinstance(child, nn.Linear) and w_key in remapped_meta:
+                    q_lin = QuantizedLinear.from_comfy_quant(
+                        remapped_sd.pop(w_key),
+                        remapped_meta[w_key],
+                        bias=remapped_sd.pop(b_key, None),
+                        name=full_name,
+                        protect_audio_tokens=False,
+                    )
+                    setattr(parent, child_name, q_lin)
+                else:
+                    _install_quant(child, full_name)
+
+        _install_quant(model, "")
+
+        for name, param in list(model.named_parameters()):
+            if param.device.type != "meta":
+                continue
+            tensor = (
+                remapped_sd.pop(name).to(dtype=torch_dtype, device="cpu")
+                if name in remapped_sd
+                else torch.zeros(param.shape, dtype=torch_dtype, device="cpu")
+            )
+            parts = name.split(".")
+            sub = model
+            for part in parts[:-1]:
+                sub = getattr(sub, part)
+            setattr(sub, parts[-1], nn.Parameter(tensor, requires_grad=False))
+
+        # Recompute all non-persistent rotary buffers (`inv_freq`, `original_inv_freq`) left on "meta"
+        for mod in model.modules():
+            for buf_name, buf in list(mod.named_buffers(recurse=False)):
+                if buf.device.type != "meta":
+                    continue
+                if hasattr(mod, "rope_init_fn"):
+                    inv_freq, attn_scale = mod.rope_init_fn(getattr(mod, "config", qwen_cfg.text_config), device="cpu")
+                    mod.register_buffer("inv_freq", inv_freq, persistent=False)
+                    if hasattr(mod, "original_inv_freq"):
+                        mod.register_buffer("original_inv_freq", inv_freq.clone(), persistent=False)
+                    if hasattr(mod, "attention_scaling"):
+                        mod.attention_scaling = attn_scale
+                elif buf_name == "inv_freq":
+                    # Qwen3VLVisionRotaryEmbedding: dim // 2 entries -> inv_freq = 1 / theta**(arange(0, dim, 2) / dim)
+                    n_freqs = int(buf.shape[0])
+                    dim = n_freqs * 2
+                    theta = float(getattr(mod, "theta", 10000.0))
+                    inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float32) / float(dim)))
+                    mod.register_buffer("inv_freq", inv_freq, persistent=False)
+                else:
+                    mod.register_buffer(buf_name, torch.zeros(buf.shape, dtype=buf.dtype, device="cpu"), persistent=False)
+
+        if hasattr(model, "tie_weights"):
+            try:
+                model.tie_weights()
+            except Exception:
+                pass
+        model.to(device=device)
+        model.eval()
+        return model
+
+    def _load_model_tokenizer_processor(
+        self,
+        *,
+        checkpoint_path: str | Path | None = None,
+        config_path: str | Path | None = None,
+        tokenizer_dir: str | Path | None = None,
+        processor_dir: str | Path | None = None,
+        device: str | torch.device = "cpu",
+        torch_dtype: torch.dtype = torch.bfloat16,
+    ) -> tuple[nn.Module, Any, Any]:
+        from transformers import Qwen2TokenizerFast, Qwen3VLForConditionalGeneration, Qwen3VLProcessor
+
+        tok_p = self._check_path(tokenizer_dir) if tokenizer_dir is not None else None
+        proc_p = self._check_path(processor_dir) if processor_dir is not None else None
+        if tok_p is None and config_path is not None:
+            tok_p = self._check_path(config_path)
+        if proc_p is None and tok_p is not None:
+            proc_p = tok_p
+        if tok_p is None or proc_p is None:
+            raise ValueError("tokenizer_dir (or config_path with tokenizer files) is required to encode prompts.")
+
+        tokenizer = Qwen2TokenizerFast.from_pretrained(str(tok_p), local_files_only=True)
+        processor = Qwen3VLProcessor.from_pretrained(str(proc_p), local_files_only=True)
+
+        ckpt_p = self._check_path(checkpoint_path) if checkpoint_path is not None else None
+        if ckpt_p is not None and ckpt_p.is_file() and ckpt_p.suffix == ".safetensors":
+            if config_path is None:
+                raise ValueError("config_path is required when loading a Comfy-Org single-file text encoder.")
+            model = self.instantiate_comfy_qwen3vl_model(
+                ckpt_p, config_path, device=device, torch_dtype=torch_dtype
+            )
+        elif ckpt_p is not None and ckpt_p.is_dir():
+            model = Qwen3VLForConditionalGeneration.from_pretrained(
+                str(ckpt_p), torch_dtype=torch_dtype, local_files_only=True
+            ).to(device)
+            model.eval()
+        else:
+            raise FileNotFoundError(f"Invalid text_encoder checkpoint_path: {checkpoint_path}")
+
+        return model, tokenizer, processor
+
+    def _encode_with_loaded(
+        self,
+        model: nn.Module,
+        tokenizer: Any,
+        processor: Any,
+        prompt: str,
+        *,
+        keyframes: list[Any] | None = None,
+        device: str | torch.device = "cpu",
+        torch_dtype: torch.dtype = torch.bfloat16,
+        target_layer: int = MINIMAX_H3_TEXT_ENCODER_LAYER,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        hidden_size = detect_qwen3vl_hidden_size(model.config)
+        num_layers = detect_qwen3vl_num_hidden_layers(model.config)
+        if hidden_size == MINIMAX_H3_TEXT_DIM:
+            validate_qwen3vl_layer_contract(num_layers, target_layer)
+            extract_layer = target_layer
+        else:
+            extract_layer = max(1, num_layers - 2)
+
+        vision_inputs: dict[str, Any] = {}
+        token_ids: list[int] = []
+        token_tags: list[int] = []
+        if keyframes:
+            vision = processor.image_processor(images=keyframes, return_tensors="pt")
+            image_grid_thw = vision["image_grid_thw"]
+            vision_inputs = {"pixel_values": vision["pixel_values"], "image_grid_thw": image_grid_thw}
+            merge_size = processor.image_processor.merge_size**2
+            for idx in range(len(keyframes)):
+                num_img_toks = int(image_grid_thw[idx].prod()) // merge_size
+                label_ids = tokenizer(f"<Picture {idx + 1}>: ", add_special_tokens=False)["input_ids"]
+                vis_ids = (
+                    [tokenizer.convert_tokens_to_ids("<|vision_start|>")]
+                    + [tokenizer.convert_tokens_to_ids("<|image_pad|>")] * num_img_toks
+                    + [tokenizer.convert_tokens_to_ids("<|vision_end|>")]
+                )
+                token_ids += label_ids + vis_ids
+                token_tags += [MINIMAX_H3_TEXT_TAG] * len(label_ids) + [MINIMAX_H3_VIDEO_TAG] * len(vis_ids)
+
+        prompt_ids = tokenizer(prompt, add_special_tokens=False)["input_ids"]
+        token_ids += prompt_ids
+        token_tags += [MINIMAX_H3_TEXT_TAG] * len(prompt_ids)
+
+        input_ids = torch.tensor([token_ids], dtype=torch.long, device=device)
+        mm_token_type_ids = torch.tensor(
+            processor.create_mm_token_type_ids([token_ids]), dtype=torch.long, device=device
+        )
+        vis_kwargs = {
+            k: (v.to(device=device, dtype=torch_dtype) if k.startswith("pixel_") else v.to(device=device))
+            for k, v in vision_inputs.items()
+        }
+
+        with torch.no_grad():
+            outputs = model.model(
+                input_ids=input_ids,
+                attention_mask=torch.ones_like(input_ids),
+                mm_token_type_ids=mm_token_type_ids,
+                use_cache=False,
+                output_hidden_states=True,
+                **vis_kwargs,
+            )
+            prompt_embeds = outputs.hidden_states[extract_layer].to(dtype=torch_dtype)
+
+        if prompt_embeds.shape[-1] != MINIMAX_H3_TEXT_DIM:
+            if self.adapter is None:
+                self.build_mc_ara_adapter(model.config)
+            assert self.adapter is not None
+            self.adapter.to(device=device, dtype=torch_dtype)
+            with torch.no_grad():
+                prompt_embeds = self.adapter(prompt_embeds)
+
+        tags_tensor = torch.tensor(token_tags, dtype=torch.long, device="cpu")
+        return prompt_embeds.cpu(), tags_tensor
+
+    def build_encode_fn(
+        self,
+        *,
+        checkpoint_path: str | Path,
+        config_dir: str | Path | None = None,
+        config_path: str | Path | None = None,
+        tokenizer_dir: str | Path | None = None,
+        processor_dir: str | Path | None = None,
+        device: str | torch.device = "cpu",
+        torch_dtype: torch.dtype = torch.bfloat16,
+        target_layer: int = MINIMAX_H3_TEXT_ENCODER_LAYER,
+        lazy_load: bool = True,
+    ) -> Any:
+        """Build a Stage-1 `text_encoder_fn` compatible with `LifecyclePipeline` & `SingleGPURunner`."""
+        from minimax_h3_foundry.models.lifecycle_pipeline import ConditioningBundle
+
+        eff_cfg = config_path if config_path is not None else config_dir
+        state: dict[str, Any] = {}
+
+        def _ensure_loaded() -> None:
+            if "model" not in state:
+                m, tok, proc = self._load_model_tokenizer_processor(
+                    checkpoint_path=checkpoint_path,
+                    config_path=eff_cfg,
+                    tokenizer_dir=tokenizer_dir,
+                    processor_dir=processor_dir,
+                    device=device,
+                    torch_dtype=torch_dtype,
+                )
+                state["model"] = m
+                state["tokenizer"] = tok
+                state["processor"] = proc
+
+        if not lazy_load:
+            _ensure_loaded()
+
+        def _encode_fn(
+            *,
+            prompt: str,
+            images: list[Any] | None = None,
+            ref_videos: list[Any] | None = None,
+            ref_audios: list[Any] | None = None,
+            backend_cfg: dict[str, Any] | None = None,
+        ) -> ConditioningBundle:
+            _ensure_loaded()
+            prompt_embeds, text_tags = self._encode_with_loaded(
+                state["model"],
+                state["tokenizer"],
+                state["processor"],
+                prompt,
+                keyframes=images,
+                device=device,
+                torch_dtype=torch_dtype,
+                target_layer=target_layer,
+            )
+            return ConditioningBundle(
+                prompt_embeds=prompt_embeds,
+                text_token_tags=text_tags,
+                keyframe_anchors=("first",) * len(images) if images else (),
+                metadata={"synthetic_fallback": False, "prompt_tokens": int(text_tags.numel())},
+            )
+
+        return _encode_fn
+
+    def load_model_and_encode(
+        self,
+        prompt: str,
+        *,
+        checkpoint_path: str | Path | None = None,
+        config_path: str | Path | None = None,
+        tokenizer_dir: str | Path | None = None,
+        processor_dir: str | Path | None = None,
+        keyframes: list[Any] | None = None,
+        device: str | torch.device = "cpu",
+        torch_dtype: torch.dtype = torch.bfloat16,
+        target_layer: int = MINIMAX_H3_TEXT_ENCODER_LAYER,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Load Qwen3-VL (Diffusers dir OR Comfy-Org quantized file) and extract `hidden_states[50]`."""
+        model, tokenizer, processor = self._load_model_tokenizer_processor(
+            checkpoint_path=checkpoint_path,
+            config_path=config_path,
+            tokenizer_dir=tokenizer_dir,
+            processor_dir=processor_dir,
+            device=device,
+            torch_dtype=torch_dtype,
+        )
+        return self._encode_with_loaded(
+            model,
+            tokenizer,
+            processor,
+            prompt,
+            keyframes=keyframes,
+            device=device,
+            torch_dtype=torch_dtype,
+            target_layer=target_layer,
+        )
+
+    def build_mc_ara_adapter(
+        self,
+        config_or_path: Any,
+        *,
+        out_dim: int = MINIMAX_H3_TEXT_DIM,
+        hidden_dim: int | None = None,
+    ) -> ConditioningAdapter:
+        """Instantiate an `MC-ARA` `ConditioningAdapter` matching the config's `hidden_size`."""
+        self.adapter = ConditioningAdapter.from_config(
+            config_or_path,
+            out_dim=out_dim,
+            hidden_dim=hidden_dim,
+        )
+        return self.adapter
+
+    def encode_with_adapter(self, student_hidden_states: torch.Tensor) -> torch.Tensor:
+        """Project student hidden states to 5120-dim MiniMax-H3 conditioning space."""
+        if self.adapter is None:
+            if student_hidden_states.shape[-1] == MINIMAX_H3_TEXT_DIM:
+                return student_hidden_states
+            raise RuntimeError(
+                f"Expected 5120-dim embeddings or an initialized ConditioningAdapter, "
+                f"got dim={student_hidden_states.shape[-1]}."
+            )
+        return self.adapter(student_hidden_states)

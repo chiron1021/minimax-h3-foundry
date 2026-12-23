@@ -35,7 +35,7 @@ fi
 echo "[setup_env] Installing MiniMax-H3 foundry dependencies from TUNA PyPI..."
 "${PIP_BIN}" install -i "${TUNA_PIP}" --trusted-host pypi.tuna.tsinghua.edu.cn \
   "diffusers>=0.43.0" "transformers>=5.27.1" "accelerate>=1.16.0" "peft" "safetensors" \
-  "modelscope>=1.40.0" "bitsandbytes" "torchao" "triton" "sageattention" \
+  "modelscope>=1.40.0" "bitsandbytes" "torchao==0.14.1" "triton" "sageattention" \
   "librosa" "soundfile" "scipy" "lpips" "pyiqa" "timm" "open_clip_torch" \
   "av" "imageio[ffmpeg]" "pytest" "pyyaml" "toml" "nvidia-cuda-nvcc==13.0.88"
 

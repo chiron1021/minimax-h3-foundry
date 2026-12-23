@@ -1,0 +1,1486 @@
+"""Strict 3-Stage Lifecycle Pipeline for MiniMax-H3 (Stage 1 -> Stage 2 -> Stage 3).
+
+Enforces all verified MiniMax-H3 contracts (`diffusers 0.43.0` + `SPEC.md` §1.5, §5.1):
+- Strict Stage 1 (Text/Ref Encode) -> Stage 2 (Denoise) -> Stage 3 (Dual VAE Decode)
+  resident component unloading with `gc.collect()` + `torch.cuda.empty_cache()`.
+- Guidance-distilled single-pass denoising (`20 NFEs` / `4-8 NFEs`, NO dual-pass CFG).
+- Exact 3-axis `(t, h, w)` RoPE `position_ids`, condition-latent packing, and post-aligned
+  AV frame geometry (`align_num_frames(n, 17, 5)` -> `audio_latent_num_frames(aligned, 24, 40)`).
+- Dual flow shifts: `shift=12.0` (video) and `shift=3.0` (audio).
+- Real VAE latent/pixel normalization + Tiled Visual VAE + strict FP32 Audio VAE + real
+  `.mp4`, `.wav`, and muxed `_av.mp4` disk serialization.
+- Integrated wiring for `UnifiedCheckpointLoader`, `Qwen3VLAdapterLoader`, `PTQEngine`,
+  `TurboLoraLoader`, `VEDAModalityAwareAttention`, `DualSpectrumCacheManager`, `BlockSwapManager`,
+  and Ulysses SP multi-GPU attention wrapping.
+- `allow_synthetic_fallback: bool = False` default so non-dry-run execution fails loudly
+  if required weights or components are missing.
+"""
+
+from __future__ import annotations
+
+import gc
+import math
+import shutil
+import subprocess
+import wave
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+from minimax_h3_foundry.models.checkpoint_io import UnifiedCheckpointLoader
+from minimax_h3_foundry.utils.env_guard import validate_path_under_home
+
+MINIMAX_H3_FPS = 24
+MINIMAX_H3_AUDIO_LATENTS_PER_SECOND = 40
+MINIMAX_H3_AUDIO_CHANNELS = 2
+MINIMAX_H3_VIDEO_TAG = 0
+MINIMAX_H3_TEXT_TAG = 1
+MINIMAX_H3_AUDIO_TAG = 2
+MINIMAX_H3_FRAMES_PER_CHUNK = 17
+MINIMAX_H3_LATENTS_PER_CHUNK = 5
+MINIMAX_H3_MIN_ASPECT_RATIO = 1.0 / 4.0
+MINIMAX_H3_MAX_ASPECT_RATIO = 4.0
+MINIMAX_H3_KEYFRAME_NOISE_AUG = 0.999
+
+_ROPE_FRAME_RESCALE = 5.0 / 3.0
+_ROPE_FRAMES_PER_LATENT = (1, 4, 4, 4, 4)
+_ROPE_SPATIAL_SCALE = 32
+
+
+def align_num_frames(
+    num_frames: int,
+    frames_per_chunk: int = MINIMAX_H3_FRAMES_PER_CHUNK,
+    latents_per_chunk: int = MINIMAX_H3_LATENTS_PER_CHUNK,
+) -> int:
+    """Snap `num_frames` up to the next `frames_per_chunk * k + latents_per_chunk` (`17*k + 5`)."""
+    if num_frames < 1:
+        raise ValueError(f"`num_frames` must be positive, got {num_frames}.")
+    aligned = int(num_frames)
+    while aligned % frames_per_chunk != latents_per_chunk:
+        aligned += 1
+    return aligned
+
+
+def video_latent_num_frames(
+    num_frames: int,
+    frames_per_chunk: int = MINIMAX_H3_FRAMES_PER_CHUNK,
+    latents_per_chunk: int = MINIMAX_H3_LATENTS_PER_CHUNK,
+) -> int:
+    """Return video latent frame count `5*k + 2` for an aligned `17*k + 5` frame count."""
+    if num_frames % frames_per_chunk != latents_per_chunk:
+        raise ValueError(
+            f"`num_frames` must be of the form {frames_per_chunk} * k + {latents_per_chunk}, got {num_frames}."
+        )
+    return (num_frames - latents_per_chunk) // frames_per_chunk * latents_per_chunk + 2
+
+
+def audio_latent_num_frames(
+    aligned_num_frames: int,
+    fps: float = MINIMAX_H3_FPS,
+    latents_per_second: int = MINIMAX_H3_AUDIO_LATENTS_PER_SECOND,
+) -> int:
+    """Compute audio latent count strictly from post-aligned `aligned_num_frames`."""
+    if aligned_num_frames < 1:
+        raise ValueError(f"`aligned_num_frames` must be positive, got {aligned_num_frames}.")
+    return int(round(aligned_num_frames / float(fps) * float(latents_per_second)))
+
+
+def resolve_canvas_size(
+    aspect_width: float,
+    aspect_height: float,
+    canvas_multiple: int = 32,
+    short_edge: int = 768,
+    max_pixels: int = 768 * 1344,
+    min_aspect_ratio: float = MINIMAX_H3_MIN_ASPECT_RATIO,
+    max_aspect_ratio: float = MINIMAX_H3_MAX_ASPECT_RATIO,
+) -> tuple[int, int]:
+    """Resolve `(height, width)` matching `diffusers` `resolve_canvas_size` and respecting `max_pixels`."""
+    if aspect_width <= 0 or aspect_height <= 0:
+        raise ValueError(f"Aspect ratio must be positive, got {aspect_width}:{aspect_height}.")
+    ratio = aspect_width / aspect_height
+    if not min_aspect_ratio <= ratio <= max_aspect_ratio:
+        raise ValueError(
+            f"Unsupported aspect ratio {aspect_width}:{aspect_height} ({ratio:g}); "
+            f"must lie in [{min_aspect_ratio:g}, {max_aspect_ratio:g}]."
+        )
+    if ratio >= 1.0:
+        width, height = short_edge * ratio, float(short_edge)
+    else:
+        width, height = float(short_edge), short_edge / ratio
+
+    area = width * height
+    if area > max_pixels:
+        scale = math.sqrt(max_pixels / area)
+        width *= scale
+        height *= scale
+
+    h = max(canvas_multiple, round(height / canvas_multiple) * canvas_multiple)
+    w = max(canvas_multiple, round(width / canvas_multiple) * canvas_multiple)
+    # Step down by `canvas_multiple` if rounding pushed `h * w` above `max_pixels`
+    while h * w > max_pixels and (h > canvas_multiple or w > canvas_multiple):
+        if w >= h and w > canvas_multiple:
+            w -= canvas_multiple
+        elif h > canvas_multiple:
+            h -= canvas_multiple
+        else:
+            break
+    return h, w
+
+
+def compute_shifted_sigmas(num_inference_steps: int, shift: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build rectified-flow shifted `(sigmas, timesteps)` schedule with exact `num_inference_steps` NFEs."""
+    if num_inference_steps < 1:
+        raise ValueError(f"num_inference_steps must be >= 1, got {num_inference_steps}")
+    if shift <= 0:
+        raise ValueError(f"shift must be > 0, got {shift}")
+    base = torch.linspace(1.0, 0.0, int(num_inference_steps) + 1, dtype=torch.float32)
+    sigmas = (float(shift) * base) / (1.0 + (float(shift) - 1.0) * base)
+    sigmas[-1] = 0.0
+    timesteps = 1.0 - sigmas[:-1]
+    return sigmas, timesteps
+
+
+def compute_diffusers_compatible_sigmas(num_inference_steps: int, shift: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build `MiniMaxH3Scheduler.set_timesteps(num_inference_steps)` exact `(sigmas, timesteps)` (`n-1` NFEs)."""
+    if num_inference_steps < 2:
+        raise ValueError(f"num_inference_steps must be >= 2 for diffusers schedule, got {num_inference_steps}")
+    base = torch.linspace(1.0, 0.0, int(num_inference_steps), dtype=torch.float32)
+    sigmas = (float(shift) * base) / (1.0 + (float(shift) - 1.0) * base)
+    sigmas = torch.unique_consecutive(sigmas)
+    timesteps = 1.0 - sigmas[:-1]
+    return sigmas, timesteps
+
+
+def _spatial_position_grid(dim: int, patch: int, sqrt_area: float) -> torch.Tensor:
+    ratio = dim / sqrt_area
+    left = (1.0 - ratio) / 2.0
+    grid = np.linspace(left, left + ratio, dim // patch, endpoint=False) * _ROPE_SPATIAL_SCALE
+    return torch.from_numpy(grid).to(torch.float64)
+
+
+def _temporal_position_grid(num_latent_frames: int, origin: float) -> torch.Tensor:
+    spans = torch.tensor(
+        [
+            _ROPE_FRAME_RESCALE * _ROPE_FRAMES_PER_LATENT[index % len(_ROPE_FRAMES_PER_LATENT)]
+            for index in range(num_latent_frames)
+        ],
+        dtype=torch.float64,
+    )
+    return origin + torch.cat([torch.zeros(1, dtype=torch.float64), spans[:-1].cumsum(0)])
+
+
+def _frame_position_grid(
+    latent_height: int, latent_width: int, patch_h: int, patch_w: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    sqrt_area = math.sqrt(latent_height * latent_width)
+    height_grid = _spatial_position_grid(latent_height, patch_h, sqrt_area)
+    width_grid = _spatial_position_grid(latent_width, patch_w, sqrt_area)
+    grids = torch.meshgrid(height_grid, width_grid, indexing="ij")
+    return torch.stack([grid.reshape(-1) for grid in grids], dim=-1), width_grid
+
+
+def build_packed_sequence_layout(
+    text_token_tags: torch.Tensor,
+    num_latent_frames: int,
+    latent_height: int,
+    latent_width: int,
+    num_audio_latents: int,
+    *,
+    patch_size: tuple[int, int, int] = (1, 2, 2),
+    audio_channels: int = MINIMAX_H3_AUDIO_CHANNELS,
+    keyframe_anchors: tuple[str, ...] = (),
+    num_condition_audio_rows: int = 0,
+    device: torch.device | str = "cpu",
+) -> dict[str, Any]:
+    """Build exact 3-axis `(t, h, w)` RoPE `position_ids`, `token_tags`, and row indices.
+
+    Matches `diffusers/modular_pipelines/minimax_h3/before_denoise.py:270-374`.
+    """
+    _, patch_h, patch_w = patch_size
+    rows_per_frame = (latent_height // patch_h) * (latent_width // patch_w)
+    num_text_tokens = int(text_token_tags.shape[0])
+    num_condition_video_rows = len(keyframe_anchors) * rows_per_frame
+    num_target_audio_rows = num_audio_latents * audio_channels
+    num_total_audio_rows = num_condition_audio_rows + num_target_audio_rows
+    num_video_rows = num_latent_frames * rows_per_frame
+    sequence_length = num_text_tokens + num_condition_video_rows + num_total_audio_rows + num_video_rows
+
+    condition_start = num_text_tokens
+    audio_start = condition_start + num_condition_video_rows
+    target_audio_start = audio_start + num_condition_audio_rows
+    video_start = audio_start + num_total_audio_rows
+
+    position_ids = torch.zeros(sequence_length, 3, dtype=torch.float64)
+    position_ids[:num_text_tokens, 0] = torch.arange(num_text_tokens, dtype=torch.float64)
+
+    frame_grid, width_grid = _frame_position_grid(latent_height, latent_width, patch_h, patch_w)
+
+    for index, anchor in enumerate(keyframe_anchors):
+        if anchor == "first":
+            anchor_time = float(num_text_tokens)
+        elif anchor == "last":
+            spans = np.ones(num_latent_frames, dtype=np.float64) * _ROPE_FRAME_RESCALE
+            for offset in range(len(_ROPE_FRAMES_PER_LATENT)):
+                spans[offset :: len(_ROPE_FRAMES_PER_LATENT)] *= _ROPE_FRAMES_PER_LATENT[offset]
+            anchor_time = float(num_text_tokens) + float(spans.sum()) - _ROPE_FRAME_RESCALE
+        else:
+            raise ValueError(f"Keyframe anchor must be 'first' or 'last', got {anchor!r}")
+        rows = slice(condition_start + index * rows_per_frame, condition_start + (index + 1) * rows_per_frame)
+        position_ids[rows, 0] = anchor_time
+        position_ids[rows, 1:] = frame_grid
+
+    if num_condition_audio_rows > 0:
+        ref_latents = num_condition_audio_rows // audio_channels
+        ref_time = float(num_text_tokens) + torch.arange(ref_latents, dtype=torch.float64)
+        position_ids[audio_start:target_audio_start, 0] = ref_time.repeat(audio_channels)[:num_condition_audio_rows]
+        position_ids[audio_start:target_audio_start, 2] = torch.cat(
+            [
+                torch.full((ref_latents,), float(width_grid[0]), dtype=torch.float64),
+                torch.full((num_condition_audio_rows - ref_latents,), float(width_grid[-1]), dtype=torch.float64),
+            ]
+        )
+
+    audio_time = float(num_text_tokens) + torch.arange(num_audio_latents, dtype=torch.float64)
+    position_ids[target_audio_start:video_start, 0] = audio_time.repeat(audio_channels)
+    position_ids[target_audio_start:video_start, 2] = torch.cat(
+        [
+            torch.full((num_audio_latents,), float(width_grid[0]), dtype=torch.float64),
+            torch.full((num_target_audio_rows - num_audio_latents,), float(width_grid[-1]), dtype=torch.float64),
+        ]
+    )
+
+    video_position_ids = torch.empty(num_latent_frames, rows_per_frame, 3, dtype=torch.float64)
+    video_position_ids[:, :, 0] = _temporal_position_grid(num_latent_frames, float(num_text_tokens))[:, None]
+    video_position_ids[:, :, 1:] = frame_grid[None]
+    position_ids[video_start:] = video_position_ids.reshape(-1, 3)
+
+    video_indices = torch.cat(
+        [torch.arange(condition_start, audio_start), torch.arange(video_start, sequence_length)]
+    )
+    audio_indices = torch.arange(audio_start, video_start)
+    text_indices = torch.arange(num_text_tokens)
+
+    token_tags = torch.empty(sequence_length, dtype=torch.long)
+    token_tags[text_indices] = text_token_tags.to(dtype=torch.long, device="cpu")
+    token_tags[audio_indices] = MINIMAX_H3_AUDIO_TAG
+    token_tags[video_indices] = MINIMAX_H3_VIDEO_TAG
+
+    dev = torch.device(device)
+    return {
+        "position_ids": position_ids.to(device=dev, dtype=torch.float32),
+        "token_tags": token_tags.to(device=dev),
+        "video_indices": video_indices.to(device=dev),
+        "audio_indices": audio_indices.to(device=dev),
+        "text_indices": text_indices.to(device=dev),
+        "num_condition_video_rows": num_condition_video_rows,
+        "num_condition_audio_rows": num_condition_audio_rows,
+    }
+
+
+def _patchify_video_latents(latents: torch.Tensor, patch_size: tuple[int, int, int] = (1, 2, 2)) -> torch.Tensor:
+    pt, ph, pw = patch_size
+    bsz, ch, nf, h, w = latents.shape
+    return (
+        latents.reshape(bsz, ch, nf // pt, pt, h // ph, ph, w // pw, pw)
+        .permute(0, 2, 4, 6, 1, 3, 5, 7)
+        .reshape(bsz, -1, ch * pt * ph * pw)
+    )
+
+
+def _unpatchify_video_rows(
+    rows: torch.Tensor,
+    num_latent_frames: int,
+    latent_height: int,
+    latent_width: int,
+    channels: int = 24,
+    patch_size: tuple[int, int, int] = (1, 2, 2),
+) -> torch.Tensor:
+    pt, ph, pw = patch_size
+    bsz = rows.shape[0]
+    return (
+        rows.reshape(bsz, num_latent_frames // pt, latent_height // ph, latent_width // pw, channels, pt, ph, pw)
+        .permute(0, 4, 1, 5, 2, 6, 3, 7)
+        .reshape(bsz, channels, num_latent_frames, latent_height, latent_width)
+    )
+
+
+def _install_veda_attention_processors(
+    transformer: nn.Module,
+    sparse_cfg: Any,
+    token_tags: torch.Tensor,
+) -> int:
+    """Attach `VEDAModalityAwareAttention` onto all `MiniMaxH3Attention` modules."""
+    from minimax_h3_foundry.distill.sparse_cache import VEDAModalityAwareAttention
+
+    veda = VEDAModalityAwareAttention(sparse_cfg)
+
+    class _VEDADiffusersAttnProcessor:
+        def __call__(
+            self,
+            attn: Any,
+            hidden_states: torch.Tensor,
+            rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
+            attention_mask: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            from diffusers.models.transformers.transformer_minimax_h3 import _apply_rotary_emb
+
+            if getattr(attn, "fused_projections", False):
+                q, k, v = attn.to_qkv(hidden_states).chunk(3, dim=-1)
+            else:
+                q = attn.to_q(hidden_states)
+                k = attn.to_k(hidden_states)
+                v = attn.to_v(hidden_states)
+
+            q = q.unflatten(-1, (-1, attn.head_dim))
+            k = k.unflatten(-1, (-1, attn.head_dim))
+            v = v.unflatten(-1, (-1, attn.head_dim))
+            q = attn.norm_q(q)
+            k = attn.norm_k(k)
+            if rotary_emb is not None:
+                q = _apply_rotary_emb(q, *rotary_emb)
+                k = _apply_rotary_emb(k, *rotary_emb)
+
+            q_hnd = q.permute(0, 2, 1, 3)
+            k_hnd = k.permute(0, 2, 1, 3)
+            v_hnd = v.permute(0, 2, 1, 3)
+            tags = token_tags if hidden_states.shape[1] == token_tags.numel() else None
+            out = veda(q_hnd, k_hnd, v_hnd, token_tags=tags)
+            out = out.permute(0, 2, 1, 3).flatten(2, 3).type_as(q)
+            out = attn.to_out[0](out)
+            out = attn.to_out[1](out)
+            return out
+
+    count = 0
+    proc = _VEDADiffusersAttnProcessor()
+    for block in getattr(transformer, "transformer_blocks", []):
+        attn = getattr(block, "attn", None)
+        if attn is not None and hasattr(attn, "set_processor"):
+            attn.set_processor(proc)
+            count += 1
+    return count
+
+
+def wrap_transformer_for_ulysses_sp(
+    transformer: nn.Module,
+    usp_group: Any,
+    usp_rank: int,
+    usp_world_size: int,
+    *,
+    use_fp8_all_to_all: bool = False,
+) -> int:
+    """Attach sequence-sharded Ulysses SP hooks & All-to-All processor onto `MiniMaxH3Transformer3DModel`.
+
+    Shards `hidden_states`, `adaln_indices`, and `rotary_emb` across `usp_world_size` ranks at
+    `transformer_blocks` boundaries (`S_local = ceil(S_full / world_size)`), runs Ulysses
+    `all_to_all_single` inside attention (`S_local -> S_pad`, `H -> H // world_size`), and
+    `all_gather`s back to `S_full` at `norm_out`.
+    """
+    if usp_world_size <= 1 or usp_group is None:
+        return 0
+    import torch.distributed as dist
+
+    sp_state: dict[str, Any] = {"orig_seq_len": 0, "pad_seq_len": 0, "local_seq_len": 0}
+
+    def _pad_and_slice(t: torch.Tensor, dim: int) -> torch.Tensor:
+        orig_len = t.shape[dim]
+        pad_len = (-orig_len) % usp_world_size
+        sp_state["orig_seq_len"] = orig_len
+        sp_state["pad_seq_len"] = orig_len + pad_len
+        sp_state["local_seq_len"] = (orig_len + pad_len) // usp_world_size
+        if pad_len > 0:
+            pad_spec = [0] * (2 * t.ndim)
+            # F.pad counts dims from the end
+            idx = 2 * (t.ndim - 1 - dim) + 1
+            pad_spec[idx] = pad_len
+            t = torch.nn.functional.pad(t, pad_spec)
+        s0 = usp_rank * sp_state["local_seq_len"]
+        s1 = s0 + sp_state["local_seq_len"]
+        slices = [slice(None)] * t.ndim
+        slices[dim] = slice(s0, s1)
+        return t[tuple(slices)].contiguous()
+
+    blocks = getattr(transformer, "transformer_blocks", [])
+    if blocks:
+        # Remove old SP hooks if re-wrapped
+        for attr in ("_usp_blk0_hook", "_usp_norm_out_hook"):
+            prev = getattr(transformer, attr, None)
+            if prev is not None:
+                prev.remove()
+        for blk in blocks:
+            prev_b = getattr(blk, "_usp_blk_hook", None)
+            if prev_b is not None:
+                prev_b.remove()
+
+        def _blk0_shard_hook(_mod: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[tuple[Any, ...], dict[str, Any]]:
+            args_l = list(args)
+            if len(args_l) >= 1 and isinstance(args_l[0], torch.Tensor):
+                args_l[0] = _pad_and_slice(args_l[0], dim=1)
+            elif "hidden_states" in kwargs:
+                kwargs["hidden_states"] = _pad_and_slice(kwargs["hidden_states"], dim=1)
+            return tuple(args_l), kwargs
+
+        def _blk_meta_shard_hook(_mod: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[tuple[Any, ...], dict[str, Any]]:
+            args_l = list(args)
+            if len(args_l) >= 3 and isinstance(args_l[2], torch.Tensor):
+                args_l[2] = _pad_and_slice(args_l[2], dim=0)
+            elif "adaln_indices" in kwargs:
+                kwargs["adaln_indices"] = _pad_and_slice(kwargs["adaln_indices"], dim=0)
+            if len(args_l) >= 4 and isinstance(args_l[3], tuple):
+                cos, sin = args_l[3]
+                args_l[3] = (_pad_and_slice(cos, dim=0), _pad_and_slice(sin, dim=0))
+            elif "rotary_emb" in kwargs and isinstance(kwargs["rotary_emb"], tuple):
+                cos, sin = kwargs["rotary_emb"]
+                kwargs["rotary_emb"] = (_pad_and_slice(cos, dim=0), _pad_and_slice(sin, dim=0))
+            return tuple(args_l), kwargs
+
+        def _norm_out_gather_hook(_mod: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[tuple[Any, ...], dict[str, Any]]:
+            args_l = list(args)
+            hs = args_l[0] if len(args_l) >= 1 else kwargs.get("hidden_states")
+            if isinstance(hs, torch.Tensor) and sp_state["orig_seq_len"] > 0 and hs.shape[1] == sp_state["local_seq_len"]:
+                gathered = [torch.empty_like(hs) for _ in range(usp_world_size)]
+                dist.all_gather(gathered, hs.contiguous(), group=usp_group)
+                full_hs = torch.cat(gathered, dim=1)[:, : sp_state["orig_seq_len"]].contiguous()
+                if len(args_l) >= 1:
+                    args_l[0] = full_hs
+                else:
+                    kwargs["hidden_states"] = full_hs
+            return tuple(args_l), kwargs
+
+        transformer._usp_blk0_hook = blocks[0].register_forward_pre_hook(_blk0_shard_hook, with_kwargs=True)  # type: ignore[attr-defined]
+        for blk in blocks:
+            blk._usp_blk_hook = blk.register_forward_pre_hook(_blk_meta_shard_hook, with_kwargs=True)  # type: ignore[attr-defined]
+        norm_out = getattr(transformer, "norm_out", None)
+        if norm_out is not None:
+            transformer._usp_norm_out_hook = norm_out.register_forward_pre_hook(_norm_out_gather_hook, with_kwargs=True)  # type: ignore[attr-defined]
+
+    class _UlyssesSPAttnProcessor:
+        def __call__(
+            self,
+            attn: Any,
+            hidden_states: torch.Tensor,
+            rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
+            attention_mask: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            from diffusers.models.transformers.transformer_minimax_h3 import _apply_rotary_emb
+
+            if getattr(attn, "fused_projections", False):
+                q, k, v = attn.to_qkv(hidden_states).chunk(3, dim=-1)
+            else:
+                q = attn.to_q(hidden_states)
+                k = attn.to_k(hidden_states)
+                v = attn.to_v(hidden_states)
+
+            q = attn.norm_q(q.unflatten(-1, (-1, attn.head_dim)))
+            k = attn.norm_k(k.unflatten(-1, (-1, attn.head_dim)))
+            v = v.unflatten(-1, (-1, attn.head_dim))
+            if rotary_emb is not None:
+                q = _apply_rotary_emb(q, *rotary_emb)
+                k = _apply_rotary_emb(k, *rotary_emb)
+
+            bsz, s_local, heads, h_dim = q.shape
+            h_local = heads // usp_world_size
+
+            def _fp8_all_to_all(x_split: torch.Tensor) -> torch.Tensor:
+                orig_dt = x_split.dtype
+                if use_fp8_all_to_all and hasattr(torch, "float8_e4m3fn"):
+                    scale = (x_split.detach().abs().amax().clamp(min=1e-6) / 448.0).to(torch.float32).reshape(1)
+                    send = (x_split.float() / scale).to(torch.float8_e4m3fn).view(torch.uint8)
+                    recv = torch.empty_like(send)
+                    dist.all_to_all_single(recv, send, group=usp_group)
+                    remote_scales = [torch.empty_like(scale) for _ in range(usp_world_size)]
+                    dist.all_gather(remote_scales, scale, group=usp_group)
+                    scales_b = torch.cat(remote_scales, dim=0).view(usp_world_size, 1, 1, 1, 1).to(orig_dt)
+                    return recv.view(torch.float8_e4m3fn).to(orig_dt) * scales_b
+                out_t = torch.empty_like(x_split)
+                dist.all_to_all_single(out_t, x_split, group=usp_group)
+                return out_t
+
+            def _all_to_all_seq_to_head(x: torch.Tensor) -> torch.Tensor:
+                x_split = x.view(bsz, s_local, usp_world_size, h_local, h_dim).permute(2, 0, 1, 3, 4).contiguous()
+                out_t = _fp8_all_to_all(x_split)
+                return out_t.permute(1, 0, 2, 3, 4).reshape(bsz, usp_world_size * s_local, h_local, h_dim)
+
+            def _all_to_all_head_to_seq(x: torch.Tensor) -> torch.Tensor:
+                x_split = x.view(bsz, usp_world_size, s_local, h_local, h_dim).permute(1, 0, 2, 3, 4).contiguous()
+                out_t = _fp8_all_to_all(x_split)
+                return out_t.permute(1, 2, 0, 3, 4).reshape(bsz, s_local, heads, h_dim)
+
+            qg = _all_to_all_seq_to_head(q).permute(0, 2, 1, 3)
+            kg = _all_to_all_seq_to_head(k).permute(0, 2, 1, 3)
+            vg = _all_to_all_seq_to_head(v).permute(0, 2, 1, 3)
+
+            eff_mask = attention_mask
+            if sp_state["pad_seq_len"] > sp_state["orig_seq_len"] > 0:
+                pad_mask = torch.zeros(
+                    (1, 1, 1, sp_state["pad_seq_len"]),
+                    dtype=torch.bool,
+                    device=qg.device,
+                )
+                pad_mask[..., : sp_state["orig_seq_len"]] = True
+                if eff_mask is None:
+                    eff_mask = pad_mask
+                elif eff_mask.dtype == torch.bool:
+                    eff_mask = eff_mask & pad_mask
+
+            attn_out = torch.nn.functional.scaled_dot_product_attention(
+                qg, kg, vg, attn_mask=eff_mask, is_causal=False
+            )
+            attn_out = _all_to_all_head_to_seq(attn_out.permute(0, 2, 1, 3).contiguous())
+            out = attn_out.flatten(2, 3).type_as(q)
+            out = attn.to_out[0](out)
+            out = attn.to_out[1](out)
+            return out
+
+    count = 0
+    proc = _UlyssesSPAttnProcessor()
+    for block in blocks:
+        attn = getattr(block, "attn", None)
+        if attn is not None and hasattr(attn, "set_processor"):
+            attn.set_processor(proc)
+            count += 1
+    return count
+
+
+def _write_video_mp4(frames_tchw_01: torch.Tensor, video_path: Path, fps: int = 24) -> None:
+    """Serialize `(1, 3, T, H, W)` or `(T, H, W, 3)` tensor in `[0, 1]` to `.mp4`."""
+    video_path.parent.mkdir(parents=True, exist_ok=True)
+    arr = frames_tchw_01.detach().cpu().float()
+    if arr.ndim == 5:
+        arr = arr[0].permute(1, 2, 3, 0)  # (T, H, W, 3)
+    elif arr.ndim == 4 and arr.shape[0] in (1, 3):
+        arr = arr.permute(1, 2, 3, 0)
+    frames_u8 = (arr.clamp(0.0, 1.0) * 255.0).round().to(torch.uint8).numpy()
+
+    try:
+        import av
+
+        with av.open(str(video_path), mode="w") as container:
+            stream = container.add_stream("libx264", rate=fps)
+            stream.height, stream.width = int(frames_u8.shape[1]), int(frames_u8.shape[2])
+            stream.pix_fmt = "yuv420p"
+            for frame_np in frames_u8:
+                frame = av.VideoFrame.from_ndarray(frame_np, format="rgb24")
+                for packet in stream.encode(frame):
+                    container.mux(packet)
+            for packet in stream.encode():
+                container.mux(packet)
+        return
+    except Exception:
+        pass
+
+    import imageio.v3 as iio
+
+    iio.imwrite(str(video_path), frames_u8, fps=fps)
+
+
+def _write_audio_wav(audio_bcs: torch.Tensor, audio_path: Path, sampling_rate: int = 32000) -> None:
+    """Serialize `(1, 2, S)` or `(2, S)` waveform in `[-1, 1]` to stereo 16-bit PCM `.wav`."""
+    audio_path.parent.mkdir(parents=True, exist_ok=True)
+    arr = audio_bcs.detach().cpu().float()
+    if arr.ndim == 3:
+        arr = arr[0]
+    if arr.shape[0] == 1:
+        arr = arr.repeat(2, 1)
+    pcm_f = arr.clamp(-1.0, 1.0).transpose(0, 1).numpy()  # (S, 2)
+    pcm_i16 = (pcm_f * 32767.0).round().astype(np.int16)
+
+    with wave.open(str(audio_path), "wb") as wf:
+        wf.setnchannels(pcm_i16.shape[1])
+        wf.setsampwidth(2)
+        wf.setframerate(int(sampling_rate))
+        wf.writeframes(pcm_i16.tobytes())
+
+
+def _mux_av_mp4(video_path: Path, audio_path: Path, muxed_path: Path) -> None:
+    """Mux `.mp4` video and `.wav` stereo audio into `_av.mp4` via `ffmpeg`, `imageio_ffmpeg`, or PyAV."""
+    muxed_path.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is None:
+        try:
+            import imageio_ffmpeg
+
+            ffmpeg_bin = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            ffmpeg_bin = None
+
+    if ffmpeg_bin is not None:
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            str(video_path),
+            "-i",
+            str(audio_path),
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-shortest",
+            str(muxed_path),
+        ]
+        subprocess.run(cmd, check=True)
+        return
+
+    import av
+
+    with av.open(str(video_path), mode="r") as v_in, av.open(str(audio_path), mode="r") as a_in:
+        with av.open(str(muxed_path), mode="w") as out:
+            v_stream_in = v_in.streams.video[0]
+            a_stream_in = a_in.streams.audio[0]
+            v_stream_out = out.add_stream(template=v_stream_in)
+            a_stream_out = out.add_stream("aac", rate=a_stream_in.rate)
+            for packet in v_in.demux(v_stream_in):
+                if packet.dts is None:
+                    continue
+                packet.stream = v_stream_out
+                out.mux(packet)
+            for frame in a_in.decode(a_stream_in):
+                for pkt in a_stream_out.encode(frame):
+                    out.mux(pkt)
+            for pkt in a_stream_out.encode():
+                out.mux(pkt)
+
+
+@dataclass
+class ConditioningBundle:
+    """Output of Stage 1 (`encode_conditions`)."""
+
+    prompt_embeds: torch.Tensor
+    text_token_tags: torch.Tensor
+    condition_latents: list[torch.Tensor] = field(default_factory=list)
+    audio_condition_latents: list[torch.Tensor] = field(default_factory=list)
+    keyframe_anchors: tuple[str, ...] = ()
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class LatentPair:
+    """Output of Stage 2 (`denoise_latents`)."""
+
+    video_latents: torch.Tensor
+    audio_latents: torch.Tensor
+    num_frames: int
+    num_latent_frames: int
+    num_audio_latents: int
+    height: int
+    width: int
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class AVOutput:
+    """Output of Stage 3 (`decode_av`)."""
+
+    video_path: Path | None = None
+    audio_path: Path | None = None
+    muxed_mp4_path: Path | None = None
+    video_tensor: torch.Tensor | None = None
+    audio_tensor: torch.Tensor | None = None
+    sampling_rate: int = 32000
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class LifecycleConfig:
+    """Configuration for `LifecyclePipeline`."""
+
+    num_inference_steps: int = 20
+    guidance_distilled_no_cfg: bool = True
+    guidance_scale: float = 1.0
+    video_shift: float = 12.0
+    audio_shift: float = 3.0
+    fps: int = MINIMAX_H3_FPS
+    audio_latents_per_second: int = MINIMAX_H3_AUDIO_LATENTS_PER_SECOND
+    frames_per_chunk: int = MINIMAX_H3_FRAMES_PER_CHUNK
+    latents_per_chunk: int = MINIMAX_H3_LATENTS_PER_CHUNK
+    short_edge: int = 768
+    max_pixels: int = 768 * 1344
+    canvas_multiple: int = 32
+    stage1_offload_text_encoder: bool = True
+    stage2_block_swap_blocks: int = 0
+    stage3_tiled_video_vae: bool = True
+    audio_vae_dtype: str = "float32"
+    time_embed_dtype: str = "float32"
+    attention_backend: str = "sdpa"
+    cache_mode: str = "none"
+    quant_mode: str = "bf16"
+    lora_checkpoint: Path | str | None = None
+    allow_synthetic_fallback: bool = False
+    output_dir: Path | None = None
+
+    def __post_init__(self) -> None:
+        if not self.guidance_distilled_no_cfg:
+            raise ValueError(
+                "MiniMax-H3 is guidance-distilled; dual-pass CFG is strictly forbidden (`guidance_distilled_no_cfg=True`)."
+            )
+        if abs(float(self.guidance_scale) - 1.0) > 1e-6:
+            raise ValueError(
+                f"MiniMax-H3 forbids dual-pass CFG (`guidance_scale` must be 1.0, got {self.guidance_scale})."
+            )
+        if self.audio_vae_dtype != "float32":
+            raise ValueError(
+                f"Audio VAE must remain strict float32 to prevent BigVGAN SnakeBeta overflow, got {self.audio_vae_dtype!r}."
+            )
+        if self.output_dir is not None:
+            self.output_dir = validate_path_under_home(self.output_dir, allow_missing=True)
+
+
+class BlockSwapManager:
+    """CPU <-> GPU block streaming hooks for 16 GB VRAM Stage-2 denoising."""
+
+    def __init__(self, num_resident_blocks: int = 34, execution_device: torch.device | str = "cuda:0") -> None:
+        self.num_resident_blocks = max(0, int(num_resident_blocks))
+        self.execution_device = torch.device(execution_device)
+        self._handles: list[Any] = []
+        self._offloaded_indices: list[int] = []
+
+    def attach(self, transformer: nn.Module) -> list[int]:
+        self.detach()
+        blocks = getattr(transformer, "transformer_blocks", None)
+        if blocks is None or self.num_resident_blocks >= len(blocks):
+            return []
+
+        offloaded: list[int] = []
+        for idx in range(self.num_resident_blocks, len(blocks)):
+            blk = blocks[idx]
+            blk.to("cpu")
+            offloaded.append(idx)
+
+            def _pre_hook(module: nn.Module, args: tuple[Any, ...], dev: torch.device = self.execution_device) -> None:
+                if dev.type == "cuda" and torch.cuda.is_available():
+                    module.to(dev, non_blocking=True)
+
+            def _post_hook(module: nn.Module, args: tuple[Any, ...], output: Any) -> None:
+                module.to("cpu")
+
+            self._handles.append(blk.register_forward_pre_hook(_pre_hook))
+            self._handles.append(blk.register_forward_hook(_post_hook))
+
+        self._offloaded_indices = offloaded
+        return offloaded
+
+    def detach(self) -> None:
+        for h in self._handles:
+            h.remove()
+        self._handles.clear()
+        self._offloaded_indices.clear()
+
+
+def release_stage_memory(
+    component_holder: dict[str, Any] | None = None,
+    keys: tuple[str, ...] = (),
+    *,
+    device: torch.device | str | None = None,
+) -> dict[str, Any]:
+    """Unload specified components, run `gc.collect()`, and clear CUDA cache if available."""
+    removed: list[str] = []
+    if component_holder is not None:
+        for k in keys:
+            obj = component_holder.pop(k, None)
+            if obj is not None:
+                if isinstance(obj, nn.Module):
+                    try:
+                        obj.to("cpu")
+                    except Exception:
+                        pass
+                removed.append(k)
+                del obj
+
+    gc.collect()
+    cuda_emptied = False
+    allocated_mib = 0.0
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        cuda_emptied = True
+        dev = torch.device(device) if device is not None else torch.device("cuda:0")
+        if dev.type == "cuda":
+            allocated_mib = torch.cuda.memory_allocated(dev) / (1024.0 * 1024.0)
+
+    return {
+        "removed": removed,
+        "gc_collected": True,
+        "cuda_empty_cache": cuda_emptied,
+        "allocated_mib_after": allocated_mib,
+    }
+
+
+def validate_single_pass_no_cfg(
+    *,
+    negative_prompt: str | None = None,
+    guidance_scale: float = 1.0,
+    do_classifier_free_guidance: bool = False,
+) -> None:
+    """Enforce MiniMax-H3's guidance-distilled single-pass invariant."""
+    if negative_prompt is not None and str(negative_prompt).strip() != "":
+        raise ValueError(
+            "MiniMax-H3 is guidance-distilled (single-pass); `negative_prompt` is not supported."
+        )
+    if do_classifier_free_guidance:
+        raise ValueError(
+            "MiniMax-H3 is guidance-distilled (single-pass); dual-pass `do_classifier_free_guidance=True` is forbidden."
+        )
+    if abs(float(guidance_scale) - 1.0) > 1e-6:
+        raise ValueError(
+            f"MiniMax-H3 is guidance-distilled (single-pass); `guidance_scale` must be 1.0, got {guidance_scale}."
+        )
+
+
+class LifecyclePipeline:
+    """Strict Stage 1 -> Stage 2 -> Stage 3 MiniMax-H3 execution pipeline."""
+
+    def __init__(
+        self,
+        config: LifecycleConfig | None = None,
+        *,
+        text_encoder_fn: Callable[..., ConditioningBundle] | None = None,
+        transformer: nn.Module | None = None,
+        video_vae: nn.Module | None = None,
+        audio_vae: nn.Module | None = None,
+        device: str | torch.device = "cpu",
+        model_paths: dict[str, Any] | None = None,
+        project_root: Path | str | None = None,
+        usp_group: Any = None,
+        usp_rank: int = 0,
+        usp_world_size: int = 1,
+        use_fp8_all_to_all: bool = False,
+    ) -> None:
+        self.config = config or LifecycleConfig()
+        self.device = torch.device(device)
+        self.model_paths = dict(model_paths or {})
+        self.project_root = (
+            validate_path_under_home(project_root, allow_missing=True)
+            if project_root is not None
+            else Path("/home/chikaitian/project/minimax-h3-foundry")
+        )
+        self.usp_group = usp_group
+        self.usp_rank = int(usp_rank)
+        self.usp_world_size = int(usp_world_size)
+        self.use_fp8_all_to_all = bool(use_fp8_all_to_all)
+
+        self.components: dict[str, Any] = {}
+        if text_encoder_fn is not None:
+            self.components["text_encoder_fn"] = text_encoder_fn
+        if transformer is not None:
+            self.components["transformer"] = transformer
+        if video_vae is not None:
+            self.components["video_vae"] = video_vae
+        if audio_vae is not None:
+            self.components["audio_vae"] = audio_vae
+
+        self.lifecycle_log: list[dict[str, Any]] = []
+        self._block_swap_mgr: BlockSwapManager | None = None
+
+    @classmethod
+    def from_profile(
+        cls,
+        profile_dict: dict[str, Any],
+        *,
+        lifecycle_config: LifecycleConfig | None = None,
+        project_root: Path | str | None = None,
+        device: str | torch.device = "cpu",
+        allow_synthetic_fallback: bool = False,
+        usp_group: Any = None,
+        usp_rank: int = 0,
+        usp_world_size: int = 1,
+        use_fp8_all_to_all: bool = False,
+        output_dir: Path | str | None = None,
+    ) -> "LifecyclePipeline":
+        """Construct a real `LifecyclePipeline` wired to `models_manifest`/deploy profile paths."""
+        inf = profile_dict.get("inference", {})
+        lc = profile_dict.get("lifecycle", {})
+        mod = profile_dict.get("model", {})
+        acc = profile_dict.get("acceleration", {})
+
+        out_p = validate_path_under_home(output_dir, allow_missing=True) if output_dir is not None else None
+        if lifecycle_config is not None:
+            cfg = lifecycle_config
+            cfg.attention_backend = str(acc.get("attention_backend", cfg.attention_backend))
+            cfg.cache_mode = str(acc.get("cache_mode", cfg.cache_mode))
+            cfg.quant_mode = str(mod.get("quant_mode", cfg.quant_mode))
+            if acc.get("lora_checkpoint") is not None:
+                cfg.lora_checkpoint = acc.get("lora_checkpoint")
+            if out_p is not None:
+                cfg.output_dir = out_p
+            cfg.allow_synthetic_fallback = bool(allow_synthetic_fallback)
+        else:
+            cfg = LifecycleConfig(
+                num_inference_steps=int(inf.get("num_inference_steps", 20)),
+                guidance_distilled_no_cfg=bool(inf.get("guidance_distilled_no_cfg", True)),
+                video_shift=float(inf.get("video_shift", 12.0)),
+                audio_shift=float(inf.get("audio_shift", 3.0)),
+                fps=int(inf.get("fps", MINIMAX_H3_FPS)),
+                audio_latents_per_second=int(inf.get("audio_latents_per_second", MINIMAX_H3_AUDIO_LATENTS_PER_SECOND)),
+                short_edge=int(inf.get("short_edge", 768)),
+                max_pixels=int(inf.get("max_pixels", 768 * 1344)),
+                canvas_multiple=int(inf.get("canvas_multiple", 32)),
+                stage1_offload_text_encoder=bool(lc.get("stage1_offload_text_encoder", True)),
+                stage2_block_swap_blocks=int(lc.get("stage2_block_swap_blocks", 0)),
+                stage3_tiled_video_vae=bool(lc.get("stage3_tiled_video_vae", True)),
+                audio_vae_dtype=str(lc.get("audio_vae_dtype", "float32")),
+                time_embed_dtype=str(lc.get("time_embed_dtype", "float32")),
+                attention_backend=str(acc.get("attention_backend", "sdpa")),
+                cache_mode=str(acc.get("cache_mode", "none")),
+                quant_mode=str(mod.get("quant_mode", "bf16")),
+                lora_checkpoint=acc.get("lora_checkpoint"),
+                allow_synthetic_fallback=allow_synthetic_fallback,
+                output_dir=out_p,
+            )
+        return cls(
+            cfg,
+            device=device,
+            model_paths=mod,
+            project_root=project_root,
+            usp_group=usp_group,
+            usp_rank=usp_rank,
+            usp_world_size=usp_world_size,
+            use_fp8_all_to_all=use_fp8_all_to_all,
+        )
+
+    from_profile_dict = from_profile
+
+    def _resolve_model_path(self, rel_or_abs: str | Path | None) -> Path | None:
+        if not rel_or_abs:
+            return None
+        p = Path(rel_or_abs)
+        if not p.is_absolute():
+            p = self.project_root / p
+        return validate_path_under_home(p, allow_missing=True)
+
+    def _load_transformer_from_cfg(self, dit_cfg: dict[str, Any] | None) -> nn.Module:
+        cfg_src = dict(self.model_paths)
+        if dit_cfg:
+            cfg_src.update(dit_cfg)
+
+        ckpt = self._resolve_model_path(cfg_src.get("dit_checkpoint"))
+        if ckpt is None or not ckpt.exists():
+            raise FileNotFoundError(
+                f"MiniMax-H3 DiT checkpoint not found: {ckpt}. "
+                "Download weights via `scripts/download_weights.py` or pass `transformer=` explicitly."
+            )
+
+        loader = UnifiedCheckpointLoader()
+        t_cfg_dir = self._resolve_model_path(cfg_src.get("transformer_config_dir") or "models/MiniMax-H3/transformer")
+        block_swap_blocks = int(cfg_src.get("stage2_block_swap_blocks", self.config.stage2_block_swap_blocks))
+        use_staged_block_swap = block_swap_blocks > 0 and self.device.type == "cuda"
+        load_device: torch.device | str = "cpu" if use_staged_block_swap else self.device
+        model, bundle = loader.load_comfy_transformer(
+            ckpt,
+            config_path=t_cfg_dir if (t_cfg_dir and t_cfg_dir.exists()) else None,
+            device=load_device,
+            torch_dtype=torch.bfloat16,
+        )
+
+        # Apply PTQ only if checkpoint wasn't already pre-quantized in Comfy format
+        q_mode = str(cfg_src.get("quant_mode") or self.config.quant_mode)
+        if not bundle.comfy_quant_meta and q_mode not in ("bf16", "pruned_bf16"):
+            from minimax_h3_foundry.quant.ptq_engine import PTQEngine, QuantConfig
+
+            PTQEngine(QuantConfig(mode=q_mode)).quantize_model(model)
+
+        # Merge Turbo LoRA if configured (supports both BF16 nn.Linear and QuantizedLinear)
+        lora_path = self._resolve_model_path(cfg_src.get("lora_checkpoint") or self.config.lora_checkpoint)
+        if lora_path is not None and lora_path.exists():
+            from minimax_h3_foundry.distill.turbo_lora import TurboLoraLoader
+
+            tl = TurboLoraLoader()
+            lora_sd = tl.load_lora_state_dict(lora_path)
+            tl.merge_lora_weights(model, lora_sd)
+
+        if use_staged_block_swap:
+            blocks = getattr(model, "transformer_blocks", [])
+            resident = max(0, len(blocks) - block_swap_blocks)
+            for child_name, child in model.named_children():
+                if child_name == "transformer_blocks":
+                    for idx in range(resident):
+                        blocks[idx].to(self.device)
+                else:
+                    child.to(self.device)
+            self._block_swap_mgr = BlockSwapManager(num_resident_blocks=resident, execution_device=self.device)
+            self._block_swap_mgr.attach(model)
+
+        return model
+
+    def _load_vaes_from_cfg(self, vae_cfg: dict[str, Any] | None) -> tuple[nn.Module, nn.Module]:
+        from diffusers.models.autoencoders import AutoencoderKLMiniMaxH3, AutoencoderKLMiniMaxH3Audio
+
+        cfg_src = dict(self.model_paths)
+        if vae_cfg:
+            cfg_src.update(vae_cfg)
+
+        v_dir = self._resolve_model_path(cfg_src.get("video_vae_dir") or "models/MiniMax-H3/vae")
+        a_dir = self._resolve_model_path(cfg_src.get("audio_vae_dir") or "models/MiniMax-H3/audio_vae")
+        if v_dir is None or not v_dir.exists():
+            raise FileNotFoundError(f"Video VAE directory not found: {v_dir}")
+        if a_dir is None or not a_dir.exists():
+            raise FileNotFoundError(f"Audio VAE directory not found: {a_dir}")
+
+        video_vae = AutoencoderKLMiniMaxH3.from_pretrained(
+            str(v_dir), torch_dtype=torch.float16, local_files_only=True
+        ).to(self.device)
+        audio_vae = AutoencoderKLMiniMaxH3Audio.from_pretrained(
+            str(a_dir), torch_dtype=torch.float32, local_files_only=True
+        ).to(device=self.device, dtype=torch.float32)
+        return video_vae, audio_vae
+
+    def encode_conditions(
+        self,
+        prompt: str,
+        *,
+        images: list[Any] | None = None,
+        ref_videos: list[Any] | None = None,
+        ref_audios: list[Any] | None = None,
+        backend_cfg: dict[str, Any] | None = None,
+        negative_prompt: str | None = None,
+        guidance_scale: float = 1.0,
+        do_classifier_free_guidance: bool = False,
+    ) -> ConditioningBundle:
+        """Stage 1: Encode text/keyframes/references, then immediately unload text encoder."""
+        validate_single_pass_no_cfg(
+            negative_prompt=negative_prompt,
+            guidance_scale=guidance_scale,
+            do_classifier_free_guidance=do_classifier_free_guidance,
+        )
+        fn = self.components.get("text_encoder_fn")
+        if fn is not None:
+            bundle = fn(
+                prompt=prompt,
+                images=images,
+                ref_videos=ref_videos,
+                ref_audios=ref_audios,
+                backend_cfg=backend_cfg,
+            )
+        else:
+            cfg_src = dict(self.model_paths)
+            if backend_cfg:
+                cfg_src.update(backend_cfg)
+            ckpt = self._resolve_model_path(cfg_src.get("text_encoder_checkpoint"))
+            cfg_dir = self._resolve_model_path(cfg_src.get("text_encoder_config_dir") or "models/MiniMax-H3/text_encoder")
+            tok_dir = self._resolve_model_path(cfg_src.get("tokenizer_dir") or "models/MiniMax-H3/tokenizer")
+            proc_dir = self._resolve_model_path(cfg_src.get("processor_dir") or "models/MiniMax-H3/processor")
+
+            if ckpt is not None and ckpt.exists():
+                from minimax_h3_foundry.models.text_encoder_adapter import Qwen3VLAdapterLoader
+
+                te_loader = Qwen3VLAdapterLoader()
+                prompt_embeds, text_tags = te_loader.load_model_and_encode(
+                    prompt,
+                    checkpoint_path=ckpt,
+                    config_path=cfg_dir,
+                    tokenizer_dir=tok_dir,
+                    processor_dir=proc_dir,
+                    keyframes=images,
+                    device=self.device,
+                    torch_dtype=torch.bfloat16,
+                )
+                bundle = ConditioningBundle(
+                    prompt_embeds=prompt_embeds,
+                    text_token_tags=text_tags,
+                    keyframe_anchors=("first",) * len(images) if images else (),
+                    metadata={"synthetic_fallback": False, "prompt_tokens": int(text_tags.numel())},
+                )
+            elif self.config.allow_synthetic_fallback:
+                seq_len = max(4, len(prompt.split()))
+                prompt_embeds = torch.zeros((1, seq_len, 5120), dtype=torch.bfloat16)
+                text_tags = torch.full((seq_len,), MINIMAX_H3_TEXT_TAG, dtype=torch.long)
+                bundle = ConditioningBundle(
+                    prompt_embeds=prompt_embeds,
+                    text_token_tags=text_tags,
+                    metadata={"synthetic_fallback": True, "prompt_tokens": seq_len},
+                )
+            else:
+                raise RuntimeError(
+                    "Stage 1 failed: no `text_encoder_fn` and no valid `text_encoder_checkpoint` found "
+                    f"({ckpt}). Set `allow_synthetic_fallback=True` only for dry-run/unit tests."
+                )
+
+        if self.config.stage1_offload_text_encoder:
+            cleanup = release_stage_memory(
+                self.components,
+                ("text_encoder", "text_encoder_fn", "processor", "tokenizer"),
+                device=self.device,
+            )
+            self.lifecycle_log.append({"stage": 1, **cleanup})
+        return bundle
+
+    def denoise_latents(
+        self,
+        cond_bundle: ConditioningBundle,
+        *,
+        num_frames: int = 124,
+        height: int | None = None,
+        width: int | None = None,
+        num_inference_steps: int | None = None,
+        dit_cfg: dict[str, Any] | None = None,
+        step_cfg: dict[str, Any] | None = None,
+        generator: torch.Generator | None = None,
+        negative_prompt: str | None = None,
+        guidance_scale: float = 1.0,
+        do_classifier_free_guidance: bool = False,
+    ) -> LatentPair:
+        """Stage 2: Single-pass guidance-distilled denoising with 3-axis RoPE and dual shifts."""
+        validate_single_pass_no_cfg(
+            negative_prompt=negative_prompt,
+            guidance_scale=guidance_scale,
+            do_classifier_free_guidance=do_classifier_free_guidance,
+        )
+        steps = int(num_inference_steps or (step_cfg or {}).get("num_inference_steps") or self.config.num_inference_steps)
+        attn_backend = str((step_cfg or {}).get("attention_backend") or self.config.attention_backend)
+        cache_mode = str((step_cfg or {}).get("cache_mode") or self.config.cache_mode)
+        allow_unsafe_cache = bool((step_cfg or {}).get("allow_unsafe_cache_on_fewstep", False))
+
+        # Validate SparseAndCacheConfig upfront (enforces <=4-step vs cache ValueError guard!)
+        cache_mgr = None
+        sparse_cfg = None
+        if attn_backend in ("veda_modality_aware", "sageattn2") or cache_mode != "none":
+            from minimax_h3_foundry.distill.sparse_cache import (
+                DualSpectrumCacheManager,
+                SparseAndCacheConfig,
+            )
+
+            sparse_cfg = SparseAndCacheConfig(
+                attention_backend=attn_backend if attn_backend in ("sdpa", "flash2", "sageattn2", "veda_modality_aware") else "sdpa",
+                cache_mode=cache_mode,
+                num_inference_steps=steps,
+                allow_unsafe_cache_on_fewstep=allow_unsafe_cache,
+            )
+            if cache_mode != "none":
+                cache_mgr = DualSpectrumCacheManager(sparse_cfg)
+
+        if height is None or width is None:
+            height, width = resolve_canvas_size(
+                16, 9, self.config.canvas_multiple, self.config.short_edge, self.config.max_pixels
+            )
+        if height % self.config.canvas_multiple or width % self.config.canvas_multiple:
+            raise ValueError(
+                f"height and width must be multiples of {self.config.canvas_multiple}, got {height}x{width}"
+            )
+
+        aligned_frames = align_num_frames(
+            num_frames, self.config.frames_per_chunk, self.config.latents_per_chunk
+        )
+        num_vid_latents = video_latent_num_frames(
+            aligned_frames, self.config.frames_per_chunk, self.config.latents_per_chunk
+        )
+        num_aud_latents = audio_latent_num_frames(
+            aligned_frames, self.config.fps, self.config.audio_latents_per_second
+        )
+
+        spatial_ratio = 16
+        latent_h = height // spatial_ratio
+        latent_w = width // spatial_ratio
+
+        vid_sigmas, vid_timesteps = compute_shifted_sigmas(steps, self.config.video_shift)
+        aud_sigmas, aud_timesteps = compute_shifted_sigmas(steps, self.config.audio_shift)
+
+        transformer = self.components.get("transformer")
+        if transformer is None:
+            if dit_cfg or self.model_paths.get("dit_checkpoint"):
+                try:
+                    transformer = self._load_transformer_from_cfg(dit_cfg)
+                    self.components["transformer"] = transformer
+                except FileNotFoundError:
+                    if not self.config.allow_synthetic_fallback:
+                        raise
+            elif not self.config.allow_synthetic_fallback:
+                raise RuntimeError(
+                    "Stage 2 failed: no `transformer` and no `dit_checkpoint` configured. "
+                    "Set `allow_synthetic_fallback=True` only for dry-run/unit tests."
+                )
+
+        if transformer is not None and self.config.stage2_block_swap_blocks > 0 and self._block_swap_mgr is None:
+            blocks = getattr(transformer, "transformer_blocks", [])
+            resident = max(0, len(blocks) - self.config.stage2_block_swap_blocks)
+            self._block_swap_mgr = BlockSwapManager(num_resident_blocks=resident, execution_device=self.device)
+            self._block_swap_mgr.attach(transformer)
+
+        video_latents = torch.randn(
+            (1, 24, num_vid_latents, latent_h, latent_w),
+            generator=generator,
+            dtype=torch.float32,
+            device=self.device,
+        )
+        audio_latents = torch.randn(
+            (MINIMAX_H3_AUDIO_CHANNELS, 32, num_aud_latents),
+            generator=generator,
+            dtype=torch.float32,
+            device=self.device,
+        )
+
+        nfe_executed = 0
+        if transformer is not None:
+            patch_size = (1, 2, 2)
+            vid_rows_target = _patchify_video_latents(video_latents, patch_size)  # (1, N_vid, 96)
+            aud_rows_target = audio_latents.permute(0, 2, 1).reshape(1, -1, 32)  # (1, N_aud, 32)
+
+            # Pack conditioning latents (FL2VA keyframes / Ref2VA references) if present
+            cond_vid_rows_list: list[torch.Tensor] = []
+            for cond_lat in cond_bundle.condition_latents:
+                noise = torch.randn(cond_lat.shape, generator=generator, dtype=torch.float32, device=self.device)
+                noised = MINIMAX_H3_KEYFRAME_NOISE_AUG * cond_lat.to(device=self.device, dtype=torch.float32) + (
+                    1.0 - MINIMAX_H3_KEYFRAME_NOISE_AUG
+                ) * noise
+                cond_vid_rows_list.append(_patchify_video_latents(noised, patch_size))
+            cond_vid_rows = torch.cat(cond_vid_rows_list, dim=1) if cond_vid_rows_list else vid_rows_target.new_empty((1, 0, 96))
+
+            cond_aud_rows = (
+                torch.cat([a.to(device=self.device, dtype=torch.float32).unsqueeze(0) for a in cond_bundle.audio_condition_latents], dim=1)
+                if cond_bundle.audio_condition_latents
+                else aud_rows_target.new_empty((1, 0, 32))
+            )
+
+            num_cond_vid = cond_vid_rows.shape[1]
+            num_cond_aud = cond_aud_rows.shape[1]
+            vid_rows = torch.cat([cond_vid_rows, vid_rows_target], dim=1)
+            aud_rows = torch.cat([cond_aud_rows, aud_rows_target], dim=1)
+
+            anchors = cond_bundle.keyframe_anchors or (("first",) * len(cond_bundle.condition_latents))
+            layout = build_packed_sequence_layout(
+                cond_bundle.text_token_tags,
+                num_vid_latents,
+                latent_h,
+                latent_w,
+                num_aud_latents,
+                patch_size=patch_size,
+                audio_channels=MINIMAX_H3_AUDIO_CHANNELS,
+                keyframe_anchors=anchors,
+                num_condition_audio_rows=num_cond_aud,
+                device=self.device,
+            )
+
+            if sparse_cfg is not None and sparse_cfg.attention_backend in ("veda_modality_aware", "sageattn2"):
+                _install_veda_attention_processors(transformer, sparse_cfg, layout["token_tags"])
+
+            usp_world = int((dit_cfg or {}).get("usp_world_size", self.usp_world_size))
+            if usp_world > 1 and self.usp_group is not None:
+                wrap_transformer_for_ulysses_sp(
+                    transformer,
+                    self.usp_group,
+                    int((dit_cfg or {}).get("usp_rank", self.usp_rank)),
+                    usp_world,
+                    use_fp8_all_to_all=bool((dit_cfg or {}).get("use_fp8_all_to_all", self.use_fp8_all_to_all)),
+                )
+
+            prompt_embeds = cond_bundle.prompt_embeds.to(device=self.device)
+            seq_len = int(layout["token_tags"].numel())
+            v_idx = layout["video_indices"]
+            a_idx = layout["audio_indices"]
+            t_idx_rows = layout["text_indices"]
+
+            prev_v_pred: torch.Tensor | None = None
+            prev_a_pred: torch.Tensor | None = None
+
+            with torch.no_grad():
+                for i in range(steps):
+                    t_v = float(vid_timesteps[i].item())
+                    t_a = float(aud_timesteps[i].item())
+
+                    action = cache_mgr.decide_step_action(i) if cache_mgr is not None else "full_compute"
+                    if action == "full_skip" and prev_v_pred is not None and prev_a_pred is not None:
+                        v_pred, a_pred = prev_v_pred, prev_a_pred
+                    else:
+                        row_t = torch.full((seq_len,), t_v, dtype=torch.float32, device=self.device)
+                        if num_cond_vid > 0:
+                            row_t[v_idx[:num_cond_vid]] = max(t_v, MINIMAX_H3_KEYFRAME_NOISE_AUG)
+                        row_t[a_idx[num_cond_aud:]] = t_a
+                        if num_cond_aud > 0:
+                            row_t[a_idx[:num_cond_aud]] = 1.0
+                        unique_t, t_idx = torch.unique(row_t, sorted=True, return_inverse=True)
+
+                        v_pred, a_pred = transformer(
+                            hidden_states=vid_rows,
+                            audio_hidden_states=aud_rows,
+                            encoder_hidden_states=prompt_embeds,
+                            timestep=unique_t,
+                            timestep_indices=t_idx,
+                            token_tags=layout["token_tags"],
+                            position_ids=layout["position_ids"],
+                            video_indices=v_idx,
+                            audio_indices=a_idx,
+                            text_indices=t_idx_rows,
+                            return_dict=False,
+                        )
+                        nfe_executed += 1  # Strictly 1 forward pass per step (NO CFG!)
+                        prev_v_pred, prev_a_pred = v_pred, a_pred
+
+                    if cache_mgr is not None:
+                        # Record packed velocity summary across [Text | Audio | Video] for step delta tracking
+                        d_max = max(v_pred.shape[-1], a_pred.shape[-1])
+                        state_step = torch.zeros((1, seq_len, d_max), dtype=torch.float32, device=self.device)
+                        state_step[:, v_idx, : v_pred.shape[-1]] = v_pred.float()
+                        state_step[:, a_idx, : a_pred.shape[-1]] = a_pred.float()
+                        cache_mgr.record_step_state(state_step, layout["token_tags"])
+
+                    dt_v = float(vid_sigmas[i].item() - vid_sigmas[i + 1].item())
+                    dt_a = float(aud_sigmas[i].item() - aud_sigmas[i + 1].item())
+                    vid_rows[:, num_cond_vid:] = vid_rows[:, num_cond_vid:] + dt_v * v_pred[:, num_cond_vid:].float()
+                    aud_rows[:, num_cond_aud:] = aud_rows[:, num_cond_aud:] + dt_a * a_pred[:, num_cond_aud:].float()
+
+            video_latents = _unpatchify_video_rows(
+                vid_rows[:, num_cond_vid:], num_vid_latents, latent_h, latent_w, channels=24, patch_size=patch_size
+            )
+            audio_latents = (
+                aud_rows[:, num_cond_aud:]
+                .reshape(MINIMAX_H3_AUDIO_CHANNELS, num_aud_latents, 32)
+                .permute(0, 2, 1)
+                .contiguous()
+            )
+
+        if self._block_swap_mgr is not None:
+            self._block_swap_mgr.detach()
+            self._block_swap_mgr = None
+
+        cleanup = release_stage_memory(self.components, ("transformer",), device=self.device)
+        self.lifecycle_log.append({"stage": 2, "nfe_executed": nfe_executed, **cleanup})
+
+        return LatentPair(
+            video_latents=video_latents.cpu(),
+            audio_latents=audio_latents.cpu(),
+            num_frames=aligned_frames,
+            num_latent_frames=num_vid_latents,
+            num_audio_latents=num_aud_latents,
+            height=height,
+            width=width,
+            metadata={
+                "steps": steps,
+                "nfe_executed": nfe_executed,
+                "guidance_distilled_no_cfg": True,
+                "video_shift": self.config.video_shift,
+                "audio_shift": self.config.audio_shift,
+                "aligned_num_frames": aligned_frames,
+                "audio_latent_num_frames": num_aud_latents,
+                "attention_backend": attn_backend,
+                "cache_mode": cache_mode,
+            },
+        )
+
+    def decode_av(
+        self,
+        latent_pair: LatentPair,
+        *,
+        vae_cfg: dict[str, Any] | None = None,
+        output_stem: str | None = None,
+    ) -> AVOutput:
+        """Stage 3: Latent/pixel normalization + Tiled Visual VAE + strict FP32 Audio VAE + media write."""
+        video_vae = self.components.get("video_vae")
+        audio_vae = self.components.get("audio_vae")
+
+        if video_vae is None or audio_vae is None:
+            if vae_cfg or (self.model_paths.get("video_vae_dir") and self.model_paths.get("audio_vae_dir")):
+                try:
+                    lv, la = self._load_vaes_from_cfg(vae_cfg)
+                    if video_vae is None:
+                        video_vae = lv
+                        self.components["video_vae"] = lv
+                    if audio_vae is None:
+                        audio_vae = la
+                        self.components["audio_vae"] = la
+                except FileNotFoundError:
+                    if not self.config.allow_synthetic_fallback:
+                        raise
+            elif not self.config.allow_synthetic_fallback:
+                raise RuntimeError(
+                    "Stage 3 failed: `video_vae` and/or `audio_vae` missing. "
+                    "Set `allow_synthetic_fallback=True` only for dry-run/unit tests."
+                )
+
+        video_tensor: torch.Tensor | None = None
+        audio_tensor: torch.Tensor | None = None
+
+        if video_vae is not None:
+            if self.config.stage3_tiled_video_vae and hasattr(video_vae, "enable_tiling"):
+                video_vae.enable_tiling()
+            with torch.no_grad():
+                v_lat = latent_pair.video_latents.to(device=self.device)
+                v_cfg = getattr(video_vae, "config", None)
+                if v_cfg is not None and getattr(v_cfg, "latents_mean", None) is not None:
+                    l_mean = torch.tensor(v_cfg.latents_mean, device=self.device, dtype=v_lat.dtype).view(1, -1, 1, 1, 1)
+                    l_std = torch.tensor(v_cfg.latents_std, device=self.device, dtype=v_lat.dtype).view(1, -1, 1, 1, 1)
+                    v_lat = v_lat * l_std + l_mean
+                dec = video_vae.decode(v_lat, return_dict=False)[0].float()
+                if v_cfg is not None:
+                    px_mean = torch.tensor((0.485, 0.456, 0.406), device=dec.device).view(1, -1, 1, 1, 1)
+                    px_std = torch.tensor((0.229, 0.224, 0.225), device=dec.device).view(1, -1, 1, 1, 1)
+                    dec = (dec * px_std + px_mean).clamp(0.0, 1.0)
+                video_tensor = dec.cpu()
+
+        if audio_vae is not None:
+            if isinstance(audio_vae, nn.Module):
+                audio_vae.to(dtype=torch.float32, device=self.device)
+            with torch.no_grad():
+                a_lat = latent_pair.audio_latents.to(device=self.device, dtype=torch.float32)
+                a_cfg = getattr(audio_vae, "config", None)
+                if a_cfg is not None and getattr(a_cfg, "latents_mean", None) is not None:
+                    a_mean = torch.tensor(a_cfg.latents_mean, device=self.device, dtype=torch.float32).view(1, -1, 1)
+                    a_std = torch.tensor(a_cfg.latents_std, device=self.device, dtype=torch.float32).view(1, -1, 1)
+                    a_lat = a_lat * a_std + a_mean
+                aud = audio_vae.decode(a_lat, return_dict=False)[0]
+                audio_tensor = aud.float().permute(1, 0, 2).cpu()
+
+        video_path = None
+        audio_path = None
+        muxed_path = None
+        if output_stem and self.config.output_dir is not None:
+            out_dir = validate_path_under_home(self.config.output_dir, allow_missing=True)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            if video_tensor is not None:
+                video_path = out_dir / f"{output_stem}.mp4"
+                _write_video_mp4(video_tensor, video_path, fps=int(self.config.fps))
+            if audio_tensor is not None:
+                audio_path = out_dir / f"{output_stem}.wav"
+                _write_audio_wav(audio_tensor, audio_path, sampling_rate=32000)
+            if video_path is not None and audio_path is not None:
+                muxed_path = out_dir / f"{output_stem}_av.mp4"
+                _mux_av_mp4(video_path, audio_path, muxed_path)
+
+        cleanup = release_stage_memory(self.components, ("video_vae", "audio_vae"), device=self.device)
+        self.lifecycle_log.append({"stage": 3, **cleanup})
+
+        return AVOutput(
+            video_path=video_path,
+            audio_path=audio_path,
+            muxed_mp4_path=muxed_path,
+            video_tensor=video_tensor,
+            audio_tensor=audio_tensor,
+            sampling_rate=32000,
+            metadata={
+                "tiled_video_vae": self.config.stage3_tiled_video_vae,
+                "audio_vae_dtype": "float32",
+                "num_frames": latent_pair.num_frames,
+                "num_audio_latents": latent_pair.num_audio_latents,
+            },
+        )
+
+    def run(
+        self,
+        prompt: str,
+        *,
+        num_frames: int = 124,
+        height: int | None = None,
+        width: int | None = None,
+        num_inference_steps: int | None = None,
+        negative_prompt: str | None = None,
+        guidance_scale: float = 1.0,
+        output_stem: str | None = None,
+    ) -> AVOutput:
+        """Execute strict Stage 1 -> Stage 2 -> Stage 3 pipeline end-to-end."""
+        cond = self.encode_conditions(
+            prompt,
+            negative_prompt=negative_prompt,
+            guidance_scale=guidance_scale,
+        )
+        latents = self.denoise_latents(
+            cond,
+            num_frames=num_frames,
+            height=height,
+            width=width,
+            num_inference_steps=num_inference_steps,
+            negative_prompt=negative_prompt,
+            guidance_scale=guidance_scale,
+        )
+        return self.decode_av(latents, output_stem=output_stem)

@@ -2,6 +2,25 @@
 
 All notable changes to `minimax-h3-foundry` are documented in this file.
 
+## [v0.3.0] - 2026-12-23
+### Added
+- **Research, Technique Transfer & Dual-Compute Planning (M2)**:
+  - Updated `docs/01..04` (correcting `docs/01` guidance-distilled `20 NFEs` single-pass compute derivation).
+  - Added `docs/05_videomodel_hexareel_transfer_analysis.md` (technique transfer from `videomodel` + `HexaReel` Hexagon NPU / Adreno Vulkan architecture compatibility analysis).
+  - Added `docs/06_dual_compute_plan_4090_vs_h100.md` (Plan 1 5× RTX 4090 vs Plan 2 unconstrained H100 projections & ROI).
+  - Added `docs/research/{online_survey_2026,subagent_a_proposals,subagent_b_feasibility}.md`.
+- **Core Model, Quantization & Distillation Modules (M3)**:
+  - Implemented `checkpoint_io.py`, `adaln_pruner.py`, `text_encoder_adapter.py`, `lifecycle_pipeline.py` (Comfy-Org Kronecker ConvRot `cos = 0.999905–0.999958`, `w6a8_int8` `split_4_2_off` `cos = 0.999664–0.999719`, `Qwen3-VL-32B NVFP4-AWQ` `[hi, lo]` + CUTLASS `128×4` scale unswizzle + `pre_quant_scale` `cos = 0.9942–0.9956`, Stage 1→2→3 memory-unload lifecycle, CPU-first `BlockSwap`, strict FP32 Audio VAE with `wave.open` avoiding ZFS `libsndfile` hang).
+  - Implemented `quant/{convrot,ptq_engine,qat_ste}.py` (`PTQEngine`, `QuantizedLinear`, frozen-base `RV-LSQ-SVD` / `Q4_1+FWHT-32` QAT-LoRA).
+  - Implemented `distill/{turbo_lora,ddmd_rcm_trainer,sparse_cache}.py` (`TurboLoraLoader` for `4step`/`8step`/`ref2v` on fused `qkv_proj`/`fc1`, single-base toggled-LoRA D-DMD, SageAttn2 + VEDA + `<=4`-step cache conflict guard).
+- **Deployment, Telemetry, Benchmark Suite & `iterate optimize` (M4)**:
+  - Implemented `utils/{telemetry,gpu_pool}.py`, `deploy/{single_gpu_runner,multi_gpu_runner}.py` (`1+4` FP8/BF16 Ulysses SP with `pad_mask` + `all_gather` scales, 16 GB `free_mib>=16384` guard).
+  - Implemented `eval/{visual_metrics,audio_av_metrics,stats_engine,benchmark_suite,iterate_optimize}.py` and `scripts/run_{baseline,benchmark,iterate_optimize}.sh`.
+- **Full ModelScope Weight Bootstrap & Test Suite (M5 + Gate 1/2)**:
+  - Pinned `torchao==0.14.1` in `scripts/setup_env.sh` for `torch==2.9.1+cu130` compatibility and upgraded `downloader.py` to 12-stream direct domestic Range chunking.
+  - Prefetched & verified all 4 ModelScope tiers (`216.694 GB`) under `/home/chikaitian/`.
+  - Added 6 test modules (`tests/test_*.py`), passing `86/86` in `14.08s` on the live 5-GPU host, alongside `teamwork_reviewer` and `teamwork_challenger` Gate 2 approval.
+
 ## [v0.2.0] - 2026-12-22
 ### Added
 - Migrated full git history (`v0.1.0`, `v0.1.1`) and survey docs (`docs/01..04`) from `minimax-h3-deploy` into `/home/chikaitian/project/minimax-h3-foundry`.

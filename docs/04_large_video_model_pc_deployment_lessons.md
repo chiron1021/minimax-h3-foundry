@@ -1,92 +1,81 @@
 # 04. 超大参数视频模型（14B–33B+）PC 端部署核心范式总结与工程路线图
 
-> 本文从 Wan 2.2（27B MoE）、Step-Video-T2V（30B）、LTX-2.x（22B）、HunyuanVideo（13B）与 MiniMax-H3（33.1B DiT + 32B VLM）的 PC 端部署实践中，提炼出 **6 条具有普适性的系统-算法协同规律**，对照分析**从 2B 手机端到 33B+ PC 端的范式跃迁**，并给出本项目的分阶段实操推进计划。
+> 本文从 Wan 2.2（27B MoE）、Step-Video-T2V（30B）、LTX-2.x（22B）、HunyuanVideo（13B）与 MiniMax-H3（33.1B DiT + 32B VLM）的 PC 端部署及 **`minimax-h3-foundry` 实机审计**中，提炼出 **6 条系统-算法协同规律**，梳理实测陷阱与硬性门控约束，并给出分阶段实操推进计划。
+> 关联技术文档：[05. videomodel/HexaReel 资产迁移分析](./05_videomodel_hexareel_transfer_analysis.md) · [06. 5×4090 vs H100 双算力计划](./06_dual_compute_plan_4090_vs_h100.md) · [创新提案汇总](./research/subagent_a_proposals.md) · [可行性与工程审计](./research/subagent_b_feasibility.md)
 
 ---
 
-## 1. 超大视频模型 PC 端落地的六大核心规律
+## 1. 超大视频模型 PC 端落地的六大核心规律（含实机审计修正）
 
 ### 规律一：先做「结构零损剪枝」，再做「比特压缩」
-在 14B–33B+ 视频模型上，盲目把原版权重压到 INT3/INT4 往往导致物理崩塌与画质锐降；真正高明的部署第一步永远是**挖掘架构层面的无损/近无损结构冗余**：
-- **MiniMax-H3 的教科书级案例**：
-  1. `adaln_proj.linear` 占 33.1B DiT 的 **40%（~13B）**，因仅受 1D 时间步标量驱动，低秩剪枝/LUT 化后直接瘦身至 **~20B**，零掉点、不破坏 LoRA；
-  2. `Qwen3-VL-32B` 仅消费 `hidden_states[50]`，直接裁掉 51–63 层及 LM Head，再用 **4B/8B + Conditioning Adapter** 替代可将条件编码器显存从 `64 GB (BF16) → 15.7 GB (32B INT8) → 4.5 GB (4B)`，压缩超 **14×**；
-  3. `FL2VA` 与 `Ref2VA` 共享绝大多数主干权重、仅 AdaLN 路由不同，多任务部署无需存两份完整主干。
-- **对比 Wan 2.2 与 HunyuanVideo 1.5**：Wan 2.2 通过 **高/低噪声双专家 MoE** 实现「27B 容量、14B 单步算力」，HunyuanVideo 1.5 通过 **SSTA 稀疏架构重构** 将 13B 精简至 8.3B。这共同说明：**架构级减参的收益远大于硬压低比特的代价**。
+在 14B–33B+ 视频模型上，盲目把原版权重压到 INT3/INT4 往往导致物理崩塌与音画失步；部署第一步永远是**消除架构级结构冗余**：
+- **MiniMax-H3 的三大结构红利与契约**：
+  1. `adaln_proj.linear` 占 33.1B DiT 的 **39.3%（13.01B）**，剪枝/表化后直接瘦身至 **20.1B**（`pruned_bf16 = 40.23 GB`），不损精度且兼容 LoRA；
+  2. `Qwen3-VL-32B` 须保留 **`num_hidden_layers >= 51`**（`encoders.py:63-70`，读取预归一化 `hidden_states[50]`，**切勿误裁为 50 层**），进而通过 **4B/8B + `MC-ARA` 适配矩阵** 将编码器显存从 `~51 GB BF16 / 27.14 GB INT8` 压至 **`3.8–5.2 GB`**（压缩 **10×**）；
+  3. **`FL2VA` 与 `Ref2VA` 共享主干潜力**：在校验非 AdaLN 主干权重差异率 `< 1%` 后，可通过 `AdaLN-MSVD`（`0.31–0.62 GB`）实现双任务热切换，无需存两份 20.1B 权重。
+- **16 GB 显卡的 `W4A8` 精确装机底线**：实测账本表明 `Q4_1 (g=32, 5.0 bpw)` + 10% INT8 保护层总重达 **`14.08 GB (13.11 GiB)`**，在 `768p 5s` 下叠加 `~2.6 GiB` 激活极易冲破 `15.6 GiB` 模拟上限；**必须改用 `g=128` / `Q4_K`（`~4.5 bpw`）+ `<= 5%` INT8 保护（`11.94 GB` = `11.12 GiB`）** 或开启异步 `BlockSwap`。
 
-### 规律二：「分阶段生命周期管理 + 异步块级卸载」彻底打破总参数显存幻觉
-69.2B 总参数并不等于需要 140 GB 显存。视频生成天然具备严格的串行三阶段数据流：
-1. **Stage 1（条件编码）**：文本/图像/参考音频编码结束后，立即将庞大的 VLM 编码器彻底释放回 Host RAM（或磁盘缓存），仅保留几 MB 的条件 Embedding；
-2. **Stage 2（DiT 迭代去噪）**：独占全部显存。24 GB 卡可全量常驻剪枝 INT8-ConvRot（~21 GB）；16 GB 卡采用 W4A8/NF4（~12 GB）或开启 **ComfyUI Dynamic VRAM / BlockSwap**（用异步 CUDA Stream 预取下一层 Block 权重，以大宿主内存 64 GB+ 换取显存零溢出）；
-3. **Stage 3（3D Visual VAE + Audio VAE 解码）**：释放 DiT 显存后再加载双 VAE，并**强制启用时空 Tiled Decode**——HunyuanVideo 与 Wan 的血泪教训反复证明，**未分块的 3D VAE 解码是消费卡最隐蔽的 OOM 杀手**。
+### 规律二：「分阶段生命周期管理 + 异步块级卸载 + 真实可用显存门控」
+69.2B 总参数并不等于需要 140 GB 显存，生成具备严格串行三阶段数据流：
+1. **Stage 1（条件编码）**：`Qwen3-VL` 编码完成后立即彻底卸载并 `del + gc.collect() + empty_cache()`（校验残余显存 `< 512 MiB`）；
+2. **Stage 2（DiT 迭代去噪，20 NFEs 单遍无 CFG）**：24 GB 卡常驻 `pruned_int8_convrot`（**`20.97 GB`**）；16 GB 卡采用 `MA-W4A8` (`11.94 GB`) 或 `BlockSwap`（pinned 宿主 RAM 以 `~22 GB/s` 预取下一块，`5 GB` 换页仅耗时 `~227 ms/step`）；
+3. **Stage 3（36 层 ViT3D Visual VAE + FP32 Audio VAE）**：注意 `AutoencoderKLMiniMaxH3` 是 **`4.85 GiB`（FP16）/ `9.70 GiB`（FP32）的 36 层非因果 ViT3D**（而非轻量 CNN），必须开启 **`256×256` 空间分块 + 时间分块解码**，否则 768p 极易在 Stage 3 爆显存。
+- **⚠️ 共享宿主机显存争用防爆铁律（`free_mib >= 16384`）**：本机 `5× RTX 4090` 存在宿主机外部进程隐式占用显存（如 `GPU 0–3` 仅余 `~11.0 GiB` 空闲）。**严禁直接调用 `torch.cuda.set_per_process_memory_fraction(0.65)`**——按物理总显存 65%（`15.6 GiB`）限制时若已有外部任务占用 `13 GiB`，必然导致真实 CUDA OOM！必须由 `gpu_pool.py` 双重轮询确认 **`free_mib >= 16384`** 后才可启动 `pc_16gb_sim`。
 
-### 规律三：遵循「正交维度乘法加速律」（TurboDiffusion / H3 Stack 范式）
-单靠某一项技术永远无法把 33B 视频模型从 10 分钟压到 30 秒，但**四个正交维度的加速比可以相乘**：
+### 规律三：遵循「正交维度乘法加速律」并严防「`K_vid, V_vid` 46.68 GB 缓存陷阱」
 
-$$\text{Total Speedup} \approx \underbrace{S_{\text{Prune+Quant}}}_{\text{内存带宽与 Tensor Core}} \times \underbrace{S_{\text{Attn Kernel}}}_{\text{SageAttn / VEDA / SLA}} \times \underbrace{S_{\text{Step Distill}}}_{\text{20 步} \to \text{4–8 步 Turbo/rCM}} \times \underbrace{S_{\text{Cache / DWD}}}_{\text{EasyCache / pi-H3}}$$
+$$\text{Total Speedup} \approx \underbrace{S_{\text{Prune+Quant}}}_{\text{内存带宽与 Tensor Core}} \times \underbrace{S_{\text{Attn Kernel}}}_{\text{AP-VEDA-Sage}} \times \underbrace{S_{\text{Step Distill}}}_{\text{20 NFEs} \to \text{4–8 NFEs}} \times \underbrace{S_{\text{Cache / Parallel}}}_{\text{Dual-Spectrum / Ulysses CP}}$$
 
-- **典型正交组合（高画质 24 GB 档）**：`AdaLN-pruned INT8-ConvRot` × `SageAttention2 + VEDA` × `EasyCache/MagCache`（20 步保真，提速 ~3–4×）；
-- **典型正交组合（极速交互 16–32 GB 档）**：`AdaLN-pruned W4A8 / NVFP4` × `SageAttention2/3` × `Turbo 4–8 步 / pi-H3 (2–4 步 + DWD)`（累计提速 **5×–15×+**，类似 TurboDiffusion 的百倍思路）。
-- **⚠️ 严防「非正交干涉陷阱」**：
-  - **特征缓存（TeaCache/MagCache/EasyCache）与极限少步蒸馏（3–4 步）通常冲突**：4 步轨迹相邻步变化剧烈，再跳步会瞬间崩塌；缓存应优先用于 12–28 步采样，少步蒸馏应直接配稀疏注意力 + 低比特内核；
-  - **层裁剪（FastH3）与极限 4-bit 量化叠加**可能产生复合精度退化，必须做配对消融。
+- **⚠️ 严防三大系统/算法陷阱**：
+  1. **特征缓存与 `<= 6` 步蒸馏绝对互斥**：在 `4–6` 步轨迹上叠加 `Dual-Spectrum / EasyCache` 会导致轨迹崩塌，必须由代码硬性拦截（`ValueError` when `num_inference_steps <= 6`）；
+  2. **`Dual-Spectrum` 音频微步（Audio Micro-Pass）的 `46.68 GB` 缓存陷阱**：绝对**不可跨 50 层缓存所有视频 `K_vid, V_vid`**（`768p 5s` 达 `46.68 GB` BF16 / `23.34 GB` FP8，单卡必 OOM！）。正确做法是在音频单独刷新步中**逐层即时重算 `to_k/to_v(h_vid)` 并立即释放**（瞬态峰值仅 `0.93 GB`，单块代价仅 `~8%`，仍比全块快 `~12×`）；
+  3. **20 NFEs 单遍引导蒸馏不变量**：`MiniMaxH3LoopDenoiser` 无 CFG 双分支，所有吞吐测算、缓存步数与轨迹缓存必须以 **`20 NFEs`** 为准，而非误算的 `40 NFEs`。
 
-### 规律四：原生音视频联合模型（T2AV / Ref2VA）的三大特殊部署陷阱
-与纯视觉视频模型（Wan / Hunyuan / SANA）相比，部署 MiniMax-H3 与 LTX-2 这类**原生音视频全模态模型**存在三个容易踩坑的盲区：
-1. **Audio VAE 绝对不可随意降精度**：32 kHz 立体声对量化噪声极其敏感，FP16/INT8 极易引入金属底噪、爆音或相位失真；Audio VAE 体积本就 <1 GB，**务必锁定 FP32**；
-2. **稀疏注意力与 Token 剪枝必须保护音频 Token**：音频 Token 数量远少于视频 Token（占比往往 <5%），却决定全局视听同步与口型对齐。任何空间稀疏注意力（如 VEDA / SpargeAttn / Radial）或 Token 裁剪**必须对 Audio Token 及 Cross-Modal 注意力保留全连接豁免**；
-3. **`Ref2VA` 场景的显存非线性膨胀**：输入多张参考图或参考视频会显著拉长上下文序列 $N$，激活显存和注意力耗时随之放大，PC 端必须针对参考输入做显式分辨率/帧数预算控制（Context Budgeting）。
+### 规律四：原生音视频联合模型（T2AV / Ref2VA）的四大保护铁律
+对比纯视觉模型，MiniMax-H3 原生多模态特性叠加其物理世界基准仅 **27.40% 音频消歧推理（ADR）** 的短板（`arXiv:2609.18323`），必须遵守：
+1. **`Audio VAE` 强制锁定 FP32**：`0.564 GiB` 的 BigVGAN `SnakeBeta` 在 FP16 下会发生 `65,504` 溢出与相位丢失，必须保持 FP32；
+2. **`17k+5` 帧对齐后置计算音频长度**：先调用 `align_num_frames(n, 17, 5)`（如 `120f → 124f`），再调用 `audio_latent_num_frames(124, 24, 40) = 207`（双声道共 `414` Token），彻底根除按名义秒数计算导致的 **`167 ms` AV 失步**；
+3. **模态保护稀疏与旋转量化**：视频占 `98.4%`、音频仅占 `1.25%` 且两者共享权重却运行不同流速（`shift_v=12.0` vs `shift_a=3.0`）。在 `AP-VEDA-Sage` 中 `[Text, Audio]` 必须 **100% 稠密且高精度（BF16/FP8）**；在量化校准中应按模态分层加权（`0.45 Video / 0.35 Audio / 0.20 Text`）；
+4. **`Comfy-Org` vs `diffusers 0.43.0` 统一桥接（Loader Reality）**：
+   - `Comfy-Org` 单文件将 `time_embedder` 替换为 `adaln_t_table`（`diffusers` `single_file_utils.py:4327` 会拒绝加载）、使用 `stacked` QKV（Diffusers 为 `interleaved`）、且依赖 `cu130` `comfy-kitchen` 解析 `.comfy_quant`（`int8_convrot` / `fp8_scaled` / `w6a8` / `nvfp4_awq`）；
+   - 同时 `AutoencoderKLMiniMaxH3` 与 `Audio` 缺乏 `from_single_file` 接口。因此必须在本地 `torch 2.6.0+cu124` + `triton 3.2.0` 环境下通过统一 `checkpoint_io.py` 桥接两套格式，并提供 Triton 原生反量化/低比特内核回退。
 
 ### 规律五：从「2B 手机端 NPU 部署」到「33B+ PC 端 GPU 部署」的范式迁移对照
 
-结合本实验室在 `videomodel`（`SANA-Video 2B` + 一加 13 `SM8750 HTP0`）积累的深厚经验，下表清晰对比两类任务的**可迁移资产**与**根本范式差异**：
-
-| 对比维度 | 2B 手机端 NPU 部署（如 SANA-Video 2B） | 33B+ PC 端 GPU 部署（如 MiniMax-H3） | 迁移策略 |
+| 对比维度 | 2B 手机端 NPU（`SANA-Video 2B`） | 33B+ PC 端 GPU（`MiniMax-H3`） | 迁移策略 |
 |---|---|---|---|
-| **核心瓶颈** | 极小 SRAM/LPDDR 带宽 + 固定拓扑算子（不支持动态图）+ 功耗温控墙（`ΔT`） | **24/16 GB VRAM 容量墙** + **3D+Audio 二次方注意力算力墙** + **PCIe Host↔GPU 卸载带宽** | 不能照搬移动端静态图切分，需转向 CUDA 融合核 + 异步流式卸载 |
-| **离群值量化机理** | `Q4_1 + FWHT-32` 旋转平滑（消除激活尖峰，无需 SVD 额外算力） | **`INT8-ConvRot` / `INT4-ConvRot` / `SVDQuant-Nunchaku`**（高度同源！） | **高度直接迁移**：可把 `FWHT / 旋转平滑 + 敏感度分层量化` 经验用于 H3 的 W4A8/INT4 精度恢复与 QAT-LoRA |
-| **少步蒸馏经验** | `D-DMD 3/4-NFE` + `8-NFE Polish` 互补 Pareto 前沿（无 CFG） | `Turbo LoRA (4–8 步)`、`rCM`、`pi-H3 (2–4 步)`、`TaoMate (3 步)` | **高度直接迁移**：双档位 Pareto 前沿思想（4 步极速 vs 8 步精修）同样适用于 H3 PC 部署 |
-| **注意力复杂度** | SANA 原生线性注意力 $O(N)$，天然支持流式恒定内存 | H3 为全非因果注意力 $O(N^2)$，15s 长视频算力暴涨 | **根本变化**：PC 端必须引入 **SageAttention2/3 + VEDA/SLA 稀疏注意力** 与多卡 **xDiT USP 序列并行** |
-| **条件编码器代价** | Gemma-2-2B Q4 仅 `1.59 GiB` | Qwen3-VL-32B 原版 `~64 GB`（成为独立瓶颈） | **新增核心战场**：必须评测截断 + AWQ/INT8 vs 4B/8B Adapter 的语义保持率 |
-| **评测体系** | VBench-16 + OpenVid FVD + PickScore + 配对统计检验 | 升级为 **VBench-2.0（物理/人体）+ VABench（15 维音画同步/唇音）+ Ref2VA 主体一致性 + 配对检验** | **框架直接复用，指标全面升级**：将原有 5-GPU 自动化评测+统计检验脚手架扩展至音视频模态 |
+| **核心瓶颈** | 极小 SRAM + 固定静态图 + `N%32` HMX 对齐 + FP16 `65,504` 溢出 | **16/24 GB VRAM 容量墙** + **$O(N^2)$ 3D+Audio 注意力** + **跨 NUMA `SYS` PCIe 带宽** | 转向动态块调度、Triton `64/128` 模态对齐打包与 FP8 Ulysses CP |
+| **离群值量化** | `Q4_1 + FWHT-32`（`+0 MB` 胜过 SVD-r32） | **`INT8-ConvRot` / `MA-W4A8-FWHT32` + `QA-LoRA`** | **直接迁移**：`QA-LoRA` 须作用在 **`FWHT-32` 旋转后的激活 `H_32 x`** 上才可无损合并入零点 `m` |
+| **少步蒸馏** | `D-DMD 3/4-NFE` + `8-NFE Polish` 诚实 Pareto | **`H3-OmniTurbo`（4/8-NFE 嵌套 + 有限差分 `rCM` + 对比 AV 代理 `g_av-ca`）** | **直接迁移**：用 AV 对比代理替代缺失的 CFG `g_ca`；用两点差分替代不兼容 FSDP 的 `torch.func.jvp` |
+| **评测体系** | `VBench-16` + `FVD` + 配对检验 | **`VBench-2.0` + `VABench` + `HAVABench` + `OpenS2V-Eval` + `ADR (2609.18323)`** | **框架直接复用，新增音频同步、声学消歧与多参考主体门控** |
 
-### 规律六：多卡 PC 工作站（5× RTX 4090）如何超越「单卡硬塞」？
-在多卡 RTX 4090（无 NVLink，PCIe 互联）环境下，选择并行策略有明确铁律：
-- **避免高通信张量并行（TP）**：PCIe 4.0 双向带宽有限，细粒度 All-Reduce 会严重拖慢 50 层 DiT；
-- **首选「异构阶段拆分 + 序列并行（USP: Ulysses + Ring Attention）」**：
-  - 例如：`GPU 0` 专职常驻 Qwen3-VL-32B（截断 INT8）+ Visual/Audio VAE，实现**零阶段卸载开销**；
-  - `GPU 1–4` 对长视频序列运行 **4 路 USP（xDiT）**，将显存均摊到 4 张卡（每卡仅需承载 ~1/4 激活与并行分片，甚至可直接无量化跑 AdaLN-pruned BF16 教师模型！），同时获得接近线性的长视频加速比。
+### 规律六：多卡 PC 工作站（5× RTX 4090）的跨 NUMA `SYS` 拓扑真相与并行铁律
+基于本机 `nvidia-smi topo -m` 实测（`GPU0↔1 = PIX`，`GPU2↔0/1 = NODE`，`GPU3↔4 = PIX`，而 **`GPU0/1/2 ↔ GPU3/4 = SYS`** 跨双路 Xeon QPI/UPI 通道，NCCL All-to-All 有效带宽仅 **`~10–14 GB/s`**）：
+- **绝对禁用 50 层 PCIe 张量并行（TP）**：细粒度 All-Reduce 会被跨 `SYS` 通信彻底拖垮；
+- **首选 `1+4` 异构阶段拆分 + `FP8` Ulysses 序列并行**（注意 `num_attention_heads = 56` 整除 `{2, 4, 7, 8}`，正好匹配 `4` 路 CP）：
+  - `GPU 0` 专职 Stage 1（`32B nvfp4_awq` 或 `8B MC-ARA`）与 Stage 3（`4.85 GiB` ViT3D + `0.564 GiB` Audio VAE）；
+  - `GPU 1–4` 运行 4 路 Ulysses CP 承载无损 `pruned_bf16`（`10.06 GB/GPU`）：**纯 BF16 All-to-All 每步需交换 `71.6 GB/rank/NFE`（`768p 5s` 实测仅加速 `~1.8–2.4×`）**；切换为 **`FP8` (`e4m3fn`) All-to-All** 后通信量腰斩至 **`35.8 GB/rank/NFE`**，加速比可提升至 **`~2.5–3.0×`**；
+- **弹性 `1+2` 同 `PIX` 降级通道**：当宿主机占用 2 张卡时，自动调度 `GPU 0` + `(GPU 3, 4)`（同 NUMA 1 `PIX` 直连，`~22 GB/s`）或 `(GPU 0, 1)` 跑双路 CP（`MA-INT8` `10.5 GB/GPU`），保证无卡死。
 
 ---
 
-## 2. 本项目四阶段实操落地路线图
+## 2. 本项目四阶段实操落地路线图（`minimax-h3-foundry`）
 
-所有实验严格遵循 `GEMINI.md` 规范（目录置于 `/home/chikaitian/project/minimax-h3-deploy`，Conda 环境置于 `/home/chikaitian/envs/minimax-h3`，模型权重一律优先 ModelScope / `hf-mirror.com` 直连下载）。
+> 历史路径迁移说明：本项目已由早期草稿 `minimax-h3-deploy` 正式重构并迁移至 **`/home/chikaitian/project/minimax-h3-foundry`**，Conda 环境统一置于 **`/home/chikaitian/envs/minimax-h3`**，模型与缓存置于 `/home/chikaitian/`（严禁写入 `/root` 或 `/tmp`）。
 
-### Phase 1：环境构建与最小闭环打通（1× RTX 4090 · 24 GB）
-1. 执行 `source configs/env_setup.sh`，在 `/home/chikaitian/envs/minimax-h3` 创建 Python 3.11 + PyTorch + CUDA 环境（清华 TUNA 源）；
-2. 通过 ModelScope 国内直连拉取 `Comfy-Org/MiniMax-H3` 的 **AdaLN-pruned INT8-ConvRot（FL2VA）**、截断版文本编码器与双 VAE（Visual FP16 + Audio FP32）；
-3. 跑通首条 `768p @ 5s (24fps)` 带 32 kHz 立体声的生成闭环，记录基准耗时与分阶段显存曲线（Stage 1 / Stage 2 / Stage 3）。
+### Phase 1（M3/M4）：环境、ModelScope 零重复底座与统一 Bridge 闭环
+1. 在 `/home/chikaitian/envs/minimax-h3` 配置 `torch 2.6.0+cu124`、`triton 3.2.0`、`diffusers 0.43.0`（含环境内 `cuda-nvcc=12.4` 以便编译注意力内核，辅以纯 Triton 回退）；
+2. 通过 `configs/models_manifest.yaml`（ModelScope 优先 + 相对软链零冗余）拉取 Tier 0/B 权重（`Comfy-Org/MiniMax-H3` `pruned_int8_convrot` / `pruned_bf16` + `MiniMax/MiniMax-H3` `vae/` & `audio_vae/`）；
+3. 交付 `checkpoint_io.py`（打通 `Comfy-Org` `adaln_t_table` / `.comfy_quant` / `stacked QKV` 与 `Diffusers` 接口，强校验 `num_hidden_layers >= 51` 与 `17k+5 -> 207` AV 长度对齐）及 `gpu_pool.py`（`free_mib >= 16384` 门控与 `1+4` / `1+2 PIX` 弹性调度），记录首个 `20-NFE` 768p 5s 教师基线与 16GB/24GB 基线。
 
-### Phase 2：双档位消费级 PC 优化与消融实验（24 GB 甜点档 & 模拟 16 GB 档）
-1. **24 GB（RTX 4090）帕累托前沿扫描**：
-   - 基线：`Pruned INT8-ConvRot`（20 步）；
-   - 核加速叠加：`+ SageAttention2`、`+ VEDA`、`+ EasyCache / MagCache`；
-   - 步数加速叠加：`+ Turbo LoRA (4/8 步)`、`+ pi-H3 (2–4 步)`。
-2. **16 GB（模拟 RTX 5070 Ti / 4080 显存上限）破壁验证**：
-   - 组合 `W4A8 / INT4-ConvRot / GGUF Q4_K` + `Qwen3-VL-4B/8B Adapter` + `Dynamic VRAM / BlockSwap` + `Tiled VAE`；
-   - 验证显存峰值稳定 `< 15.5 GB` 下的画质、音质与单条耗时（目标 `< 60 s / 5s clip`）。
+### Phase 2（Round 1–2）：免训练组合拳与官方 Turbo LoRA 评估
+1. **Round 1（最高 ROI 免训练加速）**：叠加 `PROP-01`（`MA-INT8-ConvRot` / `MA-W4A8 g128` 模态加权校准 `0.45/0.35/0.20`）+ `PROP-04`（`AP-VEDA-Sage` 视频稀疏+音频稠密、`Dual-Spectrum` 仅限 `20-NFE` 且逐层重算 K/V）+ `PROP-06`（`FP8` Ulysses All-to-All）；
+2. **Round 2（零训练成本少步基准）**：评估 `Comfy-Org` 官方 `4-step / 8-step` Turbo LoRA（硬性关闭缓存），在 `VBench-2.0`、`Flow5`、`VABench AV-Sync` 与 `ADR` 上测定诚实 Pareto 前沿。
 
-### Phase 3：多卡无损基线与顶会级音视频 Benchmark 评测（5× RTX 4090）
-1. 利用 `4–5× RTX 4090`（xDiT USP 或 vLLM-Omni）搭建 **BF16 无损教师基线**；
-2. 编写统一评测脚本，在代表性提示词集（覆盖人体动作、物理交互、中英文对话唇音、多音效场景）上跑全套：
-   - 视觉：**VBench-2.0 核心维 + VBench-16 + LPIPS / FVD / E_warp**；
-   - 音画：**Synchformer AV-Sync + CLAP + FAD + Lip-Sync**（对齐 VABench）；
-   - 统计检验：配对 Bootstrap 95% CI 与 Wilcoxon 检验，定量揭示「哪一项压缩最先伤害音画同步或物理一致性」。
+### Phase 3（Round 3–5）：条件化轻量编码器、QAT 恢复与 Tri-Role 蒸馏
+1. **Round 3**：训练 `Qwen3-VL-8B/4B MC-ARA`（`3.8–5.2 GB`），严格通过 `cos >= 0.990` 与 `|ΔADR| <= 1.2 pp` 门控后替换 16GB PC 端 32B 编码器；
+2. **Round 4（按需触发）**：若 `MA-W4A8` 未过 16GB 质量门控，在 `5×4090` 上以 `480p 39f` 预计算轨迹运行 `DF-QALoRA`（Gated Block-AP + 冻结 `qweight` FSDP E2E-QP，峰值 `<= 18 GiB/GPU`，`+0.0 MB` 合并开销）；
+3. **Round 5（按需触发）**：若官方 Turbo LoRA 损及 `ADR` 或 `Flow5`，运行 `H3-OmniTurbo`（单底座 Tri-Role LoRA `D-DMD` + 有限差分 `rCM` + AV 对比代理 `g_av-ca`）。
 
-### Phase 4：进阶算法创新与桌面一键部署封装
-1. **潜在创新研究点**（结合实验室积累）：
-   - 针对 H3 音视频联合注意力的**模态感知混合精度与稀疏保护机制**（保护 Audio Token 与跨模态注意力头，对纯视觉冗余块施以更激进的 4-bit/稀疏压缩）；
-   - 基于 **FWHT/ConvRot + 轻量 QAT-LoRA** 的 16 GB 消费卡高保真 W4A8 恢复方案；
-   - `FL2VA / Ref2VA` 共享主干 + 动态热插拔 AdaLN 权重的单卡双任务低显存加载器。
-2. **交付形态**：输出面向 16 GB / 24 GB 消费 PC 的标准化推理脚本与 ComfyUI/DiffSynth 配置包，以及面向多卡工作站的 `vLLM-Omni` OpenAI 兼容服务配置。
+### Phase 4：顶会级配对评测与双算力路线交付
+- 在 `5×4090`（`Plan 1`）完成全量配对 Wilcoxon + Bootstrap 95% CI 评测并输出面向 16 GB / 24 GB PC 的生产化配置；同时形成面向 `H100/B200` 集群（`Plan 2`：全参 768p 15s 蒸馏、`DiRotQ`/`NVFP4`、`Visual-DWD` 感知/GAN 训练与 `Edge-H3 3B` 跨架构蒸馏）的无缝升级方案。

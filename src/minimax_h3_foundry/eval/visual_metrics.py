@@ -95,6 +95,9 @@ CLIP_CACHE_DIR = Path("/home/chikaitian/.cache/clip")
 DINO_LOCAL_HF_SNAPSHOT_PARENT = Path(
     "/home/chikaitian/project/videomodel/hf_cache/hub/models--timm--vit_base_patch16_224.dino/snapshots"
 )
+OWLV2_LOCAL_HF_SNAPSHOT_PARENT = Path(
+    "/home/chikaitian/project/videomodel/hf_cache/hub/models--google--owlv2-base-patch16-ensemble/snapshots"
+)
 VBENCH2_WEIGHT_DIR = Path("/home/chikaitian/.cache/vbench2")
 
 
@@ -304,12 +307,16 @@ class VisualMetricsEvaluator:
         self._pick_mod: Any = None
         self._clip_b32: Any = None
         self._clip_b32_prep: Any = None
+        self._clip_b32_tok: Any = None
         self._clip_l14: Any = None
         self._clip_l14_prep: Any = None
+        self._clip_l14_tok: Any = None
         self._dino: Any = None
         self._dino_tf: Any = None
         self._musiq: Any = None
         self._aes_head: Any = None
+        self._owl_proc: Any = None
+        self._owl_mod: Any = None
         self._missing_backbones: list[str] = []
 
     def _record_missing(self, name: str, exc: Exception | str) -> None:
@@ -360,7 +367,7 @@ class VisualMetricsEvaluator:
         except Exception as exc:
             self._record_missing("pickscore_v1", exc)
 
-        # 5. CLIP ViT-B/32 & CLIP ViT-L/14 (local /home/chikaitian/.cache/clip/)
+        # 5. CLIP ViT-B/32 & CLIP ViT-L/14 (local /home/chikaitian/.cache/clip/ via `clip` or `open_clip`)
         try:
             import clip
 
@@ -368,13 +375,50 @@ class VisualMetricsEvaluator:
             if (CLIP_CACHE_DIR / "ViT-B-32.pt").exists() or not self.cfg.local_files_only:
                 self._clip_b32, self._clip_b32_prep = clip.load("ViT-B/32", device=dev, download_root=dl_root)
                 self._clip_b32.eval()
+                self._clip_b32_tok = lambda texts: clip.tokenize(texts, truncate=True)
             else:
                 self._record_missing("clip_vit_b32", f"Missing {CLIP_CACHE_DIR / 'ViT-B-32.pt'}")
             if (CLIP_CACHE_DIR / "ViT-L-14.pt").exists() or not self.cfg.local_files_only:
                 self._clip_l14, self._clip_l14_prep = clip.load("ViT-L/14", device=dev, download_root=dl_root)
                 self._clip_l14.eval()
+                self._clip_l14_tok = lambda texts: clip.tokenize(texts, truncate=True)
             else:
                 self._record_missing("clip_vit_l14", f"Missing {CLIP_CACHE_DIR / 'ViT-L-14.pt'}")
+        except ImportError:
+            try:
+                import open_clip
+                from torchvision import transforms
+
+                clip_prep = transforms.Compose([
+                    transforms.Resize(224, interpolation=transforms.InterpolationMode.BICUBIC),
+                    transforms.CenterCrop(224),
+                    lambda im: im.convert("RGB"),
+                    transforms.ToTensor(),
+                    transforms.Normalize((0.48145466, 0.4578275, 0.40821073), (0.26862954, 0.26130258, 0.27577711)),
+                ])
+                b32_pt = CLIP_CACHE_DIR / "ViT-B-32.pt"
+                if b32_pt.exists():
+                    sd_b32 = torch.jit.load(str(b32_pt), map_location="cpu").state_dict()
+                    m_b32 = open_clip.create_model("ViT-B-32", pretrained=None, quick_gelu=True)
+                    m_b32.load_state_dict(sd_b32, strict=False)
+                    self._clip_b32 = m_b32.float().to(dev).eval()
+                    self._clip_b32_prep = clip_prep
+                    self._clip_b32_tok = open_clip.get_tokenizer("ViT-B-32")
+                else:
+                    self._record_missing("clip_vit_b32", f"Missing {b32_pt}")
+
+                l14_pt = CLIP_CACHE_DIR / "ViT-L-14.pt"
+                if l14_pt.exists():
+                    sd_l14 = torch.jit.load(str(l14_pt), map_location="cpu").state_dict()
+                    m_l14 = open_clip.create_model("ViT-L-14", pretrained=None, quick_gelu=True)
+                    m_l14.load_state_dict(sd_l14, strict=False)
+                    self._clip_l14 = m_l14.float().to(dev).eval()
+                    self._clip_l14_prep = clip_prep
+                    self._clip_l14_tok = open_clip.get_tokenizer("ViT-L-14")
+                else:
+                    self._record_missing("clip_vit_l14", f"Missing {l14_pt}")
+            except Exception as exc:
+                self._record_missing("clip", exc)
         except Exception as exc:
             self._record_missing("clip", exc)
 
@@ -430,6 +474,26 @@ class VisualMetricsEvaluator:
             self._musiq = pyiqa.create_metric("musiq", device=dev)
         except Exception as exc:
             self._record_missing("musiq", exc)
+
+        # 9. OWLv2 Object Detection (local HF cache if available)
+        try:
+            from transformers import Owlv2ForObjectDetection, Owlv2Processor
+
+            owl_src: str | None = None
+            if OWLV2_LOCAL_HF_SNAPSHOT_PARENT.exists():
+                snaps = sorted(OWLV2_LOCAL_HF_SNAPSHOT_PARENT.iterdir())
+                if snaps:
+                    owl_src = str(snaps[-1])
+            if owl_src is not None or not self.cfg.local_files_only:
+                src = owl_src or "google/owlv2-base-patch16-ensemble"
+                self._owl_proc = Owlv2Processor.from_pretrained(src, local_files_only=self.cfg.local_files_only)
+                self._owl_mod = Owlv2ForObjectDetection.from_pretrained(
+                    src, local_files_only=self.cfg.local_files_only
+                ).to(dev).eval()
+            else:
+                self._record_missing("owlv2", f"Missing local OWLv2 snapshot at {OWLV2_LOCAL_HF_SNAPSHOT_PARENT}")
+        except Exception as exc:
+            self._record_missing("owlv2", exc)
 
     def _compute_raft_on_frames(self, frames: np.ndarray, max_pairs: int = 16) -> dict[str, float | None]:
         if len(frames) < 2:
@@ -582,8 +646,6 @@ class VisualMetricsEvaluator:
 
         # Background Consistency & Appearance Style (CLIP ViT-B/32)
         if self._clip_b32 is not None and self._clip_b32_prep is not None:
-            import clip
-
             with torch.inference_mode():
                 c_in = torch.stack([self._clip_b32_prep(p) for p in q_pils]).to(dev)
                 c_feat = F.normalize(self._clip_b32.encode_image(c_in).float(), dim=-1)
@@ -595,23 +657,21 @@ class VisualMetricsEvaluator:
                     raw_dims["background_consistency"] = float(c_sims.mean().item())
                 else:
                     raw_dims["background_consistency"] = 1.0
-                if prompt.strip():
-                    tok = clip.tokenize([prompt], truncate=True).to(dev)
+                if prompt.strip() and self._clip_b32_tok is not None:
+                    tok = self._clip_b32_tok([prompt]).to(dev)
                     t_b32 = F.normalize(self._clip_b32.encode_text(tok).float(), dim=-1)
                     raw_dims["appearance_style"] = float((c_feat @ t_b32.T).mean().item())
 
         # Aesthetic Quality, Temporal Style, Overall Consistency (CLIP ViT-L/14)
         iq_idxs = sample_frame_indices(len(frames), 8)
         if self._clip_l14 is not None and self._clip_l14_prep is not None:
-            import clip
-
             with torch.inference_mode():
                 a_in = torch.stack([self._clip_l14_prep(Image.fromarray(frames[i])) for i in iq_idxs]).to(dev)
                 a_feat = F.normalize(self._clip_l14.encode_image(a_in).float(), dim=-1)
                 if self._aes_head is not None:
                     raw_dims["aesthetic_quality"] = float(self._aes_head(a_feat).mean().item()) / 10.0
-                if prompt.strip():
-                    tok = clip.tokenize([prompt], truncate=True).to(dev)
+                if prompt.strip() and self._clip_l14_tok is not None:
+                    tok = self._clip_l14_tok([prompt]).to(dev)
                     t_l14 = F.normalize(self._clip_l14.encode_text(tok).float(), dim=-1)
                     l14_align = float((a_feat @ t_l14.T).mean().item())
                     raw_dims["overall_consistency"] = l14_align
@@ -639,6 +699,27 @@ class VisualMetricsEvaluator:
             if top5 is not None:
                 motion_gate = float(np.clip(0.35 + 0.65 * min(float(top5) / 3.0, 1.0), 0.35, 1.0))
                 raw_dims["human_action"] = float(np.clip(prob * motion_gate, 0.0, 1.0))
+
+        # Object Class grounding (OWLv2)
+        if self._owl_mod is not None and self._owl_proc is not None and prompt.strip():
+            try:
+                owl_pils = [Image.fromarray(frames[i]) for i in sample_frame_indices(len(frames), 4)]
+                queries = [prompt[:120]]
+                inp = self._owl_proc(text=[queries for _ in owl_pils], images=owl_pils, return_tensors="pt").to(dev)
+                with torch.inference_mode():
+                    out = self._owl_mod(**inp)
+                target_sizes = torch.tensor([(im.height, im.width) for im in owl_pils], device=dev)
+                if hasattr(self._owl_proc, "post_process_grounded_object_detection"):
+                    dets = self._owl_proc.post_process_grounded_object_detection(
+                        outputs=out, target_sizes=target_sizes, threshold=0.10, text_labels=[queries for _ in owl_pils]
+                    )
+                else:
+                    dets = self._owl_proc.post_process_object_detection(
+                        outputs=out, target_sizes=target_sizes, threshold=0.10
+                    )
+                raw_dims["object_class"] = float(np.mean([1.0 if len(d["scores"]) > 0 else 0.0 for d in dets]))
+            except Exception as exc:
+                self._record_missing("owlv2_infer", exc)
 
         return raw_dims
 

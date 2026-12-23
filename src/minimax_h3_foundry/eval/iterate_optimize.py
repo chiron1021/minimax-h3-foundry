@@ -422,9 +422,14 @@ class IterateOptimizeController:
             )
         )
 
-        # 2. 24GB INT8-ConvRot & 16GB-Sim baselines paired against Teacher
+        # 2. 24GB INT8-ConvRot & 16GB-Sim unoptimized Round 0 baselines (sdpa + cache=none)
+        # so Round 1+ gains (+sageattn2/+veda/+dual_spectrum) are measured fairly vs true R0 baseline.
         for tier, label in [("24gb", "R0-24GB-INT8-CONVROT"), ("16gb", "R0-16GB-SIM-W4A8")]:
             cfg_dict = DeployProfileConfig.from_yaml(self.base_profiles[tier]).to_dict()
+            acc = cfg_dict.setdefault("acceleration", {})
+            acc["attention_backend"] = "sdpa"
+            acc["cache_mode"] = "none"
+            acc["lora_checkpoint"] = None
             cfg_path = self._write_dynamic_config(f"round0_{tier}_baseline", cfg_dict)
             rep = self._run_benchmark(
                 BenchmarkConfig(

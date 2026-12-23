@@ -379,3 +379,49 @@ def test_visual_metrics_no_proxy_fallback_in_real_mode() -> None:
         _unwrap_feature_tensor(type("TxtOut", (), {"pooler_output": None, "image_embeds": None, "text_embeds": t_txt})()),
         t_txt,
     )
+
+
+def test_round0_baselines_normalize_sdpa_none_cache_and_null_lora(tmp_path: Path) -> None:
+    import yaml
+
+    tmp_root = tmp_path / "r0_norm_proj"
+    (tmp_root / "configs/deploy").mkdir(parents=True, exist_ok=True)
+    (tmp_root / "configs/eval").mkdir(parents=True, exist_ok=True)
+
+    for fname in ("multi_5x4090_usp_bf16.yaml", "rtx4090_24gb_int8.yaml", "pc_16gb_sim_w4a8.yaml"):
+        data = yaml.safe_load((PROJECT_ROOT / "configs/deploy" / fname).read_text(encoding="utf-8"))
+        if fname in ("rtx4090_24gb_int8.yaml", "pc_16gb_sim_w4a8.yaml"):
+            data.setdefault("acceleration", {})
+            data["acceleration"]["attention_backend"] = "sageattn2"
+            data["acceleration"]["cache_mode"] = "dual_spectrum"
+            data["acceleration"]["lora_checkpoint"] = "models/turbo_lora.safetensors"
+        (tmp_root / "configs/deploy" / fname).write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+
+    for fname in ("prompts_smoke.json", "prompts_core_30.json"):
+        (tmp_root / "configs/eval" / fname).write_text(
+            (PROJECT_ROOT / "configs/eval" / fname).read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+
+    def fake_runner(bcfg: BenchmarkConfig) -> dict[str, Any]:
+        rep = _make_synthetic_report()
+        out_dir = Path(bcfg.output_root) / bcfg.run_id
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "report.json").write_text(json.dumps(rep), encoding="utf-8")
+        return rep
+
+    ctrl = IterateOptimizeController(
+        run_id="r0_norm_check",
+        project_root=tmp_root,
+        gpus=[0, 1, 2, 3, 4],
+        dry_run=True,
+        skip_guards=True,
+        benchmark_runner_fn=fake_runner,
+    )
+    ctrl.run_round0_baselines()
+
+    for tier in ("24gb", "16gb"):
+        cfg_yaml = yaml.safe_load((ctrl.dynamic_cfg_dir / f"round0_{tier}_baseline.yaml").read_text(encoding="utf-8"))
+        assert cfg_yaml["acceleration"]["attention_backend"] == "sdpa"
+        assert cfg_yaml["acceleration"]["cache_mode"] == "none"
+        assert cfg_yaml["acceleration"]["lora_checkpoint"] is None

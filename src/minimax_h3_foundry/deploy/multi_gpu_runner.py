@@ -381,6 +381,11 @@ def _ulysses_sp_rank_worker(
             output_dir=out_root,
         )
         gen = torch.Generator(device="cpu").manual_seed(int(job_dict["seed"]))
+        # Pruned BF16 DiT is 40.23 GB; Ulysses shards sequence/heads, so auto-enable BlockSwap
+        # when BF16 runs on 24 GB RTX 4090s unless explicitly overridden.
+        q_mode = str(cfg.model.get("quant_mode", "pruned_bf16"))
+        cfg_swap = int(cfg.lifecycle.get("stage2_block_swap_blocks", 0))
+        eff_swap = max(cfg_swap, 26) if q_mode in ("bf16", "pruned_bf16") else cfg_swap
         with tracker.track_stage(2):
             latents = pipe_dit.denoise_latents(
                 cond_bundle,
@@ -391,6 +396,7 @@ def _ulysses_sp_rank_worker(
                 generator=gen,
                 dit_cfg={
                     **cfg.model,
+                    "stage2_block_swap_blocks": eff_swap,
                     "usp_rank": rank,
                     "usp_world_size": world_size,
                     "usp_gpus": dit_gpus,

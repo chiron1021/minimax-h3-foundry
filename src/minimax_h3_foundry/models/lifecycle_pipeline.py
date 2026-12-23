@@ -1395,8 +1395,14 @@ class LifecyclePipeline:
         if video_vae is not None:
             if self.config.stage3_tiled_video_vae and hasattr(video_vae, "enable_tiling"):
                 video_vae.enable_tiling()
+            v_dtype = latent_pair.video_latents.dtype
+            if isinstance(video_vae, nn.Module):
+                try:
+                    v_dtype = next(video_vae.parameters()).dtype
+                except StopIteration:
+                    pass
             with torch.no_grad():
-                v_lat = latent_pair.video_latents.to(device=self.device)
+                v_lat = latent_pair.video_latents.to(device=self.device, dtype=v_dtype)
                 v_cfg = getattr(video_vae, "config", None)
                 if v_cfg is not None and getattr(v_cfg, "latents_mean", None) is not None:
                     l_mean = torch.tensor(v_cfg.latents_mean, device=self.device, dtype=v_lat.dtype).view(1, -1, 1, 1, 1)

@@ -42,13 +42,15 @@ class _DummyVideoVAE(nn.Module):
         super().__init__()
         self.tiling_enabled = False
         self.proj = nn.Conv3d(24, 3, kernel_size=1)
+        self.observed_input_dtype: torch.dtype | None = None
 
     def enable_tiling(self) -> None:
         self.tiling_enabled = True
 
     def decode(self, latents: torch.Tensor, return_dict: bool = False) -> tuple[torch.Tensor]:
+        self.observed_input_dtype = latents.dtype
         b, _, t, h, w = latents.shape
-        return (torch.zeros((b, 3, t, h, w), dtype=torch.float32),)
+        return (torch.zeros((b, 3, t, h, w), dtype=latents.dtype),)
 
 
 class _DummyAudioVAE(nn.Module):
@@ -583,3 +585,31 @@ def test_telemetry_pre_cuda_init_guards(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr(torch.cuda, "mem_get_info", _raise_runtime)
     reset_cuda_peak_stats([0])
     assert get_cuda_vram_stats_mib(0)["total_mib"] == 0.0
+
+
+def test_decode_av_casts_video_latents_to_video_vae_dtype_and_keeps_audio_fp32() -> None:
+    from minimax_h3_foundry.models.lifecycle_pipeline import LatentPair
+
+    vvae = _DummyVideoVAE().to(dtype=torch.float16)
+    avae = _DummyAudioVAE().to(dtype=torch.bfloat16)
+    pipe = LifecyclePipeline(
+        LifecycleConfig(audio_vae_dtype="float32", stage3_tiled_video_vae=False),
+        video_vae=vvae,
+        audio_vae=avae,
+        device="cpu",
+    )
+    lp = LatentPair(
+        video_latents=torch.zeros((1, 24, 2, 4, 4), dtype=torch.float32),
+        audio_latents=torch.zeros((2, 32, 8), dtype=torch.float32),
+        num_frames=8,
+        num_latent_frames=2,
+        num_audio_latents=8,
+        height=64,
+        width=64,
+    )
+    av_out = pipe.decode_av(lp)
+    assert vvae.observed_input_dtype == torch.float16
+    assert avae.observed_param_dtype == torch.float32
+    assert avae.observed_input_dtype == torch.float32
+    assert av_out.video_tensor is not None and av_out.video_tensor.dtype == torch.float32
+    assert av_out.audio_tensor is not None and av_out.audio_tensor.dtype == torch.float32

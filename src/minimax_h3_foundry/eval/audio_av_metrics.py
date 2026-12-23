@@ -27,7 +27,11 @@ SILENCE_COLLAPSE_RMS_DB_MIN = -45.0
 CLIP_COLLAPSE_RATIO_MAX = 0.01
 SYNCHFORMER_WEIGHT_DIR = Path("/home/chikaitian/.cache/synchformer")
 SYNCNET_WEIGHT_DIR = Path("/home/chikaitian/.cache/syncnet")
-CLAP_LOCAL_DIR = Path("/home/chikaitian/.cache/modelscope/hub/models/laion/clap-htsat-unfused")
+CLAP_LOCAL_DIRS: tuple[Path, ...] = (
+    Path("/home/chikaitian/.cache/modelscope/models/laion--clap-htsat-unfused/snapshots/master"),
+    Path("/home/chikaitian/.cache/modelscope/hub/models/laion/clap-htsat-unfused"),
+)
+CLAP_LOCAL_DIR = CLAP_LOCAL_DIRS[0]
 
 
 def _resample_if_needed(arr: np.ndarray, sr: int, target_sr: int) -> tuple[np.ndarray, int]:
@@ -375,7 +379,7 @@ class AudioAVEvaluator:
         try:
             from transformers import ClapModel, ClapProcessor
 
-            src = str(CLAP_LOCAL_DIR) if CLAP_LOCAL_DIR.exists() else "laion/clap-htsat-unfused"
+            src = next((str(p) for p in CLAP_LOCAL_DIRS if p.exists()), "laion/clap-htsat-unfused")
             self._clap_proc = ClapProcessor.from_pretrained(src, local_files_only=self.cfg.local_files_only)
             self._clap_mod = ClapModel.from_pretrained(src, local_files_only=self.cfg.local_files_only).to(self.cfg.device).eval()
         except Exception as exc:
@@ -397,7 +401,7 @@ class AudioAVEvaluator:
             mono = resample_poly(mono, target_sr // g, sample_rate // g).astype(np.float32)
 
         with torch.inference_mode():
-            inp = self._clap_proc(text=[prompt], audios=[mono], sampling_rate=target_sr, return_tensors="pt", padding=True).to(self.cfg.device)
+            inp = self._clap_proc(text=[prompt], audio=[mono], sampling_rate=target_sr, return_tensors="pt", padding=True).to(self.cfg.device)
             out = self._clap_mod(**inp)
             a_emb = F.normalize(out.audio_embeds.float(), dim=-1)
             t_emb = F.normalize(out.text_embeds.float(), dim=-1)

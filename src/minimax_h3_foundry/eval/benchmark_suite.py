@@ -127,7 +127,9 @@ def _execute_single_benchmark_item(
         )
     )
 
-    is_multi_usp = bool(profile.topology.get("dit_usp_gpus"))
+    is_multi_usp = bool(profile.topology.get("dit_usp_gpus")) or (
+        profile.topology.get("parallel_mode") == "ulysses_sequence_parallel"
+    )
     if is_multi_usp:
         mrunner = MultiGPURunner(profile, gpu_pool=gpu_pool)
         gen_res = mrunner.run_heterogeneous_prompt(
@@ -292,7 +294,9 @@ class BenchmarkSuite:
         new_records: list[dict[str, Any]] = []
 
         if pending:
-            is_multi_usp = bool(self.profile.topology.get("dit_usp_gpus"))
+            is_multi_usp = bool(self.profile.topology.get("dit_usp_gpus")) or (
+                self.profile.topology.get("parallel_mode") == "ulysses_sequence_parallel"
+            )
             if self.cfg.dry_run or is_multi_usp or self._sample_executor is not None:
                 active_gpu = self.cfg.gpus[0] if self.cfg.gpus else 0
                 for item in pending:

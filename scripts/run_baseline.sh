@@ -14,13 +14,36 @@ export PYTHONPATH="${PROJECT_ROOT}/src:${PYTHONPATH:-}"
 GPUS="${GPUS:-0,1,2,3,4}"
 MANIFEST="${MANIFEST:-${PROJECT_ROOT}/configs/eval/prompts_core_30.json}"
 RUN_PREFIX="${RUN_PREFIX:-baseline_$(date +%Y%m%d_%H%M%S)}"
+EXTRA_ARGS=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --manifest)
+      MANIFEST="$2"
+      shift 2
+      ;;
+    --run-id)
+      RUN_PREFIX="$2"
+      shift 2
+      ;;
+    --gpus)
+      GPUS="$2"
+      shift 2
+      ;;
+    *)
+      EXTRA_ARGS+=("$1")
+      shift
+      ;;
+  esac
+done
 
 echo "[run_baseline] 1/3 Multi-GPU 1+4 Pruned BF16 Teacher (${RUN_PREFIX}_teacher)..."
 "${PYTHON_BIN}" -m minimax_h3_foundry.eval.benchmark_suite \
   --profile "${PROJECT_ROOT}/configs/deploy/multi_5x4090_usp_bf16.yaml" \
   --manifest "${MANIFEST}" \
   --run-id "${RUN_PREFIX}_teacher" \
-  --gpus "${GPUS}" "$@"
+  --gpus "${GPUS}" \
+  "${EXTRA_ARGS[@]}"
 
 TEACHER_REPORT="${PROJECT_ROOT}/outputs/benchmarks/${RUN_PREFIX}_teacher/report.json"
 
@@ -30,7 +53,8 @@ echo "[run_baseline] 2/3 Single-GPU 24GB INT8-ConvRot Baseline (${RUN_PREFIX}_24
   --manifest "${MANIFEST}" \
   --run-id "${RUN_PREFIX}_24gb_int8" \
   --gpus "${GPUS}" \
-  --teacher-report "${TEACHER_REPORT}" "$@"
+  --teacher-report "${TEACHER_REPORT}" \
+  "${EXTRA_ARGS[@]}"
 
 echo "[run_baseline] 3/3 Guarded 16GB-Sim Baseline (${RUN_PREFIX}_16gb_sim)..."
 "${PYTHON_BIN}" -m minimax_h3_foundry.eval.benchmark_suite \
@@ -38,4 +62,5 @@ echo "[run_baseline] 3/3 Guarded 16GB-Sim Baseline (${RUN_PREFIX}_16gb_sim)..."
   --manifest "${MANIFEST}" \
   --run-id "${RUN_PREFIX}_16gb_sim" \
   --gpus "${GPUS}" \
-  --teacher-report "${TEACHER_REPORT}" "$@"
+  --teacher-report "${TEACHER_REPORT}" \
+  "${EXTRA_ARGS[@]}"

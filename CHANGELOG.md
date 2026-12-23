@@ -2,6 +2,15 @@
 
 All notable changes to `minimax-h3-foundry` are documented in this file.
 
+## [v0.3.1] - 2026-12-23
+### Fixed & Verified (Pre-GPU Hardening)
+- **CLI & Baseline Routing (`scripts/run_baseline.sh`, `benchmark_suite.py`, `iterate_optimize.py`)**: Added explicit `--manifest`, `--run-id`, and `--gpus` flag parsing/forwarding across all three baseline stages (`teacher`, `24gb_int8`, `16gb_sim`) and aligned runner CLI routing.
+- **24 GB Ulysses BF16 `BlockSwap` Guard (`deploy/multi_gpu_runner.py`)**: Auto-enabled Stage 2 `BlockSwap` (`eff_swap = max(cfg_swap, 26)`) in `_ulysses_sp_rank_worker` when running `bf16` / `pruned_bf16` (`40.23 GB` DiT) on 24 GB RTX 4090s.
+- **Stage 3 Video VAE Dtype Parity (`models/lifecycle_pipeline.py`)**: Cast `video_latents` to `video_vae`'s parameter dtype before Stage 3 decoding to prevent FP32/BF16 mismatch.
+- **11/11 Tier-1 Visual Scorers (`eval/visual_metrics.py`)**: Wired `open_clip` tokenizers (removing external `clip` dependency) and local OWLv2 snapshot object-grounding so all 11/11 Tier-1 visual backbones run cleanly offline.
+- **CLAP Local Cache & `transformers 5.27.1` Kwarg (`eval/audio_av_metrics.py`)**: Resolved ModelScope `laion--clap-htsat-unfused` snapshot lookup and updated `ClapProcessor(..., audio=[mono])` for `transformers 5.27.1`.
+- **Full-Model Verification & Test Expansion (`tests/test_{eval_stats_and_loop,lifecycle_and_memcap}.py`)**: Verified full-model CPU keys and 1-NFE smoke parity across `bf16`, `int8_convrot`, `w6a8`, `fp8_scaled`, `ref2va`, `turbo_4step`/`8step`, and `Qwen3-VL-4B/8B`; expanded Gate 1 suite to **`88/88` passing in `14.90s`** on the live 5-GPU host.
+
 ## [v0.3.0] - 2026-12-23
 ### Added
 - **Research, Technique Transfer & Dual-Compute Planning (M2)**:

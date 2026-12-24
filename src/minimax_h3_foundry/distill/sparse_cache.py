@@ -297,6 +297,7 @@ class VEDAModalityAwareAttention(nn.Module):
         out_ta: torch.Tensor | None = None,
         skip_zone_b1: bool = False,
         reuse_q_as_out: bool = False,
+        keep_ratio_mult: float = 1.0,
     ) -> torch.Tensor:
         """Execute attention over `(B, H, S, D)` with dense Audio/Text & BlockMask `flex_attention` Video.
 
@@ -319,6 +320,9 @@ class VEDAModalityAwareAttention(nn.Module):
                             eff_keep = _ACTIVE_SPARGE_KEEP_RATIO.get()
                             if eff_keep is None:
                                 eff_keep = float(self.config.sparge_keep_ratio)
+                            # Keep Step-0 global layout (eff_keep > 0.50) untouched; grade interior blocks on steps >= 1!
+                            if float(eff_keep) <= 0.50 and abs(float(keep_ratio_mult) - 1.0) > 1e-6:
+                                eff_keep = max(0.15, min(1.0, float(eff_keep) * float(keep_ratio_mult)))
                             return sparge_sage_attn_h3(
                                 query,
                                 key,

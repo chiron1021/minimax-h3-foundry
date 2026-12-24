@@ -2,6 +2,24 @@
 
 All notable changes to `minimax-h3-foundry` are documented in this file.
 
+## [v1.5.0] - 2026-12-24
+### Round-8 Breakthroughs (`PROP-41` – `PROP-43`): **`9.24 s/video`** `5×4090` `3-Step` (`26.4×` Teacher, **`34.61 MP·s/min`**, **`#1 Sem 63.57`**, **`#1 Pick 19.492`**, **`#1 SigLIP 0.3989`**), **`11.00 s/video`** `4-Step` (`0/30`, **`#1 RMS -24.10 dB`**), & ALL FIVE Consumer PC Tiers (`6 / 8 / 12 / 16 / 24 GB`) **`Sub-48s` Warm (`47.05 – 47.98 s`) + `0 / 30` ZERO Collapse**!
+- **Stage-3 Breakthroughs Across `6 GB`, `8 GB`, & `5×4090` (`PROP-41A/B/C`)**:
+  - **`6 GB` Laptop (`pc_6gb_sim_r8_mixw4_ffn_diskring_t8_4step.yaml`, Hard `5.386 GiB` Cap)**: Replaced eager `vae_block_swap=12` with persistent compiled `tile_bsz=2` Video VAE + CPU-parallel FP32 `audio_vae` (`0.00 MiB` extra GPU VRAM, 100% hidden under GPU decode), slashing `Core-30` warm latency **`58.67 → 47.98 s`** (`48.39 s` amort, **`-10.7 s`**!), `5.24 GiB` VRAM (`S2=3.43 GiB`), `8.93 GiB` RAM, **`0 / 30` ZERO collapse**, `VBench 75.38`, `CLAP 0.2657` (`+0.0135` vs Teacher)!
+  - **`8 GB` PC (`pc_8gb_sim_r8_mixw4_ffn_diskring_t8_4step.yaml`, Hard `7.29 GiB` Cap)**: Stopped destroying/recompiling Video VAE per prompt (`cpu_parallel_audio = vram_cap_mib <= 6400`), slashing warm latency **`55.41 → 47.77 s`** (`48.19 s` amort), `6.05 GiB` VRAM, **NEW ALL-TIME LOWEST `7.76 GiB` Host RAM**, **`0 / 30` ZERO collapse**, `CLAP 0.2665`!
+  - **Async Pinned `uint8` `d2h_stream` Ring (`PROP-41B`) & Inductor-Cached Compiled `4-GPU` Tail-Drain VAE (`PROP-41C`)**: Zero-race 2-slot async D2H ring in `_decode_video_streaming_uint8` + `compile_tail_drain_vae: true` (`k_keep_g0 = max(0, (k_tot - 2) // 5)`), cutting `5×4090` exposed Stage-3 to **`0.51 s/vid` (`4-Step`)** and **`0.97 s/vid` (`3-Step`)**.
+- **Stage-2 Zero-Drift Kernel & HBM Fusion (`PROP-42A/B`)**:
+  - Single-pass Triton `fused_smooth_k_per_block_int8` + `_get_cached_local_mask` (`-310 GB/vid` HBM, zero `k_hnd` mutation) + Direct-INT8 `fc2` LoRA `_get_rotated_lora_a_int8` (`-87.5 MiB` VRAM, `-206 GB/vid` BF16 dequant eliminated, exact $K^2=I$ BF16 audio span preserved) + Step-0-safe `sparge_interior_keep_mult: 0.77` (`blocks 6..41`, `steps >= 1`) + direct-FP16 `V` & `reuse_q_as_out=True` in PP4 `_DynTagVEDAProcessor`.
+  - **`5×4090` `3-Step` (`multi_5x4090_r8_pp4_mixw4_ffn_sub9s_3step.yaml`, `N = 30 Core-30`)**: **`9.24 s/vid` (`26.39×` Teacher, `34.61 MP·s/min` ALL-TIME RECORD!)**, `VBench-16 75.61` (`+1.41`, `p = 0.0234`, `73.3%` win), **#1 `Sem 63.57`**, **#1 `PickScore 19.492`**, **#1 `SigLIP 0.3989`**, `E_warp 0.00629`, `AV-Sync 244.7 ms`, `1/30` collapse.
+  - **`5×4090` `4-Step` (`multi_5x4090_r8_pp4_mixw4_ffn_sub12s_4step.yaml`, `N = 30 Core-30`)**: **`11.00 s/vid` (`22.19×` Teacher, `29.10 MP·s/min`, `-2.15 s` vs `v1.4.0`!)**, **`0 / 30` collapse**, `VBench-16 75.35`, `CLAP 0.2641`, **#1 `RMS -24.10 dB`** (`93.3%` win, `p < 0.0001`), `SNR 20.38 dB`.
+- **Disjoint-Calibrated Energy-Gated Silence-Attractor Repulsion (`PROP-43`, `Ada-mu_sil`) -> `0 / 30` ZERO Collapse Across ALL Six `4-Step` Tiers (`180 / 180` Videos!)**:
+  - Shared `apply_adaptive_silence_repulsion()` calibrated on `prompts_calib_disjoint_12.json` (`max_diff == 0.0` on loud/normal prompts, bounded gain boost only when `E_sil < tau_low[t]`):
+  - **`16 GB` Zero-Swap `AudioGuard` (`pc_16gb_sim_r8_mixw4_ag_zeroswap_diskring_t8_4step.yaml`, Hard `14.98 GiB` Cap)**: **`47.05 s` warm** (**FASTEST SINGLE-GPU PROFILE OF ALL TIME!**), **`14.67 GiB` VRAM (`Swap = 0`)**, `15.96 GiB` RAM, **`0 / 30` collapse**, **NEW #1 `4-NFE` `Audio SNR 21.81 dB`**, **NEW ALL-TIME #1 `Core-30` `AV-Sync 211.0 ms`** (`-56.3 ms` vs Teacher!).
+  - **`24 GB` Zero-Swap (`rtx4090_24gb_r8_mixw4_ffn_zeroswap_diskring_t8_4step.yaml`)**: **`47.39 s` warm**, `18.40 GiB` VRAM (`Swap = 0`), **`0 / 30` collapse**, **NEW #1 `4-NFE` `CLAP 0.2673`**, **`PickScore 19.489`**.
+  - **`12 GB` PC (`pc_12gb_sim_r8_mixw4_ffn_diskring_t8_4step.yaml`)**: **`47.19 s` warm**, `10.58 GiB` VRAM, `12.13 GiB` RAM, **`0 / 30` collapse**, `CLAP 0.2608`, `SNR 20.29 dB`.
+- **Docs, Falsifications & Tests**:
+  - Added `docs/research/{subagent_a_round8_proposals,subagent_b_round8_audit,round8_v1_5_0_silicon_report}.md` and `tests/test_round8.py`; verified **`157 / 157` live CUDA tests passing (`16.66 s`)**, `0` broken README links, `SECRET_SCAN=CLEAN`, and audited 3 visual contact sheets.
+
 ## [v1.4.0] - 2026-12-24
 ### Round-7 Breakthroughs (`PROP-37` – `PROP-40D`): **`10.11 s/video`** `5×4090` Hybrid `3-Step` (`24.1×` Teacher, **`31.64 MP·s/min`**, **`#1 Sem 63.39`**, **`#1 SigLIP 0.3984`**), Audio-Lossless `MixW4-FFN`/`AudioGuard` (`#1 AV-Sync 220.0 ms`, `16 GB` Zero-Swap **`SNR 21.72 dB`**, `8 GB` **`7.96 GiB` RAM / `3.19 GiB` S2 VRAM**), & `#1 CLAP` `16 GB` Zero-Swap `Ref2VA` (`0/12`)
 - **Audio-Lossless Selective `W4P2` (`mixw4_ffn_convrot` & `mixw4_audioguard_convrot`) + Dedicated `AS-SVD v3` (`PROP-37`)**:

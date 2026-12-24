@@ -345,6 +345,208 @@ if HAS_TRITON:
         acc = (acc / l_i[:, None]) * (v_sc[None, :] * (1.0 / 16.0)) + v_mn[None, :]
         tl.store(O_block_ptr, acc.to(Out.type.element_ty), mask=offs_m[:, None] < qo_len)
 
+    @triton.jit
+    def _fused_smooth_k_per_block_int8_kernel(
+        K_ptr,
+        KM_ptr,
+        K_int8_ptr,
+        K_scale_ptr,
+        stride_kz,
+        stride_kh,
+        stride_kn,
+        stride_kmz,
+        stride_kmh,
+        stride_oz,
+        stride_oh,
+        stride_on,
+        stride_sz,
+        stride_sh,
+        L,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        """PROP-42A (Fix 42-1): Single-pass `(K - km)` + per-block INT8 quant (4× less HBM, exact OOB masking!)."""
+        blk_n = tl.program_id(0).to(tl.int64)
+        off_h = tl.program_id(1).to(tl.int64)
+        off_z = tl.program_id(2).to(tl.int64)
+
+        offs_n = blk_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_d = tl.arange(0, HEAD_DIM)
+        mask_n = offs_n[:, None] < L
+
+        km = tl.load(KM_ptr + off_z * stride_kmz + off_h * stride_kmh + offs_d).to(tl.float32)
+        k_ptrs = K_ptr + off_z * stride_kz + off_h * stride_kh + offs_n[:, None] * stride_kn + offs_d[None, :]
+        x = tl.load(k_ptrs, mask=mask_n, other=0.0).to(tl.float32)
+        # Fix 42-1: Mask AFTER subtracting km so OOB tail lanes stay 0.0 and never poison k_scale!
+        x = tl.where(mask_n, x - km[None, :], 0.0)
+        scale = tl.maximum(tl.max(tl.abs(x)) / 127.0, 1e-12)
+        x_q = x / scale
+        x_q = x_q + 0.5 * tl.where(x_q >= 0.0, 1.0, -1.0)
+        k_i8 = tl.clamp(x_q, -127.0, 127.0).to(tl.int8)
+
+        o_ptrs = K_int8_ptr + off_z * stride_oz + off_h * stride_oh + offs_n[:, None] * stride_on + offs_d[None, :]
+        tl.store(o_ptrs, k_i8, mask=mask_n)
+        tl.store(K_scale_ptr + off_z * stride_sz + off_h * stride_sh + blk_n, scale)
+
+    @triton.jit
+    def _q_per_block_int8_scaled_kernel(
+        Q_ptr,
+        Q_int8_ptr,
+        Q_scale_ptr,
+        stride_qz,
+        stride_qh,
+        stride_qn,
+        stride_oz,
+        stride_oh,
+        stride_on,
+        stride_sz,
+        stride_sh,
+        L,
+        sm_scale_log2,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+    ):
+        """Matches `sageattention.quant_per_block` exact `sm_scale * log2(e)` per-block INT8 Q quant."""
+        blk_m = tl.program_id(0).to(tl.int64)
+        off_h = tl.program_id(1).to(tl.int64)
+        off_z = tl.program_id(2).to(tl.int64)
+
+        offs_m = blk_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_d = tl.arange(0, HEAD_DIM)
+        mask_m = offs_m[:, None] < L
+
+        q_ptrs = Q_ptr + off_z * stride_qz + off_h * stride_qh + offs_m[:, None] * stride_qn + offs_d[None, :]
+        x = tl.load(q_ptrs, mask=mask_m, other=0.0).to(tl.float32) * sm_scale_log2
+        scale = tl.maximum(tl.max(tl.abs(x)) / 127.0, 1e-12)
+        x_q = x / scale
+        x_q = x_q + 0.5 * tl.where(x_q >= 0.0, 1.0, -1.0)
+        q_i8 = tl.clamp(x_q, -127.0, 127.0).to(tl.int8)
+
+        o_ptrs = Q_int8_ptr + off_z * stride_oz + off_h * stride_oh + offs_m[:, None] * stride_on + offs_d[None, :]
+        tl.store(o_ptrs, q_i8, mask=mask_m)
+        tl.store(Q_scale_ptr + off_z * stride_sz + off_h * stride_sh + blk_m, scale)
+
+
+_LOCAL_MASK_CACHE: dict[tuple[Any, ...], torch.Tensor] = {}
+
+
+def _get_cached_local_mask(
+    n_q_blk: int,
+    n_k_blk: int,
+    n_ta_blk: int,
+    ta_len: int,
+    local_band_blocks: int,
+    rows_per_frame: int,
+    pin_temporal_neighbors: bool,
+    block_m: int,
+    block_n: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """PROP-42A (Fix 42-1): Cache static `(n_q_blk, n_k_blk)` local+temporal mask across all 200 block calls."""
+    key = (
+        n_q_blk,
+        n_k_blk,
+        n_ta_blk,
+        ta_len,
+        local_band_blocks,
+        rows_per_frame,
+        bool(pin_temporal_neighbors),
+        block_m,
+        block_n,
+        str(device),
+    )
+    cached = _LOCAL_MASK_CACHE.get(key)
+    if cached is not None:
+        return cached
+    q_idx = torch.arange(n_q_blk, device=device)
+    k_idx = torch.arange(n_k_blk, device=device)
+    eff_local = min(local_band_blocks, 2) if (pin_temporal_neighbors and rows_per_frame > 0) else local_band_blocks
+    q_tok_lo = ta_len + q_idx * block_m
+    q_tok_hi = ta_len + (q_idx + 1) * block_m
+    k_lo = (q_tok_lo // block_n - eff_local).clamp(min=0)
+    k_hi = ((q_tok_hi + block_n - 1) // block_n + eff_local).clamp(max=n_k_blk)
+    local_mask = (k_idx.unsqueeze(0) >= k_lo.unsqueeze(1)) & (k_idx.unsqueeze(0) < k_hi.unsqueeze(1))
+    if pin_temporal_neighbors and rows_per_frame > 0:
+        rpf = int(rows_per_frame)
+        for shift in (-rpf, rpf):
+            t_lo = ((q_tok_lo + shift) // block_n - 1).clamp(min=n_ta_blk, max=n_k_blk)
+            t_hi = (((q_tok_hi + shift) + block_n - 1) // block_n + 1).clamp(min=n_ta_blk, max=n_k_blk)
+            local_mask = local_mask | (
+                (k_idx.unsqueeze(0) >= t_lo.unsqueeze(1)) & (k_idx.unsqueeze(0) < t_hi.unsqueeze(1))
+            )
+    if len(_LOCAL_MASK_CACHE) >= 32:
+        _LOCAL_MASK_CACHE.clear()
+    _LOCAL_MASK_CACHE[key] = local_mask
+    return local_mask
+
+
+def fused_smooth_k_per_block_int8(
+    q_vid: torch.Tensor,
+    k_hnd: torch.Tensor,
+    km: torch.Tensor | None,
+    *,
+    sm_scale: float | None = None,
+    block_m: int = 128,
+    block_n: int = 64,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """PROP-42A (Fix 42-1): Single-pass `Q` INT8 + fused `(K - km)` INT8 quant (zero `k_hnd` mutation, 4× less HBM!)."""
+    b, h_qo, qo_len, d = q_vid.shape
+    _, h_kv, kv_len, _ = k_hnd.shape
+    n_q_blk = (qo_len + block_m - 1) // block_m
+    n_k_blk = (kv_len + block_n - 1) // block_n
+    scale_eff = float(sm_scale) if sm_scale is not None else (1.0 / math.sqrt(float(d)))
+    sm_scale_log2 = scale_eff * 1.4426950408889634
+
+    q_int8 = torch.empty((b, h_qo, qo_len, d), dtype=torch.int8, device=q_vid.device)
+    q_scale = torch.empty((b, h_qo, n_q_blk), dtype=torch.float32, device=q_vid.device)
+    _q_per_block_int8_scaled_kernel[(n_q_blk, h_qo, b)](
+        q_vid,
+        q_int8,
+        q_scale,
+        q_vid.stride(0),
+        q_vid.stride(1),
+        q_vid.stride(2),
+        q_int8.stride(0),
+        q_int8.stride(1),
+        q_int8.stride(2),
+        q_scale.stride(0),
+        q_scale.stride(1),
+        qo_len,
+        sm_scale_log2,
+        HEAD_DIM=d,
+        BLOCK_M=block_m,
+        num_warps=4,
+    )
+
+    k_int8 = torch.empty((b, h_kv, kv_len, d), dtype=torch.int8, device=k_hnd.device)
+    k_scale = torch.empty((b, h_kv, n_k_blk), dtype=torch.float32, device=k_hnd.device)
+    km_use = (
+        km.squeeze(2).contiguous()
+        if km is not None
+        else torch.zeros((b, h_kv, d), dtype=torch.float32, device=k_hnd.device)
+    )
+    _fused_smooth_k_per_block_int8_kernel[(n_k_blk, h_kv, b)](
+        k_hnd,
+        km_use,
+        k_int8,
+        k_scale,
+        k_hnd.stride(0),
+        k_hnd.stride(1),
+        k_hnd.stride(2),
+        km_use.stride(0),
+        km_use.stride(1),
+        k_int8.stride(0),
+        k_int8.stride(1),
+        k_int8.stride(2),
+        k_scale.stride(0),
+        k_scale.stride(1),
+        kv_len,
+        HEAD_DIM=d,
+        BLOCK_N=block_n,
+        num_warps=4,
+    )
+    return q_int8, q_scale, k_int8, k_scale
+
 
 def smooth_quant_v_fp8_hdn(v_hnd: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused smooth-V quantization from `(B, H, S, D)` -> transposed `(B, H, D, S)` `float8_e4m3fn` + `(v_mean, v_scale)`."""
@@ -403,6 +605,7 @@ def build_sparge_kv_indices(
     cdf_tau: float = 0.0,
     cdf_min_ratio: float = 0.14,
     cdf_max_ratio: float = 0.55,
+    k_pool_precomputed: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Compute `(kv_indices, kv_counts)` with hard-pinned `[Text|Audio]` + local band (and optional `t ± 1` frame pin)."""
     b, h, n_vid, d = q_vid_hnd.shape
@@ -431,7 +634,11 @@ def build_sparge_kv_indices(
         min_keep = keep_k
 
     q_pool = _mean_pool_blocks_hnd(q_vid_hnd, block_m).to(torch.float16)
-    k_pool = _mean_pool_blocks_hnd(k_all_hnd, block_n).to(torch.float16)
+    k_pool = (
+        k_pool_precomputed.to(torch.float16)
+        if k_pool_precomputed is not None
+        else _mean_pool_blocks_hnd(k_all_hnd, block_n).to(torch.float16)
+    )
     scale = float(sm_scale) if sm_scale is not None else (1.0 / math.sqrt(float(d)))
     scores = torch.matmul(q_pool, k_pool.transpose(-2, -1)) * scale  # (B, H, n_q_blk, n_k_blk) fp16
 
@@ -450,24 +657,19 @@ def build_sparge_kv_indices(
     if n_ta_blk > 0:
         scores[:, :, :, :n_ta_blk] = 1.0e4
 
-    # Hard-pin self + local spatiotemporal band using true global offset `ta_len + m*block_m` (Fix 15-1)
-    q_idx = torch.arange(n_q_blk, device=q_vid_hnd.device)
-    k_idx = torch.arange(n_k_blk, device=q_vid_hnd.device)
-    eff_local = min(local_band_blocks, 2) if (pin_temporal_neighbors and rows_per_frame > 0) else local_band_blocks
-    q_tok_lo = ta_len + q_idx * block_m
-    q_tok_hi = ta_len + (q_idx + 1) * block_m
-    k_lo = (q_tok_lo // block_n - eff_local).clamp(min=0)
-    k_hi = ((q_tok_hi + block_n - 1) // block_n + eff_local).clamp(max=n_k_blk)
-    local_mask = (k_idx.unsqueeze(0) >= k_lo.unsqueeze(1)) & (k_idx.unsqueeze(0) < k_hi.unsqueeze(1))
-
-    # PROP-25A: Exact token-space `t ± 1` frame co-located block pinning (zero fractional-stride drift!)
-    if pin_temporal_neighbors and rows_per_frame > 0:
-        rpf = int(rows_per_frame)
-        for shift in (-rpf, rpf):
-            t_lo = ((q_tok_lo + shift) // block_n - 1).clamp(min=n_ta_blk, max=n_k_blk)
-            t_hi = (((q_tok_hi + shift) + block_n - 1) // block_n + 1).clamp(min=n_ta_blk, max=n_k_blk)
-            local_mask = local_mask | ((k_idx.unsqueeze(0) >= t_lo.unsqueeze(1)) & (k_idx.unsqueeze(0) < t_hi.unsqueeze(1)))
-
+    # Hard-pin self + local spatiotemporal band + PROP-25A t±1 frame pins via cached static mask (Fix 42-1)
+    local_mask = _get_cached_local_mask(
+        n_q_blk,
+        n_k_blk,
+        n_ta_blk,
+        ta_len,
+        local_band_blocks,
+        rows_per_frame,
+        pin_temporal_neighbors,
+        block_m,
+        block_n,
+        q_vid_hnd.device,
+    )
     scores.masked_fill_(local_mask.unsqueeze(0).unsqueeze(0), 1.0e4)
 
     # Sorted=True when cdf_tau > 0 so ragged prefix [0 : kv_counts[b,h,q]] contains pinned + top-P blocks!
@@ -540,15 +742,28 @@ def sparge_sage_attn_h3(
             return q_hnd
 
     q_vid = q_hnd[:, :, ta_len:]
-    k_work = k_hnd
+    # PROP-42A (Fix 42-1): Derive exact weighted `km` from 8.4 MiB `k_pool_raw` (handles uneven `kv_len % 64`!),
+    # subtract `km` in L2 for routing, and fuse `(K - km)` directly inside per-block INT8 quant (-310 GB/vid HBM!)
+    k_pool_raw = _mean_pool_blocks_hnd(k_hnd, 64)
+    km: torch.Tensor | None = None
     if smooth_k:
-        km = k_work.mean(dim=2, keepdim=True)
-        k_work = k_work - km if k_work.is_contiguous() is False else k_work.sub_(km)
+        rem = kv_len % 64
+        if rem == 0:
+            km = k_pool_raw.float().mean(dim=2, keepdim=True)
+        else:
+            km = (
+                k_pool_raw[:, :, :-1].float().sum(dim=2, keepdim=True) * 64.0
+                + k_pool_raw[:, :, -1:].float() * float(rem)
+            ) / float(kv_len)
+        k_pool_sm = (k_pool_raw.float() - km).to(torch.float16)
+    else:
+        k_pool_sm = k_pool_raw.to(torch.float16)
+    del k_pool_raw
 
     # 2. Coarse 128x64 routing with hard-pinned TA keys + local band (+ PROP-25A t±1 frame co-located pins)
     kv_indices, kv_counts = build_sparge_kv_indices(
         q_vid,
-        k_work,
+        k_hnd,
         ta_len=ta_len,
         keep_ratio=keep_ratio,
         local_band_blocks=local_band_blocks,
@@ -556,17 +771,25 @@ def sparge_sage_attn_h3(
         pin_temporal_neighbors=pin_temporal_neighbors,
         sm_scale=sm_scale,
         cdf_tau=cdf_tau,
+        k_pool_precomputed=k_pool_sm,
     )
+    del k_pool_sm
     keep_k = int(kv_indices.shape[-1])
     use_ragged = kv_counts is not None
     cnt_ptr = kv_counts if kv_counts is not None else kv_indices
     cnt_sz = kv_counts.stride(0) if kv_counts is not None else 0
     cnt_sh = kv_counts.stride(1) if kv_counts is not None else 0
 
-    # 3. Quantize Q_vid (128) & K_all (64) via sageattention's exact per_block_int8
-    q_int8, q_scale, k_int8, k_scale = per_block_int8(
-        q_vid, k_work, sm_scale=sm_scale, tensor_layout="HND"
-    )
+    # 3. Single-pass Q INT8 + fused `(K - km)` INT8 quant (4× less K HBM, zero mutation of `k_hnd`!)
+    if HAS_TRITON and q_vid.is_cuda:
+        q_int8, q_scale, k_int8, k_scale = fused_smooth_k_per_block_int8(
+            q_vid, k_hnd, km, sm_scale=sm_scale, block_m=128, block_n=64
+        )
+    else:
+        k_work = (k_hnd - km.to(k_hnd.dtype)) if km is not None else k_hnd
+        q_int8, q_scale, k_int8, k_scale = per_block_int8(
+            q_vid, k_work, sm_scale=sm_scale, tensor_layout="HND"
+        )
 
     if use_q_inplace:
         # `q_hnd` is 100% dead now that `q_int8` holds quantized queries; reuse `q_hnd` in-place (-516.6 MiB!).

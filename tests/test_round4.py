@@ -79,14 +79,19 @@ def test_prop27a_line815_b4_kronecker_triggers_and_no_lora_cache_leak() -> None:
         cos = F.cosine_similarity(y_fused.float().flatten(), y_ref.float().flatten(), dim=0).item()
         assert cos > 0.995, f"Fused SwiGLU+B4+INT8+LoRA parity failed: cos={cos:.6f}"
 
-        # Fix 27A-1: Verify BlockSwapManager._restore_cpu_shadow clears _lora_a_rot_cache
+        # Fix 27A-1 + Fix 42-4: Verify BlockSwapManager._restore_cpu_shadow clears rotated LoRA GPU cache (BF16 or INT8)
         fc2 = ff.net[2]
-        assert getattr(fc2, "_lora_a_rot_cache", None) is not None
+        assert (
+            getattr(fc2, "_lora_a_rot_cache", None) is not None
+            or getattr(fc2, "_lora_a_rot_i8_cache", None) is not None
+        )
         mgr = BlockSwapManager(num_resident_blocks=0, execution_device=dev, host_ram_mode="pinned_all")
         mgr._cpu_shadows[0] = ({}, {})
         mgr._restore_cpu_shadow(0, ff)
         assert getattr(fc2, "_lora_a_rot_cache", None) is None
         assert getattr(fc2, "_lora_a_rot_cache_key", None) is None
+        assert getattr(fc2, "_lora_a_rot_i8_cache", None) is None
+        assert getattr(fc2, "_lora_a_rot_i8_cache_key", None) is None
 
 
 @pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON), reason="Requires CUDA + Triton")

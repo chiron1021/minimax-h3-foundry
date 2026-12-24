@@ -413,6 +413,7 @@ def _install_veda_attention_processors(
     *,
     fused_qkv_qknorm_rope: bool = True,
     chunk_qkv_halves: bool = False,
+    interior_keep_mult: float = 1.0,
 ) -> int:
     """Attach `VEDAModalityAwareAttention` onto all `MiniMaxH3Attention` modules."""
     from minimax_h3_foundry.distill.sparse_cache import VEDAModalityAwareAttention
@@ -548,6 +549,7 @@ def _install_veda_attention_processors(
                         del o_acc, lse_acc, q_ta
                         skip_b1 = True
                     out_dtype = q_hnd.dtype
+                    k_mult = float(getattr(attn, "_foundry_sparge_keep_mult", 1.0))
                     # PROP-40D: Reuse dead `q_hnd` in-place as output (-516.6 MiB!) instead of allocating `out_buf`!
                     out = veda(
                         q_hnd,
@@ -557,6 +559,7 @@ def _install_veda_attention_processors(
                         out_ta=out_ta_small,
                         skip_zone_b1=skip_b1,
                         reuse_q_as_out=True,
+                        keep_ratio_mult=k_mult,
                     )
                     # Fix 40-1: Free q_hnd/k_hnd/v_hnd IMMEDIATELY before output permute/to_out!
                     del out_ta_small, q_hnd, k_hnd, v_hnd
@@ -619,6 +622,7 @@ def _install_veda_attention_processors(
                     del v_bf16_view
                 del qkv
                 out_dtype = q_hnd.dtype
+                k_mult = float(getattr(attn, "_foundry_sparge_keep_mult", 1.0))
                 out = veda(
                     q_hnd,
                     k_hnd,
@@ -627,6 +631,7 @@ def _install_veda_attention_processors(
                     out_ta=out_ta,
                     skip_zone_b1=(out_ta is not None),
                     reuse_q_as_out=True,
+                    keep_ratio_mult=k_mult,
                 )
                 # Fix 40-1: Free q/k/v immediately and use L2-chunked to_out + in-place residual add when fused!
                 del out_ta, q_hnd, k_hnd, v_hnd
@@ -683,11 +688,15 @@ def _install_veda_attention_processors(
 
     count = 0
     proc = _VEDADiffusersAttnProcessor()
-    for block in getattr(transformer, "transformer_blocks", []):
+    blocks = list(getattr(transformer, "transformer_blocks", []))
+    n_blks = len(blocks)
+    for b_idx, block in enumerate(blocks):
         attn = getattr(block, "attn", None)
         if attn is not None and hasattr(attn, "set_processor"):
             attn.set_processor(proc)
             attn._foundry_chunk_qkv_on_the_fly_norm1 = bool(chunk_qkv_halves) and use_fused_qkv_rope
+            is_interior = (6 <= b_idx <= max(6, n_blks - 9)) if n_blks >= 20 else False
+            attn._foundry_sparge_keep_mult = float(interior_keep_mult) if is_interior else 1.0
             count += 1
     return count
 
@@ -1640,6 +1649,53 @@ class StreamingNVENCWriter:
         return self._frames_written
 
 
+def apply_adaptive_silence_repulsion(
+    a_v: torch.Tensor,
+    x_t_a: torch.Tensor,
+    sigma_a: float,
+    gamma_base: float,
+    mu_sil_dev: torch.Tensor | None,
+    step_idx: int,
+    adaptive_cfg: dict[str, Any] | None = None,
+) -> torch.Tensor:
+    """PROP-43 (`Ada-mu_sil`, Fix 43-1/43-2): Energy-gated silence-attractor velocity repulsion.
+
+    Shared across single-GPU (`lifecycle_pipeline.py`) and PP4 overlap/non-overlap (`multi_gpu_runner.py`).
+    When `adaptive_cfg` is provided and `mu_sil_dev is not None`, measures prompt latent RMS above `mu_sil`
+    and adds bounded extra gain ONLY when `E_sil < tau_low[step_idx]` (bit-identical on loud/normal prompts!).
+    """
+    gamma_eff = max(0.95, min(1.25, float(gamma_base)))
+    if mu_sil_dev is not None:
+        x0_hat = x_t_a + float(sigma_a) * a_v
+        diff = x0_hat - mu_sil_dev
+        if adaptive_cfg:
+            dg_list = adaptive_cfg.get("delta_gamma_max") or ()
+            dg_max = float(dg_list[step_idx]) if step_idx < len(dg_list) else 0.0
+            if dg_max > 1e-6:
+                e_sil = float(torch.sqrt(torch.mean(diff.float() * diff.float())).item())
+                if e_sil >= 1e-4:
+                    tau_raw = adaptive_cfg.get("tau_low", 0.50)
+                    if isinstance(tau_raw, (list, tuple)):
+                        tau_lo = float(tau_raw[min(step_idx, len(tau_raw) - 1)])
+                    else:
+                        tau_lo = float(tau_raw)
+                    tau_fl_raw = adaptive_cfg.get("tau_floor", 0.20 * tau_lo)
+                    if isinstance(tau_fl_raw, (list, tuple)):
+                        tau_fl = float(tau_fl_raw[min(step_idx, len(tau_fl_raw) - 1)])
+                    else:
+                        tau_fl = float(tau_fl_raw)
+                    if tau_lo > tau_fl + 1e-6 and e_sil < tau_lo:
+                        frac = max(0.0, min(1.0, (tau_lo - e_sil) / (tau_lo - tau_fl)))
+                        g_cap = float(adaptive_cfg.get("gamma_cap", 1.16))
+                        gamma_eff = min(g_cap, gamma_eff + dg_max * frac)
+        if abs(gamma_eff - 1.0) > 1e-6:
+            return a_v + ((gamma_eff - 1.0) / max(float(sigma_a), 1e-3)) * diff
+        return a_v
+    if abs(gamma_eff - 1.0) > 1e-6:
+        return (gamma_eff - 1.0) * x_t_a + (1.0 + (gamma_eff - 1.0) * float(sigma_a)) * a_v
+    return a_v
+
+
 def _decode_video_streaming_uint8(
     video_vae: Any,
     z: torch.Tensor,
@@ -1681,27 +1737,76 @@ def _decode_video_streaming_uint8(
     px_mean = torch.tensor((0.485, 0.456, 0.406), device=z.device, dtype=z.dtype).view(1, -1, 1, 1, 1)
     px_std = torch.tensor((0.229, 0.224, 0.225), device=z.device, dtype=z.dtype).view(1, -1, 1, 1, 1)
 
-    def _chunk_to_u8_cpu(t: torch.Tensor) -> torch.Tensor:
-        c = t.clone()
-        c.mul_(px_std).add_(px_mean).clamp_(0.0, 1.0).mul_(255.0).round_()
-        return c[0].permute(1, 2, 3, 0).to(torch.uint8).cpu()
+    # PROP-41B (Fix 41-2): 2-slot pinned async D2H stream ring overlapping chunk D2H with next _decode_clip!
+    use_async_d2h = z.is_cuda and torch.cuda.is_available()
+    d2h_stream = torch.cuda.Stream(device=z.device) if use_async_d2h else None
+    pin_slots: list[torch.Tensor | None] = [None, None]
+    slot_events: list[torch.cuda.Event | None] = [None, None]
+    pending_slot: list[tuple[int, int] | None] = [None]  # (slot_idx, n_frames)
+    next_slot_idx = 0
 
     u8_chunks: list[torch.Tensor] = []
     frames_emitted = 0
 
+    def _flush_pending() -> None:
+        item = pending_slot[0]
+        if item is None:
+            return
+        pending_slot[0] = None
+        s_idx, n_f = item
+        ev = slot_events[s_idx]
+        if ev is not None:
+            ev.synchronize()
+        slot_t = pin_slots[s_idx]
+        assert slot_t is not None
+        # Fix 41-2: Copy out of pinned staging slot before async NVENC queue consumes it (zero aliasing race!)
+        u8_out = slot_t[:n_f].clone()
+        if chunk_callback is not None:
+            chunk_callback(u8_out)
+        else:
+            u8_chunks.append(u8_out)
+
     def _emit(chunk_t: torch.Tensor) -> None:
-        nonlocal frames_emitted
+        nonlocal frames_emitted, next_slot_idx
         rem = target_total_frames - frames_emitted
         if rem <= 0:
             return
-        u8 = _chunk_to_u8_cpu(chunk_t)
-        if int(u8.shape[0]) > rem:
-            u8 = u8[:rem].contiguous()
-        frames_emitted += int(u8.shape[0])
-        if chunk_callback is not None:
-            chunk_callback(u8)
+        c = chunk_t.clone()
+        c.mul_(px_std).add_(px_mean).clamp_(0.0, 1.0).mul_(255.0).round_()
+        u8_dev = c[0].permute(1, 2, 3, 0).to(torch.uint8)
+        del c
+        n_f = int(u8_dev.shape[0])
+        if n_f > rem:
+            u8_dev = u8_dev[:rem]
+            n_f = rem
+        frames_emitted += n_f
+        if use_async_d2h and d2h_stream is not None:
+            # Flush previous slot (from chunk i-1) while chunk i was decoding -> 100% overlapped!
+            _flush_pending()
+            s_idx = next_slot_idx
+            next_slot_idx ^= 1
+            shape_need = (n_f, int(u8_dev.shape[1]), int(u8_dev.shape[2]), int(u8_dev.shape[3]))
+            cur_slot = pin_slots[s_idx]
+            if cur_slot is None or cur_slot.shape[0] < n_f or cur_slot.shape[1:] != shape_need[1:]:
+                pin_slots[s_idx] = torch.empty(shape_need, dtype=torch.uint8, pin_memory=True)
+            cur_slot = pin_slots[s_idx]
+            assert cur_slot is not None
+            cur_stream = torch.cuda.current_stream(z.device)
+            u8_contig = u8_dev.contiguous()
+            u8_contig.record_stream(d2h_stream)
+            d2h_stream.wait_stream(cur_stream)
+            with torch.cuda.stream(d2h_stream):
+                cur_slot[:n_f].copy_(u8_contig, non_blocking=True)
+                ev = torch.cuda.Event()
+                ev.record(d2h_stream)
+                slot_events[s_idx] = ev
+            pending_slot[0] = (s_idx, n_f)
         else:
-            u8_chunks.append(u8)
+            u8_cpu = u8_dev.cpu().contiguous()
+            if chunk_callback is not None:
+                chunk_callback(u8_cpu)
+            else:
+                u8_chunks.append(u8_cpu)
 
     overlap: torch.Tensor | None = None
     for i in range(num_chunks):
@@ -1726,6 +1831,7 @@ def _decode_video_streaming_uint8(
     if overlap is not None:
         _emit(overlap)
         del overlap
+    _flush_pending()
 
     if chunk_callback is not None:
         return None
@@ -2223,6 +2329,7 @@ class LifecycleConfig:
     sparge_use_fp8_pv: bool = False
     sparge_cdf_tau: float = 0.0
     sparge_step_schedule: tuple[float, ...] = ()
+    sparge_interior_keep_mult: float = 1.0
     schedule_preset: str = "default"
     video_multistep_beta: float = 0.0
     video_nyquist_damp_lambda: float = 0.0
@@ -2250,6 +2357,7 @@ class LifecycleConfig:
     streaming_nvenc: bool = False
     audio_velocity_gain_schedule: tuple[float, ...] = ()
     audio_silence_anchor_path: Path | str | None = None
+    audio_adaptive_sil_boost: dict[str, Any] | None = None
     allow_synthetic_fallback: bool = False
     output_dir: Path | None = None
 
@@ -2430,10 +2538,13 @@ class BlockSwapManager:
                 sh = b_map.get((mid, bname))
                 if sh is not None:
                     b.data = sh
-            # Fix 27A-1: Drop cached rotated LoRA GPU tensor on offload to prevent 175 MiB BlockSwap GPU leak
+            # Fix 27A-1 + Fix 42-4: Drop cached rotated LoRA GPU tensors on offload to prevent BlockSwap GPU leak
             if hasattr(submod, "_lora_a_rot_cache"):
                 submod._lora_a_rot_cache = None
                 submod._lora_a_rot_cache_key = None
+            if hasattr(submod, "_lora_a_rot_i8_cache"):
+                submod._lora_a_rot_i8_cache = None
+                submod._lora_a_rot_i8_cache_key = None
         # Fix 33-3: Invalidate W4P2 2-slot owner cache so recycled CUDA addresses never serve stale weights
         try:
             from minimax_h3_foundry.quant.triton_w4p2 import invalidate_w4p2_int8_scratch
@@ -2868,6 +2979,8 @@ class LifecyclePipeline:
                 cfg.sparge_local_band_blocks = int(acc["sparge_local_band_blocks"])
             if acc.get("sparge_pin_temporal_neighbors") is not None:
                 cfg.sparge_pin_temporal_neighbors = bool(acc["sparge_pin_temporal_neighbors"])
+            if acc.get("sparge_interior_keep_mult") is not None:
+                cfg.sparge_interior_keep_mult = float(acc["sparge_interior_keep_mult"])
             if inf.get("schedule_preset") is not None:
                 cfg.schedule_preset = str(inf["schedule_preset"])
             if inf.get("video_multistep_beta") is not None:
@@ -2910,6 +3023,8 @@ class LifecyclePipeline:
                 cfg.audio_velocity_gain_schedule = tuple(float(g) for g in acc["audio_velocity_gain_schedule"])
             if acc.get("audio_silence_anchor_path") is not None:
                 cfg.audio_silence_anchor_path = acc["audio_silence_anchor_path"]
+            if acc.get("audio_adaptive_sil_boost") is not None:
+                cfg.audio_adaptive_sil_boost = dict(acc["audio_adaptive_sil_boost"])
             if out_p is not None:
                 cfg.output_dir = out_p
             cfg.allow_synthetic_fallback = bool(allow_synthetic_fallback)
@@ -2937,6 +3052,7 @@ class LifecyclePipeline:
                 sparge_use_fp8_pv=bool(acc.get("sparge_use_fp8_pv", False)),
                 sparge_cdf_tau=float(acc.get("sparge_cdf_tau", 0.0)),
                 sparge_step_schedule=tuple(float(x) for x in acc.get("sparge_step_schedule") or ()),
+                sparge_interior_keep_mult=float(acc.get("sparge_interior_keep_mult", 1.0)),
                 schedule_preset=str(inf.get("schedule_preset", "default")),
                 video_multistep_beta=float(inf.get("video_multistep_beta", 0.0)),
                 video_nyquist_damp_lambda=float(inf.get("video_nyquist_damp_lambda", 0.0)),
@@ -2964,6 +3080,7 @@ class LifecyclePipeline:
                 streaming_nvenc=bool(lc.get("streaming_nvenc", False)),
                 audio_velocity_gain_schedule=tuple(float(g) for g in acc.get("audio_velocity_gain_schedule") or ()),
                 audio_silence_anchor_path=acc.get("audio_silence_anchor_path"),
+                audio_adaptive_sil_boost=dict(acc["audio_adaptive_sil_boost"]) if acc.get("audio_adaptive_sil_boost") else None,
                 allow_synthetic_fallback=allow_synthetic_fallback,
                 output_dir=out_p,
             )
@@ -3959,6 +4076,7 @@ class LifecyclePipeline:
                     layout["token_tags"],
                     fused_qkv_qknorm_rope=bool(self.config.fused_qkv_qknorm_rope),
                     chunk_qkv_halves=bool(self.config.vram_cap_mib <= 16000),
+                    interior_keep_mult=float(self.config.sparge_interior_keep_mult),
                 )
             else:
                 _install_contiguous_fused_qkv_sdpa_processors(transformer)
@@ -4330,26 +4448,31 @@ class LifecyclePipeline:
                         else:
                             vid_rows[:, num_cond_vid:] = x_t_v + dt_v * v_v
                         a_v = a_pred[:, num_cond_aud:].float()
-                        # PROP-12 Fix 12-2 + PROP-30B (Fix 30-1): Silence-attractor-centered or origin RF audio anchor
-                        if self.config.audio_velocity_gain_schedule and i < len(self.config.audio_velocity_gain_schedule):
-                            gamma_i = max(0.95, min(1.25, float(self.config.audio_velocity_gain_schedule[i])))
-                            if abs(gamma_i - 1.0) > 1e-6:
-                                sigma_a = float(aud_sigmas[i].item())
-                                x_t_a = aud_rows[:, num_cond_aud:]
-                                mu_sil = getattr(self, "_cached_audio_silence_anchor", None)
-                                if mu_sil is None and self.config.audio_silence_anchor_path:
-                                    ap = self._resolve_model_path(self.config.audio_silence_anchor_path)
-                                    if ap is not None and ap.exists():
-                                        raw_a = torch.load(str(ap), map_location="cpu", weights_only=True)
-                                        vec = raw_a["mu_sil"] if isinstance(raw_a, dict) else raw_a
-                                        mu_sil = vec.to(dtype=torch.float32).view(1, 1, -1)
-                                        self._cached_audio_silence_anchor = mu_sil
-                                if mu_sil is not None:
-                                    mu_dev = mu_sil.to(device=a_v.device, dtype=a_v.dtype)
-                                    x0_hat = x_t_a + sigma_a * a_v
-                                    a_v = a_v + ((gamma_i - 1.0) / max(sigma_a, 1e-3)) * (x0_hat - mu_dev)
-                                else:
-                                    a_v = (gamma_i - 1.0) * x_t_a + (1.0 + (gamma_i - 1.0) * sigma_a) * a_v
+                        # PROP-12 + PROP-30B + PROP-43 (`Ada-mu_sil`, Fix 43-1/43-2): Energy-adaptive silence repulsion
+                        has_gain = bool(self.config.audio_velocity_gain_schedule and i < len(self.config.audio_velocity_gain_schedule))
+                        has_ada = bool(self.config.audio_adaptive_sil_boost)
+                        if has_gain or has_ada:
+                            gamma_i = float(self.config.audio_velocity_gain_schedule[i]) if has_gain else 1.0
+                            sigma_a = float(aud_sigmas[i].item())
+                            x_t_a = aud_rows[:, num_cond_aud:]
+                            mu_sil = getattr(self, "_cached_audio_silence_anchor", None)
+                            if mu_sil is None and self.config.audio_silence_anchor_path:
+                                ap = self._resolve_model_path(self.config.audio_silence_anchor_path)
+                                if ap is not None and ap.exists():
+                                    raw_a = torch.load(str(ap), map_location="cpu", weights_only=True)
+                                    vec = raw_a["mu_sil"] if isinstance(raw_a, dict) else raw_a
+                                    mu_sil = vec.to(dtype=torch.float32).view(1, 1, -1)
+                                    self._cached_audio_silence_anchor = mu_sil
+                            mu_dev = mu_sil.to(device=a_v.device, dtype=a_v.dtype) if mu_sil is not None else None
+                            a_v = apply_adaptive_silence_repulsion(
+                                a_v,
+                                x_t_a,
+                                sigma_a,
+                                gamma_i,
+                                mu_dev,
+                                i,
+                                adaptive_cfg=self.config.audio_adaptive_sil_boost,
+                            )
                         aud_rows[:, num_cond_aud:] = aud_rows[:, num_cond_aud:] + dt_a * a_v
                 finally:
                     for blk, orig_ff in wrapped_ffn_blocks:
@@ -4414,34 +4537,44 @@ class LifecyclePipeline:
     ) -> AVOutput:
         """Stage 3: Latent/pixel normalization + Tiled Visual VAE + strict FP32 Audio VAE + media write.
 
-        When `vram_cap_mib <= 9000` (8 GB consumer PC), executes strictly sequentially:
-        Stage 3a (video_vae decode + GPU in-place FP16 -> uint8 D2H -> evict video_vae)
-        followed by Stage 3b (audio_vae FP32 decode -> evict audio_vae).
+        PROP-41A (Fix 41-1):
+        - On `8 GB` (`6400 < vram_cap_mib <= 9000`): keeps compiled `tile_bsz=2` `video_vae` + FP32 `audio_vae`
+          permanently GPU-resident across prompts when `unload_after=False` (`~5.6 GiB <= 7.29 GiB`, `-7.8 s`!).
+        - On `6 GB` (`vram_cap_mib <= 6400`): keeps compiled `tile_bsz=2` `video_vae` permanently GPU-resident
+          (`5.246 GiB <= 5.386 GiB`, `8.99 s`) while executing FP32 `audio_vae` on CPU in a background thread
+          overlapped with GPU video decode (`0.00 s` exposed audio latency, `0.00 MiB` extra VRAM, `-9.5 s`!).
         """
-        sequential_low_vram = self.config.vram_cap_mib <= 9000 and self.device.type == "cuda"
+        cpu_parallel_audio = self.config.vram_cap_mib <= 6400 and self.device.type == "cuda"
         video_vae = self.components.get("video_vae")
         audio_vae = self.components.get("audio_vae")
 
         has_cfg_vaes = bool(vae_cfg or (self.model_paths.get("video_vae_dir") and self.model_paths.get("audio_vae_dir")))
 
-        if not sequential_low_vram and (video_vae is None or audio_vae is None):
-            if has_cfg_vaes:
-                try:
-                    lv, la = self._load_vaes_from_cfg(vae_cfg)
-                    if video_vae is None:
-                        video_vae = lv
-                        self.components["video_vae"] = lv
-                    if audio_vae is None:
-                        audio_vae = la
-                        self.components["audio_vae"] = la
-                except FileNotFoundError:
-                    if not self.config.allow_synthetic_fallback:
-                        raise
-            elif not self.config.allow_synthetic_fallback:
-                raise RuntimeError(
-                    "Stage 3 failed: `video_vae` and/or `audio_vae` missing. "
-                    "Set `allow_synthetic_fallback=True` only for dry-run/unit tests."
-                )
+        if (video_vae is None or audio_vae is None) and has_cfg_vaes:
+            try:
+                if video_vae is None:
+                    video_vae = self._load_video_vae_only(vae_cfg)
+                    self.components["video_vae"] = video_vae
+                if audio_vae is None:
+                    if cpu_parallel_audio:
+                        # Fix 41-1: Load FP32 Audio VAE directly on CPU (0 MiB GPU VRAM!)
+                        prev_dev = self.device
+                        self.device = torch.device("cpu")
+                        try:
+                            audio_vae = self._load_audio_vae_only(vae_cfg)
+                        finally:
+                            self.device = prev_dev
+                    else:
+                        audio_vae = self._load_audio_vae_only(vae_cfg)
+                    self.components["audio_vae"] = audio_vae
+            except FileNotFoundError:
+                if not self.config.allow_synthetic_fallback:
+                    raise
+        elif (video_vae is None or audio_vae is None) and not self.config.allow_synthetic_fallback:
+            raise RuntimeError(
+                "Stage 3 failed: `video_vae` and/or `audio_vae` missing. "
+                "Set `allow_synthetic_fallback=True` only for dry-run/unit tests."
+            )
 
         video_tensor: torch.Tensor | None = None
         video_u8_cpu: torch.Tensor | None = None
@@ -4457,14 +4590,32 @@ class LifecyclePipeline:
             out_dir.mkdir(parents=True, exist_ok=True)
         stream_writer: StreamingNVENCWriter | None = None
 
+        # Fix 41-1: On 6 GB (`cpu_parallel_audio`), kick off FP32 CPU Audio VAE in a background thread
+        # concurrently with GPU Video VAE decode (0 MiB GPU VRAM, 0.00 s exposed audio latency!).
+        cpu_aud_executor = None
+        cpu_aud_future = None
+        if cpu_parallel_audio and audio_vae is not None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            if isinstance(audio_vae, nn.Module):
+                audio_vae.to(dtype=torch.float32, device="cpu")
+            a_lat_cpu = latent_pair.audio_latents.detach().to(device="cpu", dtype=torch.float32).contiguous()
+
+            def _decode_audio_cpu() -> torch.Tensor:
+                with torch.no_grad():
+                    a_l = a_lat_cpu
+                    a_cfg_c = getattr(audio_vae, "config", None)
+                    if a_cfg_c is not None and getattr(a_cfg_c, "latents_mean", None) is not None:
+                        a_m = torch.tensor(a_cfg_c.latents_mean, dtype=torch.float32).view(1, -1, 1)
+                        a_s = torch.tensor(a_cfg_c.latents_std, dtype=torch.float32).view(1, -1, 1)
+                        a_l = a_l * a_s + a_m
+                    aud_c = audio_vae.decode(a_l, return_dict=False)[0]
+                    return aud_c.float().permute(1, 0, 2).contiguous()
+
+            cpu_aud_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3_cpu_audvae")
+            cpu_aud_future = cpu_aud_executor.submit(_decode_audio_cpu)
+
         # Stage 3a: Video VAE
-        if sequential_low_vram and video_vae is None and has_cfg_vaes:
-            try:
-                video_vae = self._load_video_vae_only(vae_cfg)
-                self.components["video_vae"] = video_vae
-            except FileNotFoundError:
-                if not self.config.allow_synthetic_fallback:
-                    raise
 
         if video_vae is not None:
             if self.config.stage3_tiled_video_vae and hasattr(video_vae, "enable_tiling"):
@@ -4557,13 +4708,6 @@ class LifecyclePipeline:
                         video_tensor = dec_f.cpu()
                         del dec_f
 
-        if sequential_low_vram:
-            if self._vae_block_swap_mgr is not None:
-                self._vae_block_swap_mgr.detach()
-                self._vae_block_swap_mgr = None
-            release_stage_memory(self.components, ("video_vae",), device=self.device)
-            video_vae = None
-
         # PROP-20D Fix 20-11: Overlap hardware h264_nvenc encode (dedicated ASIC) with GPU Audio VAE decode!
         nvenc_executor = None
         nvenc_future = None
@@ -4583,16 +4727,14 @@ class LifecyclePipeline:
                     gpu_index=gpu_idx,
                 )
 
-        # Stage 3b: Strict FP32 Audio VAE
-        if sequential_low_vram and audio_vae is None and has_cfg_vaes:
+        # Stage 3b: Strict FP32 Audio VAE (collect CPU-parallel result on 6 GB, or run GPU FP32 on >= 8 GB)
+        if cpu_aud_future is not None:
             try:
-                audio_vae = self._load_audio_vae_only(vae_cfg)
-                self.components["audio_vae"] = audio_vae
-            except FileNotFoundError:
-                if not self.config.allow_synthetic_fallback:
-                    raise
-
-        if audio_vae is not None:
+                audio_tensor = cpu_aud_future.result()
+            finally:
+                if cpu_aud_executor is not None:
+                    cpu_aud_executor.shutdown(wait=True)
+        elif audio_vae is not None:
             if isinstance(audio_vae, nn.Module):
                 audio_vae.to(dtype=torch.float32, device=self.device)
             with torch.no_grad():
@@ -4621,7 +4763,7 @@ class LifecyclePipeline:
             if nvenc_executor is not None:
                 nvenc_executor.shutdown(wait=True)
 
-        if unload_after or sequential_low_vram:
+        if unload_after:
             if self._vae_block_swap_mgr is not None:
                 self._vae_block_swap_mgr.detach()
                 self._vae_block_swap_mgr = None

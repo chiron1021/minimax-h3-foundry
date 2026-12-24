@@ -1129,6 +1129,8 @@ def _install_dynamic_tag_veda_on_blocks(
     tags_box: list[torch.Tensor | None],
     *,
     fused_qkv_qknorm_rope: bool = True,
+    block_start: int = 0,
+    interior_keep_mult: float = 1.0,
 ) -> int:
     """Attach SpargeSage-H3 + fused Triton QKV+QKNorm+RoPE processor reading live `tags_box[0]` per microbatch."""
     from minimax_h3_foundry.distill.sparse_cache import VEDAModalityAwareAttention
@@ -1161,6 +1163,18 @@ def _install_dynamic_tag_veda_on_blocks(
                 eps = float(getattr(norm_q, "eps", 1e-5) or 1e-5)
                 num_heads = int(getattr(attn, "heads", qkv.shape[-1] // (3 * attn.head_dim)))
                 h_dim = int(attn.head_dim)
+                use_direct_fp16_v = (
+                    cur_tags is not None
+                    and is_sparge
+                    and not bool(getattr(sparse_cfg, "sparge_use_fp8_pv", False))
+                )
+                ta_len = 0
+                if use_direct_fp16_v:
+                    from minimax_h3_foundry.distill.sparse_cache import _get_cached_ta_prefix
+
+                    ta_len, is_prefix = _get_cached_ta_prefix(cur_tags, hidden_states.device)
+                    if not is_prefix:
+                        use_direct_fp16_v = False
                 q, k, v = triton_qkv_qknorm_rope_hnd_fwd(
                     qkv,
                     num_heads=num_heads,
@@ -1169,10 +1183,33 @@ def _install_dynamic_tag_veda_on_blocks(
                     norm_k_weight=nk_w,
                     rotary_emb=rotary_emb,
                     eps=eps,
+                    v_out_dtype=torch.float16 if use_direct_fp16_v else None,
                 )
+                out_ta = None
+                if use_direct_fp16_v and ta_len > 0:
+                    inner_dim = num_heads * h_dim
+                    v_bf16_view = (
+                        qkv[:, :, 2 * inner_dim :]
+                        .unflatten(-1, (num_heads, h_dim))
+                        .permute(0, 2, 1, 3)
+                    )
+                    out_ta = torch.nn.functional.scaled_dot_product_attention(
+                        q[:, :, :ta_len], k, v_bf16_view, is_causal=False
+                    )
+                    del v_bf16_view
                 del qkv
-                out = veda(q, k, v, token_tags=cur_tags)
-                del q, k, v
+                k_mult = float(getattr(attn, "_foundry_sparge_keep_mult", 1.0))
+                out = veda(
+                    q,
+                    k,
+                    v,
+                    token_tags=cur_tags,
+                    out_ta=out_ta,
+                    skip_zone_b1=(out_ta is not None),
+                    reuse_q_as_out=True,
+                    keep_ratio_mult=k_mult,
+                )
+                del out_ta, q, k, v
                 out = out.permute(0, 2, 1, 3).flatten(2, 3).type_as(hidden_states)
                 out = attn.to_out[0](out)
                 out = attn.to_out[1](out)
@@ -1196,7 +1233,8 @@ def _install_dynamic_tag_veda_on_blocks(
             q = q.permute(0, 2, 1, 3).contiguous()
             k = k.permute(0, 2, 1, 3).contiguous()
             v = v.permute(0, 2, 1, 3).contiguous()
-            out = veda(q, k, v, token_tags=cur_tags)
+            k_mult = float(getattr(attn, "_foundry_sparge_keep_mult", 1.0))
+            out = veda(q, k, v, token_tags=cur_tags, keep_ratio_mult=k_mult)
             del q, k, v
             out = out.permute(0, 2, 1, 3).flatten(2, 3).type_as(hidden_states)
             out = attn.to_out[0](out)
@@ -1205,9 +1243,12 @@ def _install_dynamic_tag_veda_on_blocks(
 
     proc = _DynTagVEDAProcessor()
     cnt = 0
-    for blk in blocks:
+    mult = float(interior_keep_mult)
+    for local_i, blk in enumerate(blocks):
         attn = getattr(blk, "attn", None)
         if attn is not None and hasattr(attn, "set_processor"):
+            global_idx = int(block_start) + local_i
+            attn._foundry_sparge_keep_mult = mult if (6 <= global_idx <= 41) else 1.0
             attn.set_processor(proc)
             cnt += 1
     return cnt
@@ -1579,6 +1620,8 @@ def _pp4_int8_ring_rank_worker(
                 sparse_cfg,
                 tags_box,
                 fused_qkv_qknorm_rope=bool(cfg.acceleration.get("fused_qkv_qknorm_rope", True)),
+                block_start=int(shard.block_start),
+                interior_keep_mult=float(cfg.acceleration.get("sparge_interior_keep_mult", 1.0)),
             )
 
         # PROP-34A + PROP-38-HYBRID: Async GPU 0 Stage-3 consumer + optional co-resident eager 4-GPU tail-drain!
@@ -1607,7 +1650,9 @@ def _pp4_int8_ring_rank_worker(
         if (not overlap_s3) or tail_drain_4gpu:
             if tail_drain_4gpu:
                 p_tail = json.loads(json.dumps(profile_dict))
-                p_tail.setdefault("lifecycle", {})["compile_video_vae_decoder"] = False
+                # PROP-41C (Fix 41-3): Compile 4-GPU tail-drain VAE with mode="default" (cached via TORCHINDUCTOR_CACHE_DIR!)
+                compile_tail = bool(cfg.topology.get("compile_tail_drain_vae", False))
+                p_tail.setdefault("lifecycle", {})["compile_video_vae_decoder"] = compile_tail
                 p_tail["lifecycle"]["vae_tile_batch_size"] = 7
                 pipe_tail = LifecyclePipeline.from_profile_dict(
                     p_tail,
@@ -1628,8 +1673,17 @@ def _pp4_int8_ring_rank_worker(
                 video_vae.enable_tiling()
             v_dtype = next(video_vae.post_quant_conv.parameters()).dtype if hasattr(video_vae, "post_quant_conv") else torch.float16
             v_cfg = getattr(video_vae, "config", None)
+            # Pre-warm compiled 4-GPU tail-drain VAE before S2 timer starts (hits Inductor cache in ~1s!)
+            if tail_drain_4gpu and bool(cfg.topology.get("compile_tail_drain_vae", False)) and use_cuda:
+                with torch.no_grad():
+                    _warm_z = torch.zeros((1, 24, 5, 48, 84), device=local_dev, dtype=v_dtype)
+                    _ = decode_video_distributed_uint8(
+                        video_vae, _warm_z, dist.group.WORLD, rank, world_size, tile_batch_size=7
+                    )
+                    del _warm_z
+                torch.cuda.synchronize(local_gpu)
 
-        # Optional PROP-30B silence anchor
+        # Optional PROP-30B silence anchor + PROP-43 (`Ada-mu_sil`) adaptive boost
         mu_sil_dev: torch.Tensor | None = None
         sil_path = pipe_dit._resolve_model_path(cfg.acceleration.get("audio_silence_anchor_path"))
         if sil_path is not None and sil_path.exists():
@@ -1637,6 +1691,7 @@ def _pp4_int8_ring_rank_worker(
             vec = raw_sil["mu_sil"] if isinstance(raw_sil, dict) else raw_sil
             mu_sil_dev = vec.to(device=local_dev, dtype=torch.float32).view(1, 1, -1)
         audio_gains = tuple(float(g) for g in (cfg.acceleration.get("audio_velocity_gain_schedule") or ()))
+        audio_ada_cfg = dict(cfg.acceleration["audio_adaptive_sil_boost"]) if cfg.acceleration.get("audio_adaptive_sil_boost") else None
 
         # Resolve schedule once
         steps = int(jobs[0]["steps"])
@@ -1904,16 +1959,19 @@ def _pp4_int8_ring_rank_worker(
                         mb_d = mb_states[m_done]
                         mb_d["v_rows"] = mb_d["v_rows"] + dt_v * v_recv_buf
                         a_v = a_recv_buf
-                        if audio_gains and s_done < len(audio_gains):
-                            gamma_i = max(0.95, min(1.25, float(audio_gains[s_done])))
-                            if abs(gamma_i - 1.0) > 1e-6:
-                                sig_a = float(aud_sigmas[s_done].item())
-                                x_t_a = mb_d["a_rows"]
-                                if mu_sil_dev is not None:
-                                    x0_hat = x_t_a + sig_a * a_v
-                                    a_v = a_v + ((gamma_i - 1.0) / max(sig_a, 1e-3)) * (x0_hat - mu_sil_dev)
-                                else:
-                                    a_v = (gamma_i - 1.0) * x_t_a + (1.0 + (gamma_i - 1.0) * sig_a) * a_v
+                        if (audio_gains and s_done < len(audio_gains)) or audio_ada_cfg:
+                            from minimax_h3_foundry.models.lifecycle_pipeline import apply_adaptive_silence_repulsion
+
+                            gamma_i = float(audio_gains[s_done]) if (audio_gains and s_done < len(audio_gains)) else 1.0
+                            a_v = apply_adaptive_silence_repulsion(
+                                a_v,
+                                mb_d["a_rows"],
+                                float(aud_sigmas[s_done].item()),
+                                gamma_i,
+                                mu_sil_dev,
+                                s_done,
+                                adaptive_cfg=audio_ada_cfg,
+                            )
                         mb_d["a_rows"] = mb_d["a_rows"] + dt_a * a_v
                         del v_recv_buf, a_recv_buf
 
@@ -1966,9 +2024,12 @@ def _pp4_int8_ring_rank_worker(
                             drained.append(s3_task_q.get_nowait())
                         except Exception:
                             break
-                    # Optimal 1 : 3.2 speed split: GPU 0 already has 1 in-flight; keep (k-1)//4 on GPU 0, take rest on 4-GPU!
+                    # Optimal speed split: compiled 4-GPU tail-drain is ~4x faster than GPU 0 (~2.5s vs ~9.5s)
                     k_tot = len(drained)
-                    k_keep_g0 = max(0, (k_tot - 1) // 4) if k_tot >= 2 else k_tot
+                    if bool(cfg.topology.get("compile_tail_drain_vae", False)):
+                        k_keep_g0 = max(0, (k_tot - 2) // 5) if k_tot >= 2 else k_tot
+                    else:
+                        k_keep_g0 = max(0, (k_tot - 1) // 4) if k_tot >= 2 else k_tot
                     for it_g0 in drained[:k_keep_g0]:
                         s3_task_q.put(it_g0)
                     s3_task_q.put(None)
@@ -2344,16 +2405,19 @@ def _pp4_int8_ring_rank_worker(
                         mb_d = mb_states[m_done]
                         mb_d["v_rows"] = mb_d["v_rows"] + dt_v * v_recv_buf
                         a_v = a_recv_buf
-                        if audio_gains and s_done < len(audio_gains):
-                            gamma_i = max(0.95, min(1.25, float(audio_gains[s_done])))
-                            if abs(gamma_i - 1.0) > 1e-6:
-                                sig_a = float(aud_sigmas[s_done].item())
-                                x_t_a = mb_d["a_rows"]
-                                if mu_sil_dev is not None:
-                                    x0_hat = x_t_a + sig_a * a_v
-                                    a_v = a_v + ((gamma_i - 1.0) / max(sig_a, 1e-3)) * (x0_hat - mu_sil_dev)
-                                else:
-                                    a_v = (gamma_i - 1.0) * x_t_a + (1.0 + (gamma_i - 1.0) * sig_a) * a_v
+                        if (audio_gains and s_done < len(audio_gains)) or audio_ada_cfg:
+                            from minimax_h3_foundry.models.lifecycle_pipeline import apply_adaptive_silence_repulsion
+
+                            gamma_i = float(audio_gains[s_done]) if (audio_gains and s_done < len(audio_gains)) else 1.0
+                            a_v = apply_adaptive_silence_repulsion(
+                                a_v,
+                                mb_d["a_rows"],
+                                float(aud_sigmas[s_done].item()),
+                                gamma_i,
+                                mu_sil_dev,
+                                s_done,
+                                adaptive_cfg=audio_ada_cfg,
+                            )
                         mb_d["a_rows"] = mb_d["a_rows"] + dt_a * a_v
                         del v_recv_buf, a_recv_buf
 

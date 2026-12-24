@@ -1022,6 +1022,21 @@ class QuantizedLinear(nn.Module):
             self._lora_a_rot_cache_key = cache_key
         return self._lora_a_rot_cache
 
+    def _get_rotated_lora_a_int8(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        """PROP-42B (Fix 42-3/42-4): Cache per-row INT8 `A_rot` (`-87.5 MiB` vs BF16 cache!) for zero-dequant `fc2` LoRA."""
+        cache_key = (id(self.lora_a_buf), int(self.lora_a_buf.data_ptr()), int(self.lora_a_buf._version), device)
+        if getattr(self, "_lora_a_rot_i8_cache_key", None) != cache_key:
+            la = self.lora_a_buf.to(device=device, dtype=torch.bfloat16)
+            la_rot = apply_convrot(
+                la, block_size=self.cfg.rotation_block_size, kind=self.cfg.convrot_kind
+            ).float()
+            la_scale = (la_rot.abs().amax(dim=-1).clamp(min=1e-12) / 127.0).contiguous()
+            la_i8 = torch.clamp(torch.round(la_rot / la_scale[:, None]), -127, 127).to(torch.int8).contiguous()
+            del la, la_rot
+            self._lora_a_rot_i8_cache = (la_i8, la_scale)
+            self._lora_a_rot_i8_cache_key = cache_key
+        return self._lora_a_rot_i8_cache
+
     def forward_from_prequant(
         self,
         q_mid: torch.Tensor,
@@ -1032,7 +1047,7 @@ class QuantizedLinear(nn.Module):
         audio_span: tuple[int, int] | None,
         orig_dtype: torch.dtype,
     ) -> torch.Tensor:
-        """PROP-20B (Fix 20-5): Execute `fc2` directly from pre-quantized `(q_mid, s_mid)` + exact BF16 audio rows."""
+        """PROP-20B (Fix 20-5) + PROP-42B (Fix 42-3/42-4): Execute `fc2` directly from pre-quantized `(q_mid, s_mid)`."""
         from minimax_h3_foundry.quant.triton_int8_epilogue import triton_int32_rescale_epilogue
 
         compute_dtype = orig_dtype if orig_dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
@@ -1060,22 +1075,65 @@ class QuantizedLinear(nn.Module):
                 y_aud = (y_aud + F.linear(F.linear(x_aud_rot_bf16.to(compute_dtype), v), u)).to(compute_dtype)
             out[a0:a1] = y_aud
 
-        # 3. Buffer-resident Turbo LoRA via pre-rotated A_rot (L2-chunked 4096 rows for non-audio, exact BF16 for audio!)
+        # 3. PROP-42B (Fix 42-3/42-4): Direct-INT8 zero-dequant Turbo LoRA down-proj (-206 GB/vid HBM & -87.5 MiB VRAM!)
         if self.lora_a_buf.numel() > 0 and self.lora_b_buf.numel() > 0:
-            la_rot = self._get_rotated_lora_a(compute_dtype, dev)
             lb_c = self.lora_b_buf.to(device=dev, dtype=compute_dtype)
-            chunk_lora = 4096
-            for s in range(0, m_orig, chunk_lora):
-                e = min(s + chunk_lora, m_orig)
-                x_deq = q_mid[s:e].to(compute_dtype) * s_mid[s:e, None].to(compute_dtype)
+            r_rank = int(self.lora_a_buf.shape[0])
+            can_int8_lora = (
+                dev.type == "cuda"
+                and (r_rank % 8 == 0)
+                and (self.in_features % 8 == 0)
+                and (int(q_mid.shape[0]) >= 24)
+            )
+            if can_int8_lora:
+                la_i8, la_s = self._get_rotated_lora_a_int8(dev)
+                la_i8_t = la_i8.t()
+                h_aud_exact: torch.Tensor | None = None
                 if x_aud_rot_bf16 is not None and a1 > a0:
-                    ov0 = max(s, a0)
-                    ov1 = min(e, a1)
-                    if ov1 > ov0:
-                        x_deq[ov0 - s : ov1 - s] = x_aud_rot_bf16[ov0 - a0 : ov1 - a0].to(compute_dtype)
-                h = F.linear(x_deq, la_rot)
-                out[s:e].addmm_(h, lb_c.t(), alpha=self._lora_buf_scale)
-                del x_deq, h
+                    # Fix 42-3: Symmetric orthogonal K^2 = I avoids keeping 175 MiB BF16 A_rot cache!
+                    x_aud_unrot = apply_convrot(
+                        x_aud_rot_bf16.to(compute_dtype),
+                        block_size=self.cfg.rotation_block_size,
+                        kind=self.cfg.convrot_kind,
+                    )
+                    h_aud_exact = F.linear(x_aud_unrot, self.lora_a_buf.to(device=dev, dtype=compute_dtype))
+                    del x_aud_unrot
+                chunk_lora = 4096
+                m_pad_tot = int(q_mid.shape[0])
+                for s in range(0, m_orig, chunk_lora):
+                    e = min(s + chunk_lora, m_orig)
+                    cm = e - s
+                    e_pad = min(m_pad_tot, s + ((cm + 7) // 8) * 8)
+                    if (e_pad - s) >= 17 and (e_pad - s) % 8 == 0:
+                        h_i32 = torch._int_mm(q_mid[s:e_pad], la_i8_t)[:cm]
+                        h = (h_i32.float() * s_mid[s:e, None] * la_s[None, :]).to(compute_dtype)
+                        del h_i32
+                    else:
+                        x_deq = q_mid[s:e].to(compute_dtype) * s_mid[s:e, None].to(compute_dtype)
+                        h = F.linear(x_deq, (la_i8.float() * la_s[:, None]).to(compute_dtype))
+                        del x_deq
+                    if h_aud_exact is not None and a1 > a0:
+                        ov0 = max(s, a0)
+                        ov1 = min(e, a1)
+                        if ov1 > ov0:
+                            h[ov0 - s : ov1 - s] = h_aud_exact[ov0 - a0 : ov1 - a0]
+                    out[s:e].addmm_(h, lb_c.t(), alpha=self._lora_buf_scale)
+                    del h
+                del h_aud_exact
+            else:
+                la_rot = self._get_rotated_lora_a(compute_dtype, dev)
+                chunk_lora = 4096
+                for s in range(0, m_orig, chunk_lora):
+                    e = min(s + chunk_lora, m_orig)
+                    x_deq = q_mid[s:e].to(compute_dtype) * s_mid[s:e, None].to(compute_dtype)
+                    if x_aud_rot_bf16 is not None and a1 > a0:
+                        ov0 = max(s, a0)
+                        ov1 = min(e, a1)
+                        if ov1 > ov0:
+                            x_deq[ov0 - s : ov1 - s] = x_aud_rot_bf16[ov0 - a0 : ov1 - a0].to(compute_dtype)
+                    h = F.linear(x_deq, la_rot)
+                    out[s:e].addmm_(h, lb_c.t(), alpha=self._lora_buf_scale)
+                    del x_deq, h
 
         return out.to(orig_dtype)
 

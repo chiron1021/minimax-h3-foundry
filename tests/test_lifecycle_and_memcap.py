@@ -835,3 +835,130 @@ def test_missing_lora_checkpoint_raises_loud_file_not_found(tmp_path: Path) -> N
             }
         )
 
+
+def test_prop09_row_chunked_ffn_preserves_audio_token_tags_and_prop13_batched_vae() -> None:
+    """Verify PROP-09 Fix 9B-1 per-chunk token_tags slicing and PROP-13 Batched-Tile VAE exact parity."""
+    from minimax_h3_foundry.models.lifecycle_pipeline import (
+        _RowChunkedFFNWrapper,
+        _patch_batched_tiled_video_vae,
+    )
+    from minimax_h3_foundry.quant.ptq_engine import active_token_tags_context, get_active_token_tags
+
+    seen_tag_lens: list[int] = []
+    seen_audio_counts: list[int] = []
+
+    class _SpyFFN(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            t = get_active_token_tags()
+            assert t is not None and int(t.numel()) == int(x.shape[1])
+            seen_tag_lens.append(int(t.numel()))
+            seen_audio_counts.append(int((t == 2).sum().item()))
+            return x * 2.0
+
+    wrapped = _RowChunkedFFNWrapper(_SpyFFN(), chunk_m=8)
+    x = torch.randn(1, 20, 4)
+    tags = torch.zeros(20, dtype=torch.long)
+    tags[2:6] = 2  # audio rows inside chunk 0
+    tags[17:19] = 2  # audio rows inside chunk 2
+    with active_token_tags_context(tags):
+        y = wrapped(x)
+    assert torch.allclose(y, x * 2.0)
+    assert seen_tag_lens == [8, 8, 4]
+    assert seen_audio_counts == [4, 0, 2]
+
+    # PROP-13 Batched-Tile VAE parity against sequential tile decode
+    class _TinyTiledVAE(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.use_tiling = True
+            self.spatial_compression_ratio = 2
+            self.tile_sample_min_height = 8
+            self.tile_sample_min_width = 8
+            self.tile_sample_min_overlap_height = 2
+            self.tile_sample_min_overlap_width = 2
+            self.post_quant_conv = nn.Conv3d(2, 2, kernel_size=1)
+            self.decoder = nn.Conv3d(2, 2, kernel_size=1)
+            self.batch_sizes_seen: list[int] = []
+
+        def _split_tiles(self, size: int, tile_min: int, overlap: int) -> tuple[list[int], list[int], list[int]]:
+            return [0, 6, 12], [8, 8, 8], [2, 2]
+
+        def _stitch_tiles(self, rows: list[list[torch.Tensor]], _yo: list[int], _xo: list[int]) -> torch.Tensor:
+            return torch.cat([torch.cat(r, dim=-1) for r in rows], dim=-2)
+
+        def _decode_clip(self, z: torch.Tensor) -> torch.Tensor:
+            rows = []
+            for r in (0, 3, 6):
+                row = []
+                for c in (0, 3, 6):
+                    row.append(self.decoder(self.post_quant_conv(z[..., r : r + 4, c : c + 4])))
+                rows.append(row)
+            return self._stitch_tiles(rows, [2, 2], [2, 2])
+
+    torch.manual_seed(55)
+    vae = _TinyTiledVAE()
+    z = torch.randn(1, 2, 3, 10, 10)
+    with torch.no_grad():
+        ref = vae._decode_clip(z)
+        orig_dec = vae.decoder
+
+        class _SpyDec(nn.Module):
+            def __init__(self, inner: nn.Module) -> None:
+                super().__init__()
+                self.inner = inner
+
+            def forward(self, inp: torch.Tensor) -> torch.Tensor:
+                vae.batch_sizes_seen.append(int(inp.shape[0]))
+                return self.inner(inp)
+
+        vae.decoder = _SpyDec(orig_dec)
+        _patch_batched_tiled_video_vae(vae, tile_batch_size=4)
+        batched = vae._decode_clip(z)
+
+    assert torch.allclose(batched, ref, atol=1e-5)
+    assert vae.batch_sizes_seen == [4, 4, 1]
+
+
+def test_block_swap_survives_row_chunked_ffn_wrapping_and_context_ir() -> None:
+    """BlockSwapManager module-ID shadows still restore FFN buffers after `_RowChunkedFFNWrapper` wrapping."""
+    from minimax_h3_foundry.models.context_ir import H3ContextIRCompiler
+    from minimax_h3_foundry.models.lifecycle_pipeline import BlockSwapManager, _RowChunkedFFNWrapper
+
+    class _MiniBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.ff = nn.Linear(8, 8)
+            self.ff.register_buffer("qbuf", torch.ones(8, 8))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.ff(x)
+
+    class _MiniDiT(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.transformer_blocks = nn.ModuleList([_MiniBlock(), _MiniBlock()])
+
+    dit = _MiniDiT()
+    mgr = BlockSwapManager(num_resident_blocks=1, execution_device="cpu")
+    offloaded = mgr.attach(dit)
+    assert offloaded == [1]
+    orig_shadow = dit.transformer_blocks[1].ff.qbuf
+    # Wrap blk.ff AFTER attach() (as denoise_latents does with PROP-09 Mechanism B)
+    dit.transformer_blocks[1].ff = _RowChunkedFFNWrapper(dit.transformer_blocks[1].ff, chunk_m=4)
+    # Replace buffer tensor with a distinct object and verify _restore_cpu_shadow restores the exact shadow
+    dit.transformer_blocks[1].ff.inner_ff.qbuf = torch.zeros(8, 8)
+    mgr._restore_cpu_shadow(1, dit.transformer_blocks[1])
+    assert dit.transformer_blocks[1].ff.inner_ff.qbuf.data_ptr() == orig_shadow.data_ptr()
+    assert torch.equal(dit.transformer_blocks[1].ff.inner_ff.qbuf, orig_shadow)
+    mgr.detach()
+
+    # PROP-14 H3-Context-IR contract: none is verbatim identity; deterministic_template preserves Chinese dialogue
+    raw = '雨夜街头一位女记者微笑说道：“今晚的风真凉。”伴随雨声。'
+    assert H3ContextIRCompiler("none").compile(raw) == raw
+    compiled = H3ContextIRCompiler("deterministic_template").compile(raw)
+    assert raw in compiled
+    assert "<d>[Mandarin Chinese]" in compiled
+    assert "overall_soundscape:" in compiled
+
+
+

@@ -2,6 +2,23 @@
 
 All notable changes to `minimax-h3-foundry` are documented in this file.
 
+## [v0.4.0] - 2026-12-24
+### Round-1 Full 8-Prompt Bilingual Paired Benchmarks & 16 GB / 12 GB Full-768p HD Breakthrough
+- **Full 8-Prompt Bilingual Paired Leaderboard (`prompts_smoke.json`, `768×1344 124f @ 24fps`, `11/11` Tier-1 Scorers, `0/40` Audio Collapse)**:
+  - **5× RTX 4090 `1+4 PP4 BF16` Gold Teacher**: `16.24 GiB/GPU`, `240.5 s/prompt` (`m_batch=4`), `VBench-16 75.23`, `PickScore 20.12`, `CLAP 0.3474`, `RMS -21.34 dB`, `AV-Sync 277.5 ms`.
+  - **24 GB `INT8 Swap6` 20-step `EasyCache` (`rtx4090_24gb_int8`)**: `21.80 GiB`, `360.7 s`, **statistical parity with 5×4090 BF16 Teacher** (`VBench 75.32`, `PickScore 20.11`, `RAFT E_warp 0.00579`, `CLAP 0.3336`, `SNR 23.66 dB`).
+  - **24 GB `INT8 Swap9` + `Turbo-8` (`rtx4090_24gb_int8_turbo8`)**: `21.75 GiB`, **`211.6 s` (`100%` win rate)** — **beats 5×4090 BF16 Teacher** on `PickScore` (`20.22`, `75%` win), `CLAP` (`0.3635`, `62.5%` win), and `Audio RMS` (`-18.78 dB`, `100%` win, `p=0.0078`).
+  - **16 GB PC Simulated (`<= 15.29 GiB`) Full `768×1344` HD `INT8 Swap30 + Turbo-4` (`pc_16gb_sim_int8_768p_turbo4`)**: **`13.65 GiB` peak**, **`139.1 s` (`100%` win)**, **`VBench 76.15` (`+0.92` vs Teacher)**, `SNR 25.15 dB`, bit-identical to 24 GB RTX 4090.
+  - **16 GB PC Simulated (`<= 15.29 GiB`) Full `768×1344` HD `W6A8 Swap26 + PROP-12 AS-SVD-Turbo + Turbo-4` (`pc_16gb_sim_w6a8_assvd_768p_turbo4`)**: **`14.21 GiB` peak (`40.0 GiB` Host RAM)**, `169.2 s`, **#1 `VBench-16` (`77.23`, `+1.99`, `75%` win)** and **#1 `AV-Sync` (`247.5 ms`, `-30 ms` tighter than BF16 Teacher)** across all 8 prompts.
+  - **12 GB Consumer PC Simulated (`<= 11.29 GiB`, `RTX 4070 / 3060 12GB`) Full `768×1344` HD (`pc_12gb_sim_int8_768p_turbo4`, `smoke_01` gate)**: **`10.56 GiB` peak VRAM**, **`144.0 s` E2E (`99.7%` async PCIe hiding across 38 swapped blocks, only `+0.29 s` Stage-2 delta vs 24 GB!)**, `VBench 88.14`, `RMS -30.06 dB`, `CLAP 0.3386`; `12 GB W6A8 + AS-SVD-Turbo` reaches `11.10 GiB` VRAM / `39.5 GiB` Host RAM / `30 ms` AV-Sync.
+- **Round-1 Architecture & Systems Optimizations (`PROP-09` – `PROP-14`)**:
+  - **`PROP-09` (`lifecycle_pipeline.py`, `ptq_engine.py`, `configs/env_setup.sh`)**: Hoisted `token_refiner` pre-loop with CPU eviction (`-1.49 GiB`), `8192`-row chunked SwiGLU FFN preserving `active_token_tags_context` (`-2.76 GiB`), zero-dequant fused `2*M_aud` Split-INT8 audio GEMM (`-180.9 GB/step` HBM traffic, `3.45e-5` rel-L2), and exported `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` (`-2.3 GiB` fragmentation).
+  - **`PROP-11` (`checkpoint_io.py`, `turbo_lora.py`, `ptq_engine.py`, `lifecycle_pipeline.py`)**: Native fused `attn.to_qkv` (`keep_fused_qkv=True`, eliminating `100` redundant ConvRot/quant passes/step) + exact block-diagonal `block_diag_3` QKV LoRA (`-0.940 GiB` VRAM, `3×` fewer QKV B-proj FLOPs, zero error).
+  - **`PROP-12` (`scripts/calibrate_as_svd_turbo.py`, `ptq_engine.py`)**: Disjoint-prompt closed-form `AS-SVD-Turbo` calibrator (`r=32` QKV / `r=16` others, `183.2 MiB`), upgraded with `bfloat16` activation capture + scaled `svd_lowrank` + `NaN`/`Inf` sanitization (immune to cuSOLVER/SLASCL overflow).
+  - **`PROP-13` & Harness Hardening (`lifecycle_pipeline.py`, `benchmark_suite.py`, `models/context_ir.py`, `quant/triton_w6a8.py`)**: Decoupled Stage-1 `low_vram_mode` from `stage2_block_swap_blocks` (`-4.1 s` Stage-1 on 24 GB), stripped unused `0.672 GiB` FP32 Video VAE encoder, fixed `BlockSwapManager` module-ID CPU shadow restoration across `_RowChunkedFFNWrapper` (`-3.4 GiB` leak fix), upgraded `_benchmark_shard_worker` & PP4 runner to 2-phase generate-all-then-score (eliminating 16 GB/12 GB evaluator self-contention), added opt-in Track-B `H3ContextIRCompiler`, and recorded empirical Round-1 falsifications (`_Int8VAELinear`, `triton_w6a8 v1`, Turbo LoRA rank truncation) + full Amdahl's Law profile in `docs/research/round1_silicon_benchmark_report.md`.
+  - **Round-2 Autonomous Research Planning (`docs/research/subagent_a_round2_proposals.md`)**: Completed `Subagent A (XHigh)` Amdahl-grounded Round-2 proposals (`PROP-15`–`PROP-19`) targeting `SpargeSage-H3`, fused `torch._int_mm` epilogues, `INT8 AS-SVD-Turbo` + `Turbo-8@6`, Sub-10s Stage-3 (`h264_nvenc`), and `MC-ARA-4B/8B` (`8 GB` PC unlock).
+  - **Tests (`tests/`)**: Expanded unit & contract test suite to **`103/103` passing** (`15.49 s`).
+
 ## [v0.3.3] - 2026-12-24
 ### Real-Silicon Stage-0 Verification & Production Hardening (`5× RTX 4090`)
 - **First End-to-End Real-Silicon Validation Across All Three Tiers (`smoke_01`, `124f @ 24fps` Joint Video+Audio)**:

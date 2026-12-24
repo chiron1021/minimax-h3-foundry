@@ -329,17 +329,16 @@ def _install_veda_attention_processors(
             from diffusers.models.transformers.transformer_minimax_h3 import _apply_rotary_emb
 
             if getattr(attn, "fused_projections", False):
-                q, k, v = attn.to_qkv(hidden_states).chunk(3, dim=-1)
+                qkv = attn.to_qkv(hidden_states)
+                q, k, v = qkv.chunk(3, dim=-1)
+                q = attn.norm_q(q.unflatten(-1, (-1, attn.head_dim)))
+                k = attn.norm_k(k.unflatten(-1, (-1, attn.head_dim)))
+                v = v.contiguous().unflatten(-1, (-1, attn.head_dim))
+                del qkv
             else:
-                q = attn.to_q(hidden_states)
-                k = attn.to_k(hidden_states)
-                v = attn.to_v(hidden_states)
-
-            q = q.unflatten(-1, (-1, attn.head_dim))
-            k = k.unflatten(-1, (-1, attn.head_dim))
-            v = v.unflatten(-1, (-1, attn.head_dim))
-            q = attn.norm_q(q)
-            k = attn.norm_k(k)
+                q = attn.norm_q(attn.to_q(hidden_states).unflatten(-1, (-1, attn.head_dim)))
+                k = attn.norm_k(attn.to_k(hidden_states).unflatten(-1, (-1, attn.head_dim)))
+                v = attn.to_v(hidden_states).unflatten(-1, (-1, attn.head_dim))
             if rotary_emb is not None:
                 q = _apply_rotary_emb(q, *rotary_emb)
                 k = _apply_rotary_emb(k, *rotary_emb)
@@ -469,6 +468,8 @@ def wrap_transformer_for_ulysses_sp(
 
             if getattr(attn, "fused_projections", False):
                 q, k, v = attn.to_qkv(hidden_states).chunk(3, dim=-1)
+                # PROP-11 Fix 11-2: Break storage alias to 1.51 GiB qkv buffer immediately (-1.01 GiB peak VRAM!)
+                v = v.contiguous()
             else:
                 q = attn.to_q(hidden_states)
                 k = attn.to_k(hidden_states)
@@ -545,6 +546,212 @@ def wrap_transformer_for_ulysses_sp(
     return count
 
 
+def _install_contiguous_fused_qkv_sdpa_processors(transformer: nn.Module) -> int:
+    """Attach a lightweight SDPA processor that calls `v = v.contiguous()` on fused `to_qkv` (Fix 11-2)."""
+    class _ContiguousFusedQKVSDPAProcessor:
+        def __call__(
+            self,
+            attn: Any,
+            hidden_states: torch.Tensor,
+            rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
+            attention_mask: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            from diffusers.models.transformers.transformer_minimax_h3 import _apply_rotary_emb
+
+            if getattr(attn, "fused_projections", False):
+                q, k, v = attn.to_qkv(hidden_states).chunk(3, dim=-1)
+                v = v.contiguous()
+            else:
+                q = attn.to_q(hidden_states)
+                k = attn.to_k(hidden_states)
+                v = attn.to_v(hidden_states)
+
+            q = attn.norm_q(q.unflatten(-1, (-1, attn.head_dim)))
+            k = attn.norm_k(k.unflatten(-1, (-1, attn.head_dim)))
+            v = v.unflatten(-1, (-1, attn.head_dim))
+            if rotary_emb is not None:
+                q = _apply_rotary_emb(q, *rotary_emb)
+                k = _apply_rotary_emb(k, *rotary_emb)
+
+            out = torch.nn.functional.scaled_dot_product_attention(
+                q.permute(0, 2, 1, 3),
+                k.permute(0, 2, 1, 3),
+                v.permute(0, 2, 1, 3),
+                attn_mask=attention_mask,
+                is_causal=False,
+            )
+            out = out.permute(0, 2, 1, 3).flatten(2, 3).type_as(q)
+            out = attn.to_out[0](out)
+            out = attn.to_out[1](out)
+            return out
+
+    count = 0
+    proc = _ContiguousFusedQKVSDPAProcessor()
+    for block in getattr(transformer, "transformer_blocks", []):
+        attn = getattr(block, "attn", None)
+        if attn is not None and getattr(attn, "fused_projections", False) and hasattr(attn, "set_processor"):
+            attn.set_processor(proc)
+            count += 1
+    return count
+
+
+class _HoistedTextEmbedBypass(nn.Module):
+    """PROP-09 Mechanism A (Fix 9A-1): Returns precomputed `token_refiner(context_embedder(x))` with `bf16` dtype anchor."""
+
+    def __init__(self, refined_embeds: torch.Tensor) -> None:
+        super().__init__()
+        self.register_buffer("_dtype_anchor", torch.zeros(1, dtype=refined_embeds.dtype, device=refined_embeds.device), persistent=False)
+        self._cached = refined_embeds
+
+    def forward(self, _x: torch.Tensor) -> torch.Tensor:
+        return self._cached
+
+
+class _RowChunkedFFNWrapper(nn.Module):
+    """PROP-09 Mechanism B (Fix 9B-1): Row-chunked SwiGLU FFN preserving per-chunk `active_token_tags_context`."""
+
+    def __init__(self, inner_ff: nn.Module, chunk_m: int = 8192) -> None:
+        super().__init__()
+        self.inner_ff = inner_ff
+        self.chunk_m = int(chunk_m)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if hidden_states.ndim != 3 or hidden_states.shape[1] <= self.chunk_m:
+            return self.inner_ff(hidden_states)
+        from minimax_h3_foundry.quant.ptq_engine import active_token_tags_context, get_active_token_tags
+
+        seq_len = int(hidden_states.shape[1])
+        tags = get_active_token_tags()
+        has_matching_tags = tags is not None and int(tags.numel()) == seq_len
+        out = hidden_states.new_empty(hidden_states.shape)
+        for s in range(0, seq_len, self.chunk_m):
+            e = min(s + self.chunk_m, seq_len)
+            if has_matching_tags:
+                assert tags is not None
+                with active_token_tags_context(tags[s:e]):
+                    out[:, s:e, :] = self.inner_ff(hidden_states[:, s:e, :])
+            else:
+                out[:, s:e, :] = self.inner_ff(hidden_states[:, s:e, :])
+        return out
+
+
+def _patch_batched_tiled_video_vae(video_vae: nn.Module, *, tile_batch_size: int = 14) -> None:
+    """PROP-13 Part A Step 1: Batch spatial tiles in `AutoencoderKLMiniMaxH3._decode_clip()` (bit-exact `PSNR > 65 dB`)."""
+    import types
+
+    b_tile = max(1, int(tile_batch_size))
+
+    def _batched_decode_clip(self_vae: Any, z: torch.Tensor) -> torch.Tensor:
+        if not getattr(self_vae, "use_tiling", False):
+            return self_vae.decoder(self_vae.post_quant_conv(z))
+
+        height = z.shape[-2] * self_vae.spatial_compression_ratio
+        width = z.shape[-1] * self_vae.spatial_compression_ratio
+        y_indices, y_lengths, y_overlaps = self_vae._split_tiles(
+            height, self_vae.tile_sample_min_height, self_vae.tile_sample_min_overlap_height
+        )
+        x_indices, x_lengths, x_overlaps = self_vae._split_tiles(
+            width, self_vae.tile_sample_min_width, self_vae.tile_sample_min_overlap_width
+        )
+        ratio = self_vae.spatial_compression_ratio
+        coords: list[tuple[int, int, int, int, int, int]] = []
+        for r_idx, (i_pos, i_len) in enumerate(zip(y_indices, y_lengths)):
+            for c_idx, (j_pos, j_len) in enumerate(zip(x_indices, x_lengths)):
+                coords.append((r_idx, c_idx, i_pos // ratio, i_len // ratio, j_pos // ratio, j_len // ratio))
+
+        # Group by exact (lh, lw) tile shape so all tiles in a batch stack cleanly (all 28 @ 768p or 15 @ 512p share shape!)
+        n_rows = len(y_indices)
+        n_cols = len(x_indices)
+        grid: list[list[torch.Tensor | None]] = [[None for _ in range(n_cols)] for _ in range(n_rows)]
+        shape_groups: dict[tuple[int, int], list[tuple[int, int, torch.Tensor]]] = {}
+        for r_idx, c_idx, ly0, ly_len, lx0, lx_len in coords:
+            tile = z[..., ly0 : ly0 + ly_len, lx0 : lx0 + lx_len]
+            shape_groups.setdefault((ly_len, lx_len), []).append((r_idx, c_idx, tile))
+
+        for items in shape_groups.values():
+            for s in range(0, len(items), b_tile):
+                chunk = items[s : s + b_tile]
+                if len(chunk) == 1:
+                    r_idx, c_idx, tile = chunk[0]
+                    grid[r_idx][c_idx] = self_vae.decoder(self_vae.post_quant_conv(tile))
+                else:
+                    stacked = torch.cat([t for _, _, t in chunk], dim=0)
+                    decoded = self_vae.decoder(self_vae.post_quant_conv(stacked))
+                    bsz_orig = int(z.shape[0])
+                    for k_i, (r_idx, c_idx, _) in enumerate(chunk):
+                        grid[r_idx][c_idx] = decoded[k_i * bsz_orig : (k_i + 1) * bsz_orig]
+                    del stacked, decoded
+
+        rows = [[cell for cell in row if cell is not None] for row in grid]
+        return self_vae._stitch_tiles(rows, y_overlaps, x_overlaps)
+
+    video_vae._decode_clip = types.MethodType(_batched_decode_clip, video_vae)  # type: ignore[method-assign]
+
+
+class _Int8VAELinear(nn.Module):
+    """PROP-13 Part A Step 2 (Fix 13-1): Symmetric per-row INT8 `torch._int_mm` for ViT3D VAE Decoder linears.
+
+    Carries a `float16` parameter anchor so `get_parameter_dtype(self.attn.to_q)` returns `torch.float16`.
+    """
+
+    def __init__(self, linear: nn.Linear) -> None:
+        super().__init__()
+        self.in_features = int(linear.in_features)
+        self.out_features = int(linear.out_features)
+        w_f = linear.weight.detach().float()
+        s = w_f.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 127.0
+        q = torch.clamp(torch.round(w_f / s), -127, 127).to(torch.int8).contiguous()
+        self.register_buffer("qweight", q)
+        self.register_buffer("w_scale", s.squeeze(-1).to(torch.float32).contiguous())
+        if linear.bias is not None:
+            self.bias = nn.Parameter(linear.bias.detach().to(torch.float16).contiguous(), requires_grad=False)
+        else:
+            self.register_parameter("bias", None)
+        # Guaranteed float16 parameter anchor for diffusers `get_parameter_dtype()`
+        self._dtype_anchor = nn.Parameter(torch.zeros(1, dtype=torch.float16), requires_grad=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_dtype = x.dtype
+        x_2d = x.reshape(-1, self.in_features)
+        m = int(x_2d.shape[0])
+        if x.is_cuda and hasattr(torch, "_int_mm") and m > 16 and (self.in_features % 8 == 0) and (self.out_features % 8 == 0):
+            x_f = x_2d.float()
+            a_s = x_f.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12) / 127.0
+            q_a = torch.clamp(torch.round(x_f / a_s), -127, 127).to(torch.int8)
+            acc = torch._int_mm(q_a, self.qweight.t()).float()
+            y = acc * a_s * self.w_scale.unsqueeze(0)
+            if self.bias is not None:
+                y = y + self.bias.float().unsqueeze(0)
+            return y.to(orig_dtype).reshape(*x.shape[:-1], self.out_features)
+        w_deq = (self.qweight.float() * self.w_scale.unsqueeze(-1)).to(orig_dtype)
+        b = self.bias.to(orig_dtype) if self.bias is not None else None
+        return torch.nn.functional.linear(x, w_deq, b)
+
+
+def _quantize_video_vae_decoder_int8(video_vae: nn.Module) -> int:
+    """Quantize the 36 ViT3D decoder transformer blocks' Linear layers to INT8 while keeping proj/norms/AudioVAE intact."""
+    decoder = getattr(video_vae, "decoder", None)
+    blocks = getattr(decoder, "transformer_blocks", None)
+    if blocks is None:
+        blocks = getattr(decoder, "blocks", None)
+    if blocks is None:
+        return 0
+    count = 0
+
+    def _replace(parent: nn.Module) -> None:
+        nonlocal count
+        for name, child in list(parent.named_children()):
+            if isinstance(child, nn.Linear) and child.in_features >= 256 and child.out_features >= 256:
+                setattr(parent, name, _Int8VAELinear(child))
+                count += 1
+            else:
+                _replace(child)
+
+    for blk in blocks:
+        _replace(blk)
+    return count
+
+
 def _write_video_mp4(frames_tchw_01: torch.Tensor, video_path: Path, fps: int = 24) -> None:
     """Serialize `(1, 3, T, H, W)` or `(T, H, W, 3)` tensor in `[0, 1]` to `.mp4`."""
     video_path.parent.mkdir(parents=True, exist_ok=True)
@@ -562,6 +769,7 @@ def _write_video_mp4(frames_tchw_01: torch.Tensor, video_path: Path, fps: int = 
             stream = container.add_stream("libx264", rate=fps)
             stream.height, stream.width = int(frames_u8.shape[1]), int(frames_u8.shape[2])
             stream.pix_fmt = "yuv420p"
+            stream.options = {"preset": "fast", "crf": "18"}
             for frame_np in frames_u8:
                 frame = av.VideoFrame.from_ndarray(frame_np, format="rgb24")
                 for packet in stream.encode(frame):
@@ -712,6 +920,13 @@ class LifecycleConfig:
     quant_mode: str = "bf16"
     lora_checkpoint: Path | str | None = None
     fuse_lora_into_quantized: bool = False
+    vram_cap_mib: int = 23500
+    keep_fused_qkv: bool = True
+    hoist_token_refiner: bool = True
+    chunked_ffn_rows: int = 8192
+    vae_tile_batch_size: int = 0
+    vae_int8_decoder: bool = False
+    audio_velocity_gain_schedule: tuple[float, ...] = ()
     allow_synthetic_fallback: bool = False
     output_dir: Path | None = None
 
@@ -746,7 +961,7 @@ class BlockSwapManager:
         self.execution_device = torch.device(execution_device)
         self._handles: list[Any] = []
         self._offloaded_indices: list[int] = []
-        self._cpu_shadows: dict[int, tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]] = {}
+        self._cpu_shadows: dict[int, tuple[dict[tuple[int, str], torch.Tensor], dict[tuple[int, str], torch.Tensor]]] = {}
         self._copy_stream: Any = None
         self._prefetched_idx: int | None = None
         self._blocks_ref: Any = None
@@ -766,12 +981,16 @@ class BlockSwapManager:
             blk.to("cpu")
             return
         p_map, b_map = shadows
-        for pname, p in blk.named_parameters():
-            if pname in p_map:
-                p.data = p_map[pname]
-        for bname, b in blk.named_buffers():
-            if bname in b_map:
-                b.data = b_map[bname]
+        for submod in blk.modules():
+            mid = id(submod)
+            for pname, p in submod.named_parameters(recurse=False):
+                sh = p_map.get((mid, pname))
+                if sh is not None:
+                    p.data = sh
+            for bname, b in submod.named_buffers(recurse=False):
+                sh = b_map.get((mid, bname))
+                if sh is not None:
+                    b.data = sh
 
     def attach(self, transformer: nn.Module) -> list[int]:
         self.detach()
@@ -789,26 +1008,28 @@ class BlockSwapManager:
         for idx in range(self.num_resident_blocks, len(blocks)):
             blk = blocks[idx]
             blk.to("cpu")
-            p_map: dict[str, torch.Tensor] = {}
-            b_map: dict[str, torch.Tensor] = {}
-            for pname, p in blk.named_parameters():
-                t = p.data.cpu()
-                if use_cuda:
-                    try:
-                        t = t.pin_memory()
-                    except Exception:
-                        pass
-                p.data = t
-                p_map[pname] = t
-            for bname, b in blk.named_buffers():
-                t = b.data.cpu()
-                if use_cuda and t.numel() > 0:
-                    try:
-                        t = t.pin_memory()
-                    except Exception:
-                        pass
-                b.data = t
-                b_map[bname] = t
+            p_map: dict[tuple[int, str], torch.Tensor] = {}
+            b_map: dict[tuple[int, str], torch.Tensor] = {}
+            for submod in blk.modules():
+                mid = id(submod)
+                for pname, p in submod.named_parameters(recurse=False):
+                    t = p.data.cpu()
+                    if use_cuda:
+                        try:
+                            t = t.pin_memory()
+                        except Exception:
+                            pass
+                    p.data = t
+                    p_map[(mid, pname)] = t
+                for bname, b in submod.named_buffers(recurse=False):
+                    t = b.data.cpu()
+                    if use_cuda and t.numel() > 0:
+                        try:
+                            t = t.pin_memory()
+                        except Exception:
+                            pass
+                    b.data = t
+                    b_map[(mid, bname)] = t
             self._cpu_shadows[idx] = (p_map, b_map)
             offloaded.append(idx)
 
@@ -1009,6 +1230,16 @@ class LifecyclePipeline:
                 cfg.lora_checkpoint = acc.get("lora_checkpoint")
             if acc.get("fuse_lora_into_quantized") is not None:
                 cfg.fuse_lora_into_quantized = bool(acc.get("fuse_lora_into_quantized"))
+            if profile_dict.get("vram_cap_mib") is not None:
+                cfg.vram_cap_mib = int(profile_dict["vram_cap_mib"])
+            if acc.get("keep_fused_qkv") is not None:
+                cfg.keep_fused_qkv = bool(acc.get("keep_fused_qkv"))
+            if lc.get("vae_tile_batch_size") is not None:
+                cfg.vae_tile_batch_size = int(lc["vae_tile_batch_size"])
+            if lc.get("vae_int8_decoder") is not None:
+                cfg.vae_int8_decoder = bool(lc["vae_int8_decoder"])
+            if acc.get("audio_velocity_gain_schedule") is not None:
+                cfg.audio_velocity_gain_schedule = tuple(float(g) for g in acc["audio_velocity_gain_schedule"])
             if out_p is not None:
                 cfg.output_dir = out_p
             cfg.allow_synthetic_fallback = bool(allow_synthetic_fallback)
@@ -1033,6 +1264,13 @@ class LifecyclePipeline:
                 quant_mode=str(mod.get("quant_mode", "bf16")),
                 lora_checkpoint=acc.get("lora_checkpoint"),
                 fuse_lora_into_quantized=bool(acc.get("fuse_lora_into_quantized", False)),
+                vram_cap_mib=int(profile_dict.get("vram_cap_mib", 23500)),
+                keep_fused_qkv=bool(acc.get("keep_fused_qkv", True)),
+                hoist_token_refiner=bool(lc.get("hoist_token_refiner", True)),
+                chunked_ffn_rows=int(lc.get("chunked_ffn_rows", 8192)),
+                vae_tile_batch_size=int(lc.get("vae_tile_batch_size", 0)),
+                vae_int8_decoder=bool(lc.get("vae_int8_decoder", False)),
+                audio_velocity_gain_schedule=tuple(float(g) for g in acc.get("audio_velocity_gain_schedule") or ()),
                 allow_synthetic_fallback=allow_synthetic_fallback,
                 output_dir=out_p,
             )
@@ -1118,6 +1356,7 @@ class LifecyclePipeline:
                 "config_path": t_cfg_dir if (t_cfg_dir and t_cfg_dir.exists()) else None,
                 "device": load_device,
                 "torch_dtype": torch.bfloat16,
+                "keep_fused_qkv": bool(cfg_src.get("keep_fused_qkv", self.config.keep_fused_qkv)),
             }
             if restore_donor is not None:
                 load_kwargs["restore_protected_from_bf16"] = restore_donor
@@ -1166,6 +1405,18 @@ class LifecyclePipeline:
                 fuse_compute_device=self.device if (fuse_q and self.device.type == "cuda") else None,
             )
 
+        # PROP-10 Path A (opt-in): Eagerly repack W6A8 (`g=32`) weights ONLY when `use_triton_w6a8` is enabled.
+        if self.device.type == "cuda":
+            from minimax_h3_foundry.quant.triton_w6a8 import HAS_TRITON
+
+            if HAS_TRITON:
+                for mod in model.modules():
+                    cfg_m = getattr(mod, "cfg", None)
+                    if cfg_m is not None and getattr(cfg_m, "use_triton_w6a8", False):
+                        repack_fn = getattr(mod, "_ensure_w6a8_repacked", None)
+                        if callable(repack_fn):
+                            repack_fn()
+
         if use_staged_block_swap:
             blocks = getattr(model, "transformer_blocks", [])
             resident = max(0, len(blocks) - block_swap_blocks)
@@ -1196,7 +1447,27 @@ class LifecyclePipeline:
 
         video_vae = AutoencoderKLMiniMaxH3.from_pretrained(
             str(v_dir), torch_dtype=torch.float16, local_files_only=True
-        ).to(self.device)
+        )
+        if self.config.vae_int8_decoder:
+            _quantize_video_vae_decoder_int8(video_vae)
+        # PROP-13 Part A Step 1: Never load unused 0.672 GiB FP32 encoder/quant_conv onto GPU during Stage-3 decode!
+        if self.device.type == "cuda" and hasattr(video_vae, "decoder") and hasattr(video_vae, "post_quant_conv"):
+            video_vae.decoder.to(self.device)
+            video_vae.post_quant_conv.to(self.device)
+            if hasattr(video_vae, "encoder") and video_vae.encoder is not None:
+                video_vae.encoder.to("cpu")
+            if hasattr(video_vae, "quant_conv") and video_vae.quant_conv is not None:
+                video_vae.quant_conv.to("cpu")
+        else:
+            video_vae = video_vae.to(self.device)
+
+        # PROP-13 Part A Step 1: Batch spatial tiles cleanly (14 on 24GB divides 28; 5 on 16GB divides 15!)
+        tile_bsz = self.config.vae_tile_batch_size
+        if tile_bsz <= 0:
+            tile_bsz = 5 if self.config.vram_cap_mib < 19000 else 14
+        if tile_bsz > 1:
+            _patch_batched_tiled_video_vae(video_vae, tile_batch_size=tile_bsz)
+
         audio_vae = AutoencoderKLMiniMaxH3Audio.from_pretrained(
             str(a_dir), torch_dtype=torch.float32, local_files_only=True
         ).to(device=self.device, dtype=torch.float32)
@@ -1242,10 +1513,17 @@ class LifecyclePipeline:
                 from minimax_h3_foundry.models.text_encoder_adapter import Qwen3VLAdapterLoader
 
                 te_loader = Qwen3VLAdapterLoader()
+                # PROP-13 Fix 13-2: Decouple Stage-1 low_vram_mode from stage2_block_swap_blocks > 0!
+                # On 24 GB GPUs (vram_cap_mib >= 19000), Qwen3-VL-32B NVFP4 fits in 16.49 GiB without streaming (-4.1s!).
                 keep_emb_cpu = bool(
                     cfg_src.get("keep_embed_on_cpu")
                     or cfg_src.get("low_vram_mode")
+                    or self.config.vram_cap_mib < 19000
                     or self.config.stage2_block_swap_blocks > 0
+                )
+                stage1_low_vram = bool(
+                    cfg_src.get("low_vram_mode")
+                    or self.config.vram_cap_mib < 19000
                 )
                 prompt_embeds, text_tags = te_loader.load_model_and_encode(
                     prompt,
@@ -1257,7 +1535,7 @@ class LifecyclePipeline:
                     device=self.device,
                     torch_dtype=torch.bfloat16,
                     keep_embed_on_cpu=keep_emb_cpu,
-                    low_vram_mode=keep_emb_cpu,
+                    low_vram_mode=stage1_low_vram,
                 )
                 bundle = ConditioningBundle(
                     prompt_embeds=prompt_embeds,
@@ -1439,6 +1717,8 @@ class LifecyclePipeline:
 
             if sparse_cfg is not None and sparse_cfg.attention_backend in ("veda_modality_aware", "sageattn2"):
                 _install_veda_attention_processors(transformer, sparse_cfg, layout["token_tags"])
+            else:
+                _install_contiguous_fused_qkv_sdpa_processors(transformer)
 
             usp_world = int((dit_cfg or {}).get("usp_world_size", self.usp_world_size))
             if usp_world > 1 and self.usp_group is not None:
@@ -1532,10 +1812,14 @@ class LifecyclePipeline:
 
                             def _to_k_vid(hv: torch.Tensor) -> torch.Tensor:
                                 set_active_token_tags(vid_only_tags)
+                                if getattr(blk.attn, "fused_projections", False):
+                                    return blk.attn.to_qkv(hv).chunk(3, dim=-1)[1].contiguous()
                                 return blk.attn.to_k(hv)
 
                             def _to_v_vid(hv: torch.Tensor) -> torch.Tensor:
                                 set_active_token_tags(vid_only_tags)
+                                if getattr(blk.attn, "fused_projections", False):
+                                    return blk.attn.to_qkv(hv).chunk(3, dim=-1)[2].contiguous()
                                 return blk.attn.to_v(hv)
 
                             def _ta_block_fn(
@@ -1547,9 +1831,15 @@ class LifecyclePipeline:
                                     blk.norm1(h_ta_cur) * (1.0 + scale_msa.index_select(0, ta_adaln_idx))
                                     + shift_msa.index_select(0, ta_adaln_idx)
                                 )
-                                q_ta = blk.attn.norm_q(blk.attn.to_q(h_ta_norm).unflatten(-1, (-1, blk.attn.head_dim)))
-                                k_ta = blk.attn.norm_k(blk.attn.to_k(h_ta_norm).unflatten(-1, (-1, blk.attn.head_dim)))
-                                v_ta = blk.attn.to_v(h_ta_norm).unflatten(-1, (-1, blk.attn.head_dim))
+                                if getattr(blk.attn, "fused_projections", False):
+                                    q_raw, k_raw, v_raw = blk.attn.to_qkv(h_ta_norm).chunk(3, dim=-1)
+                                    q_ta = blk.attn.norm_q(q_raw.unflatten(-1, (-1, blk.attn.head_dim)))
+                                    k_ta = blk.attn.norm_k(k_raw.unflatten(-1, (-1, blk.attn.head_dim)))
+                                    v_ta = v_raw.contiguous().unflatten(-1, (-1, blk.attn.head_dim))
+                                else:
+                                    q_ta = blk.attn.norm_q(blk.attn.to_q(h_ta_norm).unflatten(-1, (-1, blk.attn.head_dim)))
+                                    k_ta = blk.attn.norm_k(blk.attn.to_k(h_ta_norm).unflatten(-1, (-1, blk.attn.head_dim)))
+                                    v_ta = blk.attn.to_v(h_ta_norm).unflatten(-1, (-1, blk.attn.head_dim))
                                 q_ta = _apply_rotary_emb(q_ta, *ta_rot)
                                 k_ta = _apply_rotary_emb(k_ta, *ta_rot)
 
@@ -1602,97 +1892,152 @@ class LifecyclePipeline:
                 v_fc = cache_mgr.forecast_hidden_states(self.device, torch.float32)[:, v_idx, : vid_rows.shape[-1]]
                 return v_fc, a_pred_step
 
+            # PROP-09 Mechanism A (Fix 9A-1): Hoist timestep-invariant `token_refiner(context_embedder(prompt_embeds))`
+            # once pre-loop (post-LoRA) and evict both modules to CPU (-1.49 GiB on INT8 / -0.77 GiB on W6A8).
+            orig_context_embedder = None
+            orig_token_refiner = None
+            wrapped_ffn_blocks: list[tuple[Any, Any]] = []
+
             with torch.no_grad():
-                for i in range(steps):
-                    t_v = float(vid_timesteps[i].item())
-                    t_a = float(aud_timesteps[i].item())
+                if (
+                    self.config.hoist_token_refiner
+                    and hasattr(transformer, "context_embedder")
+                    and hasattr(transformer, "token_refiner")
+                    and transformer.token_refiner is not None
+                    and not isinstance(transformer.token_refiner, nn.Identity)
+                ):
+                    from diffusers.models.modeling_utils import get_parameter_dtype
 
-                    action = cache_mgr.decide_step_action(i) if cache_mgr is not None else "full_compute"
-                    executed_action = "full_compute"
-                    if action == "full_skip" and prev_v_pred is not None and prev_a_pred is not None:
-                        executed_action = "full_skip"
-                        pred_fc = cache_mgr.forecast_hidden_states(self.device, torch.float32)
-                        v_pred = pred_fc[:, v_idx, : vid_rows.shape[-1]]
-                        a_pred = pred_fc[:, a_idx, : aud_rows.shape[-1]]
-                    elif (
-                        action == "audio_micro_pass"
-                        and micro_pass_capable
-                        and len(cached_h_vid_blocks) == len(blocks_list)
-                        and prev_v_pred is not None
-                    ):
-                        executed_action = "audio_micro_pass"
-                        row_t = torch.full((seq_len,), t_v, dtype=torch.float32, device=self.device)
-                        if num_cond_vid > 0:
-                            row_t[v_idx[:num_cond_vid]] = max(t_v, MINIMAX_H3_KEYFRAME_NOISE_AUG)
-                        row_t[a_idx[num_cond_aud:]] = t_a
-                        if num_cond_aud > 0:
-                            row_t[a_idx[:num_cond_aud]] = 1.0
-                        unique_t, t_idx = torch.unique(row_t, sorted=True, return_inverse=True)
-                        v_pred, a_pred = _run_audio_micro_pass_step(unique_t, t_idx)
-                        nfe_executed += 1
-                        prev_v_pred, prev_a_pred = v_pred, a_pred
-                    else:
-                        row_t = torch.full((seq_len,), t_v, dtype=torch.float32, device=self.device)
-                        if num_cond_vid > 0:
-                            row_t[v_idx[:num_cond_vid]] = max(t_v, MINIMAX_H3_KEYFRAME_NOISE_AUG)
-                        row_t[a_idx[num_cond_aud:]] = t_a
-                        if num_cond_aud > 0:
-                            row_t[a_idx[:num_cond_aud]] = 1.0
-                        unique_t, t_idx = torch.unique(row_t, sorted=True, return_inverse=True)
+                    orig_context_embedder = transformer.context_embedder
+                    orig_token_refiner = transformer.token_refiner
+                    ce_dt = get_parameter_dtype(orig_context_embedder)
+                    refined_text = orig_token_refiner(orig_context_embedder(prompt_embeds.to(dtype=ce_dt)))
+                    if self.device.type == "cuda":
+                        orig_context_embedder.to("cpu")
+                        orig_token_refiner.to("cpu")
+                    transformer.context_embedder = _HoistedTextEmbedBypass(refined_text)
+                    transformer.token_refiner = nn.Identity()
+                    if self.device.type == "cuda" and torch.cuda.is_available():
+                        torch.cuda.empty_cache()
 
-                        snap_handles: list[Any] = []
-                        if micro_pass_capable:
-                            cached_h_vid_blocks.clear()
-                            pin_host = self.device.type == "cuda" and torch.cuda.is_available()
+                # PROP-09 Mechanism B (Fix 9B-1): Wrap SwiGLU FFN with row-chunking preserving per-chunk token_tags
+                if (
+                    self.config.chunked_ffn_rows > 0
+                    and seq_len > self.config.chunked_ffn_rows
+                    and blocks_list is not None
+                ):
+                    for blk in blocks_list:
+                        ff_mod = getattr(blk, "ff", None)
+                        if ff_mod is not None and not isinstance(ff_mod, _RowChunkedFFNWrapper):
+                            wrapped_ffn_blocks.append((blk, ff_mod))
+                            blk.ff = _RowChunkedFFNWrapper(ff_mod, chunk_m=self.config.chunked_ffn_rows)
 
-                            def _make_vid_snap_hook(v_sel: torch.Tensor = v_idx, pin: bool = pin_host):
-                                def _hook(_mod: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
-                                    hs = args[0] if args else kwargs.get("hidden_states")
-                                    if isinstance(hs, torch.Tensor) and hs.shape[1] >= int(v_sel.max().item()) + 1:
-                                        hv = hs[:, v_sel, :].detach().to("cpu", dtype=torch.bfloat16)
-                                        if pin:
-                                            try:
-                                                hv = hv.pin_memory()
-                                            except Exception:
-                                                pass
-                                        cached_h_vid_blocks.append(hv)
-                                return _hook
+                try:
+                    for i in range(steps):
+                        t_v = float(vid_timesteps[i].item())
+                        t_a = float(aud_timesteps[i].item())
 
-                            for blk in blocks_list:
-                                snap_handles.append(blk.register_forward_pre_hook(_make_vid_snap_hook(), with_kwargs=True))
+                        action = cache_mgr.decide_step_action(i) if cache_mgr is not None else "full_compute"
+                        executed_action = "full_compute"
+                        if action == "full_skip" and prev_v_pred is not None and prev_a_pred is not None:
+                            executed_action = "full_skip"
+                            pred_fc = cache_mgr.forecast_hidden_states(self.device, torch.float32)
+                            v_pred = pred_fc[:, v_idx, : vid_rows.shape[-1]]
+                            a_pred = pred_fc[:, a_idx, : aud_rows.shape[-1]]
+                        elif (
+                            action == "audio_micro_pass"
+                            and micro_pass_capable
+                            and len(cached_h_vid_blocks) == len(blocks_list)
+                            and prev_v_pred is not None
+                        ):
+                            executed_action = "audio_micro_pass"
+                            row_t = torch.full((seq_len,), t_v, dtype=torch.float32, device=self.device)
+                            if num_cond_vid > 0:
+                                row_t[v_idx[:num_cond_vid]] = max(t_v, MINIMAX_H3_KEYFRAME_NOISE_AUG)
+                            row_t[a_idx[num_cond_aud:]] = t_a
+                            if num_cond_aud > 0:
+                                row_t[a_idx[:num_cond_aud]] = 1.0
+                            unique_t, t_idx = torch.unique(row_t, sorted=True, return_inverse=True)
+                            v_pred, a_pred = _run_audio_micro_pass_step(unique_t, t_idx)
+                            nfe_executed += 1
+                            prev_v_pred, prev_a_pred = v_pred, a_pred
+                        else:
+                            row_t = torch.full((seq_len,), t_v, dtype=torch.float32, device=self.device)
+                            if num_cond_vid > 0:
+                                row_t[v_idx[:num_cond_vid]] = max(t_v, MINIMAX_H3_KEYFRAME_NOISE_AUG)
+                            row_t[a_idx[num_cond_aud:]] = t_a
+                            if num_cond_aud > 0:
+                                row_t[a_idx[:num_cond_aud]] = 1.0
+                            unique_t, t_idx = torch.unique(row_t, sorted=True, return_inverse=True)
 
-                        try:
-                            v_pred, a_pred = transformer(
-                                hidden_states=vid_rows,
-                                audio_hidden_states=aud_rows,
-                                encoder_hidden_states=prompt_embeds,
-                                timestep=unique_t,
-                                timestep_indices=t_idx,
-                                token_tags=layout["token_tags"],
-                                position_ids=layout["position_ids"],
-                                video_indices=v_idx,
-                                audio_indices=a_idx,
-                                text_indices=t_idx_rows,
-                                return_dict=False,
-                            )
-                        finally:
-                            for h in snap_handles:
-                                h.remove()
-                        nfe_executed += 1  # Strictly 1 forward pass per step (NO CFG!)
-                        prev_v_pred, prev_a_pred = v_pred, a_pred
+                            snap_handles: list[Any] = []
+                            if micro_pass_capable:
+                                cached_h_vid_blocks.clear()
+                                pin_host = self.device.type == "cuda" and torch.cuda.is_available()
 
-                    if cache_mgr is not None:
-                        # Record packed velocity summary across [Text | Audio | Video] for step delta tracking
-                        d_max = max(v_pred.shape[-1], a_pred.shape[-1])
-                        state_step = torch.zeros((1, seq_len, d_max), dtype=torch.float32, device=self.device)
-                        state_step[:, v_idx, : v_pred.shape[-1]] = v_pred.float()
-                        state_step[:, a_idx, : a_pred.shape[-1]] = a_pred.float()
-                        cache_mgr.record_step_state(state_step, layout["token_tags"], action=executed_action)
+                                def _make_vid_snap_hook(v_sel: torch.Tensor = v_idx, pin: bool = pin_host):
+                                    def _hook(_mod: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+                                        hs = args[0] if args else kwargs.get("hidden_states")
+                                        if isinstance(hs, torch.Tensor) and hs.shape[1] >= int(v_sel.max().item()) + 1:
+                                            hv = hs[:, v_sel, :].detach().to("cpu", dtype=torch.bfloat16)
+                                            if pin:
+                                                try:
+                                                    hv = hv.pin_memory()
+                                                except Exception:
+                                                    pass
+                                            cached_h_vid_blocks.append(hv)
+                                    return _hook
 
-                    dt_v = float(vid_sigmas[i].item() - vid_sigmas[i + 1].item())
-                    dt_a = float(aud_sigmas[i].item() - aud_sigmas[i + 1].item())
-                    vid_rows[:, num_cond_vid:] = vid_rows[:, num_cond_vid:] + dt_v * v_pred[:, num_cond_vid:].float()
-                    aud_rows[:, num_cond_aud:] = aud_rows[:, num_cond_aud:] + dt_a * a_pred[:, num_cond_aud:].float()
+                                for blk in blocks_list:
+                                    snap_handles.append(blk.register_forward_pre_hook(_make_vid_snap_hook(), with_kwargs=True))
+
+                            try:
+                                v_pred, a_pred = transformer(
+                                    hidden_states=vid_rows,
+                                    audio_hidden_states=aud_rows,
+                                    encoder_hidden_states=prompt_embeds,
+                                    timestep=unique_t,
+                                    timestep_indices=t_idx,
+                                    token_tags=layout["token_tags"],
+                                    position_ids=layout["position_ids"],
+                                    video_indices=v_idx,
+                                    audio_indices=a_idx,
+                                    text_indices=t_idx_rows,
+                                    return_dict=False,
+                                )
+                            finally:
+                                for h in snap_handles:
+                                    h.remove()
+                            nfe_executed += 1  # Strictly 1 forward pass per step (NO CFG!)
+                            prev_v_pred, prev_a_pred = v_pred, a_pred
+
+                        if cache_mgr is not None:
+                            # Record packed velocity summary across [Text | Audio | Video] for step delta tracking
+                            d_max = max(v_pred.shape[-1], a_pred.shape[-1])
+                            state_step = torch.zeros((1, seq_len, d_max), dtype=torch.float32, device=self.device)
+                            state_step[:, v_idx, : v_pred.shape[-1]] = v_pred.float()
+                            state_step[:, a_idx, : a_pred.shape[-1]] = a_pred.float()
+                            cache_mgr.record_step_state(state_step, layout["token_tags"], action=executed_action)
+
+                        dt_v = float(vid_sigmas[i].item() - vid_sigmas[i + 1].item())
+                        dt_a = float(aud_sigmas[i].item() - aud_sigmas[i + 1].item())
+                        vid_rows[:, num_cond_vid:] = vid_rows[:, num_cond_vid:] + dt_v * v_pred[:, num_cond_vid:].float()
+                        a_v = a_pred[:, num_cond_aud:].float()
+                        # PROP-12 Fix 12-2: Signal-only Rectified-Flow audio anchor (scales x0_hat, zero white-noise injection!)
+                        if self.config.audio_velocity_gain_schedule and i < len(self.config.audio_velocity_gain_schedule):
+                            gamma_i = max(0.95, min(1.18, float(self.config.audio_velocity_gain_schedule[i])))
+                            if abs(gamma_i - 1.0) > 1e-6:
+                                sigma_a = float(aud_sigmas[i].item())
+                                x_t_a = aud_rows[:, num_cond_aud:]
+                                a_v = (gamma_i - 1.0) * x_t_a + (1.0 + (gamma_i - 1.0) * sigma_a) * a_v
+                        aud_rows[:, num_cond_aud:] = aud_rows[:, num_cond_aud:] + dt_a * a_v
+                finally:
+                    for blk, orig_ff in wrapped_ffn_blocks:
+                        blk.ff = orig_ff
+                    if orig_context_embedder is not None:
+                        transformer.context_embedder = orig_context_embedder
+                    if orig_token_refiner is not None:
+                        transformer.token_refiner = orig_token_refiner
 
             video_latents = _unpatchify_video_rows(
                 vid_rows[:, num_cond_vid:], num_vid_latents, latent_h, latent_w, channels=24, patch_size=patch_size

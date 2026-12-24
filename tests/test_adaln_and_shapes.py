@@ -380,5 +380,9 @@ def test_20_nfe_single_pass_no_cfg_contract() -> None:
 
     for yaml_path in sorted((PROJECT_ROOT / "configs" / "deploy").glob("*.yaml")):
         data = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
-        assert data["inference"]["num_inference_steps"] == 20
+        lora = (data.get("acceleration") or {}).get("lora_checkpoint")
+        if lora:
+            assert data["inference"]["num_inference_steps"] in (4, 8)
+        else:
+            assert data["inference"]["num_inference_steps"] == 20
         assert data["inference"]["guidance_distilled_no_cfg"] is True

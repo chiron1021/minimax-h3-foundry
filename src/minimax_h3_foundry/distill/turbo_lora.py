@@ -173,17 +173,51 @@ class TurboLoraLoader:
 
             if base.endswith(".attn.qkv_proj") and base not in named_modules:
                 attn_prefix = base[: -len(".qkv_proj")]
-                b_q, b_k, b_v = split_qkv_weight(
-                    b, qkv_layout=qkv_layout, num_heads=num_heads, head_dim=head_dim
-                )
-                for suffix, b_part in (("to_q", b_q), ("to_k", b_k), ("to_v", b_v)):
-                    target_key = f"{attn_prefix}.{suffix}"
-                    mod = named_modules.get(target_key)
-                    if mod is not None and self._apply_one_target(
-                        target_key,
-                        mod,
+                fused_qkv_key = f"{attn_prefix}.to_qkv"
+                fused_mod = named_modules.get(fused_qkv_key)
+
+                # Detect exact block-diagonal QKV LoRA (`B` has 3 diagonal blocks [d, r]; off-diagonals == 0)
+                is_block_diag = False
+                b_q_diag = b_k_diag = b_v_diag = None
+                a_q = a_k = a_v = None
+                if qkv_layout == "stacked" and (b.shape[0] % 3 == 0) and (rank % 3 == 0) and (b.shape[1] == rank):
+                    d_part = b.shape[0] // 3
+                    r_part = rank // 3
+                    off_max = max(
+                        float(b[0:d_part, r_part:].abs().max().item()),
+                        float(b[d_part : 2 * d_part, :r_part].abs().max().item()),
+                        float(b[d_part : 2 * d_part, 2 * r_part :].abs().max().item()),
+                        float(b[2 * d_part :, : 2 * r_part].abs().max().item()),
+                    )
+                    if off_max <= 1e-6:
+                        is_block_diag = True
+                        b_q_diag = b[0:d_part, 0:r_part].contiguous()
+                        b_k_diag = b[d_part : 2 * d_part, r_part : 2 * r_part].contiguous()
+                        b_v_diag = b[2 * d_part :, 2 * r_part :].contiguous()
+                        a_q = a[0:r_part].contiguous()
+                        a_k = a[r_part : 2 * r_part].contiguous()
+                        a_v = a[2 * r_part :].contiguous()
+
+                if fused_mod is not None:
+                    from minimax_h3_foundry.quant.ptq_engine import QuantizedLinear
+
+                    if (
+                        is_block_diag
+                        and not fuse_into_quantized
+                        and isinstance(fused_mod, QuantizedLinear)
+                        and hasattr(fused_mod, "add_block_diag_qkv_lora")
+                        and a.shape[1] == fused_mod.in_features
+                        and b.shape[0] == fused_mod.out_features
+                    ):
+                        assert b_q_diag is not None and b_k_diag is not None and b_v_diag is not None
+                        fused_mod.add_block_diag_qkv_lora(a, b_q_diag, b_k_diag, b_v_diag, eff_scale)
+                        self._quantized_lora_modules.append(fused_mod)
+                        merged_layers += 1
+                    elif self._apply_one_target(
+                        fused_qkv_key,
+                        fused_mod,
                         a,
-                        b_part,
+                        b,
                         eff_scale,
                         self._applied_deltas,
                         self._quantized_lora_modules,
@@ -191,6 +225,50 @@ class TurboLoraLoader:
                         fuse_compute_device=fuse_compute_device,
                     ):
                         merged_layers += 1
+                    continue
+
+                if is_block_diag:
+                    assert a_q is not None and a_k is not None and a_v is not None
+                    assert b_q_diag is not None and b_k_diag is not None and b_v_diag is not None
+                    # Exact unpack: (alpha/3) / (rank/3) == alpha / rank == eff_scale! Saves 0.94 GiB & 3x B FLOPs.
+                    for suffix, a_part, b_part in (
+                        ("to_q", a_q, b_q_diag),
+                        ("to_k", a_k, b_k_diag),
+                        ("to_v", a_v, b_v_diag),
+                    ):
+                        target_key = f"{attn_prefix}.{suffix}"
+                        mod = named_modules.get(target_key)
+                        if mod is not None and self._apply_one_target(
+                            target_key,
+                            mod,
+                            a_part,
+                            b_part,
+                            eff_scale,
+                            self._applied_deltas,
+                            self._quantized_lora_modules,
+                            fuse_into_quantized=fuse_into_quantized,
+                            fuse_compute_device=fuse_compute_device,
+                        ):
+                            merged_layers += 1
+                else:
+                    b_q, b_k, b_v = split_qkv_weight(
+                        b, qkv_layout=qkv_layout, num_heads=num_heads, head_dim=head_dim
+                    )
+                    for suffix, b_part in (("to_q", b_q), ("to_k", b_k), ("to_v", b_v)):
+                        target_key = f"{attn_prefix}.{suffix}"
+                        mod = named_modules.get(target_key)
+                        if mod is not None and self._apply_one_target(
+                            target_key,
+                            mod,
+                            a,
+                            b_part,
+                            eff_scale,
+                            self._applied_deltas,
+                            self._quantized_lora_modules,
+                            fuse_into_quantized=fuse_into_quantized,
+                            fuse_compute_device=fuse_compute_device,
+                        ):
+                            merged_layers += 1
                 continue
 
             if parts.get("is_comfy_fc1") and base.endswith(".ff.net.0.proj"):

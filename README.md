@@ -1,39 +1,37 @@
 # `minimax-h3-foundry`
 
-> **MiniMax-H3 Quantization (PTQ/QAT), Step Distillation, Multi-GPU USP Deployment & Reproducible Audio-Video Benchmarking**  
-> **Repository**: [`chiron1021/minimax-h3-foundry`](https://github.com/chiron1021/minimax-h3-foundry) | **Version**: `v0.3.3` | **Local Path**: `/home/chikaitian/project/minimax-h3-foundry`
+> **MiniMax-H3 Quantization (PTQ/QAT), Step Distillation, Multi-GPU USP/PP4 Deployment & Reproducible Audio-Video Benchmarking**  
+> **Repository**: [`chiron1021/minimax-h3-foundry`](https://github.com/chiron1021/minimax-h3-foundry) | **Version**: `v0.4.0` | **Local Path**: `/home/chikaitian/project/minimax-h3-foundry`
 
 `minimax-h3-foundry` is an end-to-end engineering, quantization, distillation, and benchmarking suite for **MiniMax-H3 (`33.1B` joint video-audio DiT + `Qwen3-VL-32B` + Visual/Audio VAEs)** targeting:
-- **24 GB Workstation / Consumer GPU (`RTX 4090`)**: AdaLN-pruned `20.1B` `INT8-ConvRot` / `FP8`, `SageAttention2`, `EasyCache` / `4–8 step Turbo` distillation.
-- **16 GB PC Simulated Budget (`pc_16gb_sim`)**: Contention-guarded memory capping (`free_mib >= 16384`, `<= 15,966 MiB`) with `W6A8` / `W4A8-ConvRot` / `QAT-LoRA (RV-LSQ-SVD)`, CPU-first `BlockSwap`, and Tiled VAE.
-- **5× RTX 4090 Heterogeneous Cluster (`multi_5x4090`)**: `GPU 0` Encoder/Dual-VAE + `GPU 1..4` zero-swap `1+4` PP4 (`pipeline_4gpu`, `m_batch=4`) or `1+4` FP8/BF16 Ulysses Sequence Parallelism (`pad_mask` + `all_gather` scales) and contention-aware 5-GPU `GPUPool` evaluation.
+- **24 GB Workstation / Consumer GPU (`RTX 4090`)**: AdaLN-pruned `20.1B` `INT8-ConvRot`, native fused `to_qkv` + block-diagonal Turbo-4/8 LoRA (`PROP-09/11`), zero-copy `SageAttention2`, and fixed `EasyCache`.
+- **16 GB & 12 GB Consumer PC Simulated Budgets (`pc_16gb_sim`, `pc_12gb_sim`)**: Strict contention-guarded memory capping (`<= 15.29 GiB` / `<= 11.29 GiB`) delivering **full `768×1344 124f` HD joint video+audio** via `INT8` / `W6A8 + AS-SVD-Turbo` (`PROP-12`) with `99.7%` async-hidden `BlockSwap` (`13.65 GiB` / `10.56 GiB` peak!).
+- **5× RTX 4090 Heterogeneous Cluster (`multi_5x4090`)**: `GPU 0` Encoder/Dual-VAE + `GPU 1..4` zero-swap `1+4` PP4 (`pipeline_4gpu`, `m_batch=4`) or `1+4` FP8/BF16 Ulysses Sequence Parallelism and 2-phase 5-GPU `GPUPool` paired evaluation.
 
 ---
 
-## 1. Key `v0.3.3` Engineering Highlights & Verified Stage-0 Real-Silicon Results
+## 1. Key `v0.4.0` Breakthroughs & Round-1 Full 8-Prompt Paired Results
 
-### Stage-0 Real-Silicon Gate (`5× RTX 4090`, `smoke_01`, `124 frames @ 24fps` Joint Video+Audio)
+### Full 8-Prompt Bilingual Paired Leaderboard (`prompts_smoke.json`, `768×1344`, `124f @ 24fps`, `11/11` Tier-1 Scorers)
 
-| Tier / Profile | Resolution / Steps | Peak VRAM | E2E Latency (`s/NFE`) | VBench-16 | PickScore | SigLIP | CLAP | Audio RMS |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| **Official Cloud Ref** (`MiniMax-H3` API) | `1344×768` / cloud | — | ~93s | `87.76` | `20.00` | `0.9911` | `0.1583` | `-17.05 dB` |
-| **5×4090 Zero-Swap `1+4 PP4 BF16 Teacher`** | `1344×768` / 20 | **`16.18 GiB/GPU`** | `549.9s` (`23.34`) | `86.54` | `20.23` | `0.9897` | `0.4106` | `-37.90 dB` |
-| **24 GB `INT8-ConvRot` (Baseline)** | `1344×768` / 20 | `18.04 GiB` | `415.7s` (`18.45`) | `86.63` | `20.10` | `0.9926` | `0.2914` | `-39.65 dB` |
-| **24 GB `INT8` + Fixed `EasyCache` + `SageAttn2`** | `1344×768` / 20 | `18.09 GiB` | `376.8s` (`16.35`) | `86.80` | `20.06` | `0.9918` | `0.2248` | `-40.43 dB` |
-| **24 GB `INT8` + Buffer-Resident Turbo 8-step + `SageAttn2`** | `1344×768` / 8 | `19.26 GiB` | `217.9s` (`21.35`*) | `86.92` | **`20.67`** | `0.9638` | **`0.4997`** | `-31.13 dB` |
-| **24 GB `INT8` + Buffer-Resident Turbo 4-step + `SageAttn2`** | `1344×768` / 4 | `19.26 GiB` | **`148.8s`** (`25.48`*) | **`87.82`** | `20.48` | `0.9935` | `0.3674` | **`-28.03 dB`** |
-| **16 GB-Sim `W6A8` (Baseline)** | `864×512` / 20 | **`13.55 GiB`** | `289.3s` (`10.41`) | `88.22` | `20.39` | `0.9918` | `0.4665` | `-43.80 dB` |
-| **16 GB-Sim `W6A8` + Buffer-Resident Turbo 8-step + `SageAttn2`** | `864×512` / 8 | **`13.72 GiB`** | `133.6s` (`12.17`) | `87.80` | `20.35` | `0.9874` | **`0.4882`** | `-35.48 dB` |
-| **16 GB-Sim `W6A8` + Buffer-Resident Turbo 4-step + `SageAttn2`** | `864×512` / 4 | **`13.72 GiB`** | **`90.3s`** (`14.21`*) | **`89.02`** | `20.42` | **`0.9959`** | `0.2758` | `-44.65 dB` |
+| Tier / Profile | Peak VRAM (Host RAM) | E2E Latency | VBench-16 (Qual) | PickScore | `RAFT E_warp` ↓ | CLAP ↑ | Audio RMS (SNR) | AV-Sync ↓ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **5×4090 `1+4 PP4 BF16` Gold Teacher (20-step)** | `16.24 GiB/GPU` (`~68 GiB`) | `240.5 s`* | `75.23` (`77.57`) | `20.12` | `0.00588` | `0.3474` | `-21.34 dB` (`23.45`) | `277.5 ms` |
+| **24 GB `INT8 Swap6` 20-step `EasyCache`** | `21.80 GiB` (`43.1 GiB`) | `360.7 s` | `75.32` (`77.67`) | `20.11` | **`0.00579`** | `0.3336` | `-21.72 dB` (`23.66`) | `338.8 ms` |
+| **24 GB `INT8 Swap9` + `Turbo-8` (Max-Quality)** | `21.75 GiB` (`45.0 GiB`) | `211.6 s` | `73.75` (`62.5%` win) | **`20.22`** (`75%` win) | `0.01092` | **`0.3635`** (`62.5%` win) | **`-18.78 dB`** (`100%` win) | `330.0 ms` |
+| **24 GB `INT8 Swap9` + `Turbo-4` (Fast)** | `21.75 GiB` (`45.0 GiB`) | `142.3 s` | `76.19` (`79.46`) | `19.86` | `0.01711` | `0.2818` | `-21.48 dB` (`25.15`) | `322.5 ms` |
+| **16 GB PC `INT8 Swap30` + `Turbo-4` (Full 768p HD)** | **`13.65 GiB`** (`54.4 GiB`) | **`139.1 s`** | `76.15` (`79.47`) | `19.86` | `0.01708` | `0.2818` | `-21.48 dB` (`25.15`) | `322.5 ms` |
+| **16 GB PC `W6A8 Swap26` + `AS-SVD-Turbo` + `Turbo-4`** | **`14.21 GiB`** (**`40.0 GiB`**) | `169.2 s` | **`77.23`** (**`80.37`**, `75%` win) | `19.89` | `0.01656` | `0.2942` | `-21.68 dB` (`24.39`) | **`247.5 ms`** (#1) |
+| **12 GB PC `INT8 Swap38` + `Turbo-4` (`smoke_01` gate)** | **`10.56 GiB`** (`54.5 GiB`) | **`144.0 s`** | `88.14` (`smoke_01`) | `20.29` | `0.00550` | `0.3386` | `-30.06 dB` | `170.0 ms` |
 
-*\*Includes one-time 21 GB / 16 GB DiT safetensors checkpoint load inside Stage-2 telemetry; amortized across batches.*
+*\*5×4090 PP4 Teacher amortizes `m_batch=4` across 4 DiT GPUs (`549.9 s` single cold). All 40/40 videos across the 5 eight-prompt runs achieved `0` audio collapse failures. Full breakdown & Amdahl's Law hardware profile in [docs/research/round1_silicon_benchmark_report.md](docs/research/round1_silicon_benchmark_report.md).*
 
-- **Key Stage-0 Empirical Findings**:
-  - **`INT8-ConvRot` beats `FP8-Scaled` on RTX 4090**: `18.45` vs `20.24 s/NFE` (+10% faster) and `VBench-16 86.63` vs `85.79` due to GeForce Ada halving FP8 FP32-acc throughput while keeping full `660.6 TOPS` INT8.
-  - **Quantization-Floor Law for Distillation LoRAs**: Naive ConvRot-basis fusion of low-magnitude (`~0.2%`) Turbo LoRAs into `INT8` weights (`0.5 LSB ≈ 0.39%`) destroys the distilled ODE delta (`cos = 0.006`); storing LoRAs in GPU/BlockSwap-resident BF16 buffers with in-place `addmm_` preserves exact BF16 LoRA quality while eliminating 350 per-step CPU→GPU PCIe stalls.
-  - **`SageAttention 1.0.6` & `EasyCache` Verified**: Zero-copy contiguous `[Text|Audio]` prefix slicing gives `1.73×` attention kernel speedup (`cos = 0.99991`); Fixed `EasyCache` (0th-order velocity hold + accumulated drift cap + final-2-step protection) achieves `PSNR 18.15 dB / SSIM 0.8749` vs `BF16` Teacher with zero clipping.
-  - **PCIe Falsifications**: `FlexAttention VEDA` (`19.70 s/NFE`, `21.22 GiB`) and `Dual-Spectrum Audio Micro-Pass` (`>600s` due to `13.3 GB/step` activation swap) are Pareto-dominated on PCIe-bound 24 GB GPUs at `5s` (`25k` tokens).
-  - **`11/11` Tier-1 Scorers & `98/98` Tests Passing**: Fixed `OWLv2` 16-token truncation (`missing_backbones: []`) and cross-resolution `512p`-vs-`768p` PSNR/SSIM evaluation.
+- **Key `v0.4.0` Round-1 Empirical Breakthroughs**:
+  - **Full `768×1344 124f` HD on Consumer `16 GB` & `12 GB` GPUs**: `PROP-09` (hoisted `token_refiner`, `8192`-row chunked SwiGLU FFN, fused `2*M_aud` Split-INT8 audio GEMM) + `PROP-11` (native fused `to_qkv` + exact `block_diag_3` QKV LoRA saving `0.940 GiB`) + leak-free module-ID `BlockSwapManager` + `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` run full 768p HD in **`13.65 GiB` (`139.1 s`)** on 16 GB PCs and **`10.56 GiB` (`144.0 s`, `99.7%` async PCIe hiding!)** on 12 GB PCs with bit-identical 8-bit quality vs. 24 GB RTX 4090.
+  - **`PROP-12 AS-SVD-Turbo` (`183.2 MiB`, disjoint `core_01..04` calibration)**: Zero-latency audio-subspace residual yields **#1 `VBench-16` (`77.23`, `+1.99` over BF16 Teacher)** and **#1 `AV-Sync` (`247.5 ms`, `-30 ms` tighter than BF16 Teacher; `190 → 30 ms` on held-out `smoke_01`)** on 16 GB `W6A8`.
+  - **Single-GPU `INT8` Parity & Superiority**: `24 GB INT8 20-step EasyCache` matches 5×4090 BF16 Teacher (`VBench 75.32 vs 75.23`, `PickScore 20.11 vs 20.12`, `E_warp 0.00579 vs 0.00588`), while `24 GB INT8 Turbo-8` beats the 5-GPU BF16 Teacher on `PickScore` (`75%` win), `CLAP` (`62.5%` win), `RMS` (`100%` win), and latency (`211.6 s vs 240.5 s`).
+  - **Empirical Falsifications Recorded**: `_Int8VAELinear` (`2.26×` slower & `35.75 dB` PSNR), naive `triton_w6a8 v1` (`0.64–0.92×` vs. cuBLAS at compute-bound `M=16384`), Turbo LoRA rank truncation (`r=128` full-rank dense), and `512p` `768p`-LoRA mismatch (`-45 dB` rescued to `-29.8 dB` at native `768p`).
+  - **`11/11` Tier-1 Scorers & `103/103` Tests Passing** (`15.49 s` on the live 5-GPU host inside `/home/chikaitian/envs/minimax-h3`).
 
 ### Architecture & Infrastructure Invariants
 
@@ -51,7 +49,7 @@
 - **Full ModelScope Weight Bootstrap & Verification**:
   - All 4 ModelScope tiers (`tier0_minimal`, `tier_a_ext`, `tier_b_teacher`, `tier_c_extensions`, **`216.694 GB`** total) prefetched and verified under `/home/chikaitian/` using 12-stream direct domestic HTTP Range chunking and zero-copy symlinks.
   - Full-model CPU key & 1-NFE verification across `bf16`, `int8_convrot`, `w6a8`, `fp8_scaled`, `ref2va`, `turbo_4step`/`8step`, and `Qwen3-VL-4B/8B`, plus **`11/11` Tier-1 visual & AV scorer backbones** verified.
-  - **`98/98` unit & contract tests passing** on the live 5-GPU host inside `/home/chikaitian/envs/minimax-h3` (`torch==2.9.1+cu130`, `diffusers==0.43.0`, `transformers==5.27.1`, `modelscope==1.40.3`, `torchao==0.14.1`, `sageattention==1.0.6`).
+  - **`103/103` unit & contract tests passing** on the live 5-GPU host inside `/home/chikaitian/envs/minimax-h3` (`torch==2.9.1+cu130`, `diffusers==0.43.0`, `transformers==5.27.1`, `modelscope==1.40.3`, `torchao==0.14.1`, `sageattention==1.0.6`).
 
 ---
 
@@ -65,18 +63,18 @@
 | **Conda Setup Script** | [scripts/setup_env.sh](scripts/setup_env.sh) | Creates `/home/chikaitian/envs/minimax-h3` (Python 3.11, `torchao==0.14.1` pin, `diffusers>=0.43.0`, `modelscope>=1.40`) |
 | **Weight Manifest & Downloader** | [configs/models_manifest.yaml](configs/models_manifest.yaml), [scripts/download_weights.py](scripts/download_weights.py) | Staged ModelScope manifest (`216.694 GB` across 4 tiers) & 12-stream direct domestic Range chunker |
 | **Dual-Compute Plan Schema** | [configs/dual_compute_plan.yaml](configs/dual_compute_plan.yaml) | Plan 1 (Local 5× RTX 4090) vs Plan 2 (Unconstrained H100 cluster) resource & scope schema |
-| **Deploy Configs** | [configs/deploy/rtx4090_24gb_int8.yaml](configs/deploy/rtx4090_24gb_int8.yaml), [pc_16gb_sim_w4a8.yaml](configs/deploy/pc_16gb_sim_w4a8.yaml), [multi_5x4090_pp4_bf16.yaml](configs/deploy/multi_5x4090_pp4_bf16.yaml), [multi_5x4090_usp_bf16.yaml](configs/deploy/multi_5x4090_usp_bf16.yaml) | Single-GPU 24 GB, simulated 16 GB, 5×4090 zero-swap PP4, and 5×4090 USP inference profiles |
-| **Eval Prompt Suites** | [configs/eval/prompts_smoke.json](configs/eval/prompts_smoke.json), [prompts_core_30.json](configs/eval/prompts_core_30.json), [prompts_ref2va_12.json](configs/eval/prompts_ref2va_12.json) | Bilingual T2VA / speech / foley / physics / multi-reference AV benchmark prompts |
+| **Deploy Configs** | [rtx4090_24gb_int8.yaml](configs/deploy/rtx4090_24gb_int8.yaml), [rtx4090_24gb_int8_turbo4.yaml](configs/deploy/rtx4090_24gb_int8_turbo4.yaml), [rtx4090_24gb_int8_turbo8.yaml](configs/deploy/rtx4090_24gb_int8_turbo8.yaml), [pc_16gb_sim_int8_768p_turbo4.yaml](configs/deploy/pc_16gb_sim_int8_768p_turbo4.yaml), [pc_16gb_sim_w6a8_assvd_768p_turbo4.yaml](configs/deploy/pc_16gb_sim_w6a8_assvd_768p_turbo4.yaml), [pc_12gb_sim_int8_768p_turbo4.yaml](configs/deploy/pc_12gb_sim_int8_768p_turbo4.yaml), [pc_16gb_sim_w4a8.yaml](configs/deploy/pc_16gb_sim_w4a8.yaml), [multi_5x4090_pp4_bf16.yaml](configs/deploy/multi_5x4090_pp4_bf16.yaml), [multi_5x4090_usp_bf16.yaml](configs/deploy/multi_5x4090_usp_bf16.yaml) | Verified 24 GB, 16 GB Full-768p, 12 GB Full-768p, 5×4090 PP4 & USP inference profiles |
+| **Calibration & Eval** | [scripts/calibrate_as_svd_turbo.py](scripts/calibrate_as_svd_turbo.py), [prompts_smoke.json](configs/eval/prompts_smoke.json), [prompts_core_30.json](configs/eval/prompts_core_30.json), [prompts_ref2va_12.json](configs/eval/prompts_ref2va_12.json) | Disjoint `PROP-12 AS-SVD-Turbo` calibrator & bilingual T2VA/Ref2VA benchmark suites |
 | **Execution Entrypoints** | [scripts/run_baseline.sh](scripts/run_baseline.sh), [scripts/run_benchmark.sh](scripts/run_benchmark.sh), [scripts/run_iterate_optimize.sh](scripts/run_iterate_optimize.sh) | 5× RTX 4090 baseline, full benchmark suite, and autonomous `iterate optimize` runners |
-| **Package & Changelog** | [pyproject.toml](pyproject.toml), [CHANGELOG.md](CHANGELOG.md) | Editable Python package (`pythonpath = ["src"]`) & versioned history (`v0.1.0` -> `v0.3.3`) |
+| **Package & Changelog** | [pyproject.toml](pyproject.toml), [CHANGELOG.md](CHANGELOG.md) | Editable Python package (`pythonpath = ["src"]`) & versioned history (`v0.1.0` -> `v0.4.0`) |
 
 ### `src/minimax_h3_foundry/` Package Modules
 
 | Subpackage | Modules | Purpose |
 |---|---|---|
 | **Utils** | [env_guard.py](src/minimax_h3_foundry/utils/env_guard.py), [telemetry.py](src/minimax_h3_foundry/utils/telemetry.py), [gpu_pool.py](src/minimax_h3_foundry/utils/gpu_pool.py) | `/home/chikaitian/` compliance guard, Stage 1/2/3 VRAM & RSS telemetry, contention-aware 5-GPU `GPUPool` |
-| **Models** | [downloader.py](src/minimax_h3_foundry/models/downloader.py), [checkpoint_io.py](src/minimax_h3_foundry/models/checkpoint_io.py), [adaln_pruner.py](src/minimax_h3_foundry/models/adaln_pruner.py), [text_encoder_adapter.py](src/minimax_h3_foundry/models/text_encoder_adapter.py), [lifecycle_pipeline.py](src/minimax_h3_foundry/models/lifecycle_pipeline.py) | Zero-copy ModelScope downloader, dual Comfy-Org/Diffusers I/O, AdaLN LUT pruning, Qwen3-VL `nvfp4_awq`/4B/8B adapter, Stage 1→2→3 lifecycle |
-| **Quant** | [convrot.py](src/minimax_h3_foundry/quant/convrot.py), [ptq_engine.py](src/minimax_h3_foundry/quant/ptq_engine.py), [qat_ste.py](src/minimax_h3_foundry/quant/qat_ste.py) | Kronecker $B_4^{\otimes k}$ ConvRot & FWHT-32 rotation, INT8/FP8/W6A8/W4A8/NF4 PTQ, frozen-base `RV-LSQ-SVD` QAT-LoRA |
+| **Models** | [downloader.py](src/minimax_h3_foundry/models/downloader.py), [checkpoint_io.py](src/minimax_h3_foundry/models/checkpoint_io.py), [adaln_pruner.py](src/minimax_h3_foundry/models/adaln_pruner.py), [text_encoder_adapter.py](src/minimax_h3_foundry/models/text_encoder_adapter.py), [lifecycle_pipeline.py](src/minimax_h3_foundry/models/lifecycle_pipeline.py), [context_ir.py](src/minimax_h3_foundry/models/context_ir.py) | Zero-copy downloader, native fused `to_qkv` I/O, AdaLN pruning, Qwen3-VL adapter, Stage 1→2→3 lifecycle, opt-in Track-B `H3-Context-IR` |
+| **Quant** | [convrot.py](src/minimax_h3_foundry/quant/convrot.py), [ptq_engine.py](src/minimax_h3_foundry/quant/ptq_engine.py), [qat_ste.py](src/minimax_h3_foundry/quant/qat_ste.py), [triton_w6a8.py](src/minimax_h3_foundry/quant/triton_w6a8.py) | Kronecker $B_4^{\otimes k}$ ConvRot, INT8/FP8/W6A8/W4A8/NF4 PTQ, Split-INT8 audio GEMM, `AS-SVD-Turbo`, opt-in Triton `W6A8`, QAT-LoRA |
 | **Distill** | [turbo_lora.py](src/minimax_h3_foundry/distill/turbo_lora.py), [ddmd_rcm_trainer.py](src/minimax_h3_foundry/distill/ddmd_rcm_trainer.py), [sparse_cache.py](src/minimax_h3_foundry/distill/sparse_cache.py) | `4/8-step` & `ref2v` Turbo LoRA loader, single-base toggled-LoRA D-DMD trainer, SageAttn2 + VEDA + EasyCache/MagCache guards |
 | **Deploy** | [single_gpu_runner.py](src/minimax_h3_foundry/deploy/single_gpu_runner.py), [multi_gpu_runner.py](src/minimax_h3_foundry/deploy/multi_gpu_runner.py) | 24 GB & 16 GB-sim (`free_mib>=16384`) runners with `BlockSwap`, `1+4` Ulysses SP + 5-GPU batch pool |
 | **Eval** | [visual_metrics.py](src/minimax_h3_foundry/eval/visual_metrics.py), [audio_av_metrics.py](src/minimax_h3_foundry/eval/audio_av_metrics.py), [stats_engine.py](src/minimax_h3_foundry/eval/stats_engine.py), [benchmark_suite.py](src/minimax_h3_foundry/eval/benchmark_suite.py), [iterate_optimize.py](src/minimax_h3_foundry/eval/iterate_optimize.py) | Tier-1 visual & AV-sync metrics, paired Bootstrap 95% CI & Wilcoxon stats, resumable 5-GPU `BenchmarkSuite`, `iterate optimize` controller |
@@ -92,10 +90,11 @@
 | **05** | [docs/05_videomodel_hexareel_transfer_analysis.md](docs/05_videomodel_hexareel_transfer_analysis.md) | Technique extraction from `videomodel` + `HexaReel` Hexagon NPU / Adreno Vulkan architecture compatibility analysis |
 | **06** | [docs/06_dual_compute_plan_4090_vs_h100.md](docs/06_dual_compute_plan_4090_vs_h100.md) | Quantitative Plan 1 (5× RTX 4090) vs Plan 2 (Unconstrained H100 cluster) VRAM, MFU, scaling & ROI projections |
 | **Survey** | [docs/research/online_survey_2026.md](docs/research/online_survey_2026.md) | 2025–2026 online survey of AV/video models, quantization/sparsity/distillation papers, open-source engines & benchmarks |
-| **Proposals** | [docs/research/subagent_a_proposals.md](docs/research/subagent_a_proposals.md) | Extra-high-reasoning `subagent A` structured innovation proposals across Quant, Distill, Attn & Deploy |
-| **Gatekeeper** | [docs/research/subagent_b_feasibility.md](docs/research/subagent_b_feasibility.md) | `subagent B` VRAM/FLOPs/risk feasibility verdicts (`GO` / `CONDITIONAL` / `NO-GO`) and minimal ablation specs |
+| **Proposals** | [docs/research/subagent_a_proposals.md](docs/research/subagent_a_proposals.md), [subagent_a_stage0_v2_proposals.md](docs/research/subagent_a_stage0_v2_proposals.md), [subagent_a_round2_proposals.md](docs/research/subagent_a_round2_proposals.md) | Extra-high-reasoning `subagent A` structured innovation proposals (`PROP-01..PROP-19`) |
+| **Gatekeeper** | [docs/research/subagent_b_feasibility.md](docs/research/subagent_b_feasibility.md), [subagent_b_stage0_v2_audit.md](docs/research/subagent_b_stage0_v2_audit.md) | `subagent B` VRAM/FLOPs/risk feasibility verdicts (`GO` / `CONDITIONAL` / `NO-GO`) and audit fixes |
+| **Round-1 Report** | [docs/research/round1_silicon_benchmark_report.md](docs/research/round1_silicon_benchmark_report.md) | Complete Round-1 8-prompt paired leaderboard, 12/16/24 GB Full-768p breakthroughs, Amdahl profile & falsifications |
 
-### Unit & Contract Test Suite (`98/98` Passing)
+### Unit & Contract Test Suite (`103/103` Passing)
 
 - [tests/test_env_and_paths.py](tests/test_env_and_paths.py) — `/home/chikaitian/` storage compliance, domestic mirror & `.gitignore` checks
 - [tests/test_adaln_and_shapes.py](tests/test_adaln_and_shapes.py) — AdaLN pruning, `adaln_t_table`, modality tags, `align_num_frames`, `audio_latent_num_frames`
@@ -112,7 +111,7 @@
 # 1. Load /home/chikaitian/ environment & domestic mirror settings
 source /home/chikaitian/project/minimax-h3-foundry/configs/env_setup.sh
 
-# 2. Run CPU/mock-GPU unit & contract test suite (98/98)
+# 2. Run CPU/mock-GPU unit & contract test suite (103/103)
 /home/chikaitian/envs/minimax-h3/bin/python -m pytest tests/ -v
 
 # 3. Run 5x RTX 4090 baseline & benchmark evaluation

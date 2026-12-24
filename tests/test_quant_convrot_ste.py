@@ -466,3 +466,104 @@ def test_convrot_basis_lora_fusion_int8_and_w6a8_exact() -> None:
     cos_w6 = F.cosine_similarity(y_w6_u.flatten(), y_w6_f.flatten(), dim=0).item()
     assert cos_w6 >= 0.998
 
+
+def test_prop11_block_diag_qkv_lora_exact_parity() -> None:
+    """PROP-11 Fix 11-3: `add_block_diag_qkv_lora` matches full block-diagonal (A, B) with zero wasted zero-blocks."""
+    import torch.nn.functional as F
+    from minimax_h3_foundry.distill.turbo_lora import TurboLoraLoader
+    from minimax_h3_foundry.quant.ptq_engine import QuantConfig, QuantizedLinear
+
+    torch.manual_seed(101)
+    in_f, d_part, r_part = 64, 48, 8
+    lin = nn.Linear(in_f, 3 * d_part, bias=False)
+    cfg = QuantConfig(mode="int8_convrot", rotation_block_size=32, convrot_kind="sylvester")
+    q_fused = QuantizedLinear.from_linear(lin, cfg)
+    q_full = QuantizedLinear.from_linear(lin, cfg)
+
+    a_cat = torch.randn(3 * r_part, in_f) * 0.08
+    b_q = torch.randn(d_part, r_part) * 0.08
+    b_k = torch.randn(d_part, r_part) * 0.08
+    b_v = torch.randn(d_part, r_part) * 0.08
+    b_full = torch.zeros(3 * d_part, 3 * r_part)
+    b_full[0:d_part, 0:r_part] = b_q
+    b_full[d_part : 2 * d_part, r_part : 2 * r_part] = b_k
+    b_full[2 * d_part :, 2 * r_part :] = b_v
+
+    class _Wrap(nn.Module):
+        def __init__(self, mod: nn.Module) -> None:
+            super().__init__()
+            self.transformer_blocks = nn.ModuleList([nn.Module()])
+            self.transformer_blocks[0].attn = nn.Module()
+            self.transformer_blocks[0].attn.to_qkv = mod
+
+    lora_sd = {
+        "diffusion_model.blocks.0.attn.qkv_proj.lora_A.weight": a_cat,
+        "diffusion_model.blocks.0.attn.qkv_proj.lora_B.weight": b_full,
+        "diffusion_model.blocks.0.attn.qkv_proj.alpha": torch.tensor(float(3 * r_part)),
+    }
+    w_fused = _Wrap(q_fused)
+    TurboLoraLoader(enforce_home_paths=False).merge_lora_weights(w_fused, lora_sd)
+    assert q_fused._lora_block_diag_3 is True
+    assert q_fused.lora_b_buf.shape == (3, d_part, r_part)
+
+    q_full.add_lora_adapter(a_cat, b_full, 1.0)
+    x = torch.randn(1, 16, in_f, dtype=torch.bfloat16)
+    y_fused = q_fused(x)
+    y_full = q_full(x)
+    assert torch.allclose(y_fused, y_full, atol=1e-2, rtol=1e-2)
+    assert F.cosine_similarity(y_fused.float().flatten(), y_full.float().flatten(), dim=0).item() >= 0.99995
+
+
+def test_prop10_w6a8_coalesced_repack_roundtrip_and_dequant_compat() -> None:
+    """PROP-10 Fix 10-1 & 10-3: Coalesced `[K/32, 24, N]` repack preserves exact bytes & dequantize_weight()."""
+    from minimax_h3_foundry.quant.ptq_engine import QuantConfig, QuantizedLinear, pack_w6a8_split_int8
+    from minimax_h3_foundry.quant.triton_w6a8 import repack_w6a8_group32_coalesced, unpack_w6a8_repacked_group32
+
+    torch.manual_seed(107)
+    n_out, k_in = 64, 128
+    q_signed = torch.randint(-32, 32, (n_out, k_in), dtype=torch.int16)
+    packed = pack_w6a8_split_int8(q_signed)
+    s_ch = torch.rand(n_out, 1, dtype=torch.float32) * 0.05 + 0.01
+    s_rel = (torch.rand(n_out, k_in // 32, dtype=torch.float32) * 2.0 + 0.875).to(torch.float8_e4m3fn)
+
+    packed_t, s_rel_t = repack_w6a8_group32_coalesced(packed, s_rel, k_in)
+    assert packed_t.shape == (k_in // 32, 24, n_out) and packed_t.numel() == packed.numel()
+    assert s_rel_t.shape == (k_in // 32, n_out)
+    assert torch.equal(unpack_w6a8_repacked_group32(packed_t, k_in), q_signed)
+
+    ql = QuantizedLinear(k_in, n_out, QuantConfig(mode="w6a8"), bias=False)
+    ql._comfy_raw_format = "w6a8_int8"
+    ql.qweight = packed.clone()
+    ql.w_scale = s_ch.clone()
+    ql.w_s_rel = s_rel.clone()
+    w_before = ql.dequantize_weight(torch.float32)
+    assert ql._ensure_w6a8_repacked() is True
+    w_after = ql.dequantize_weight(torch.float32)
+    assert torch.allclose(w_before, w_after, atol=1e-6)
+
+
+def test_prop12_as_svd_resilient_to_bf16_spikes_and_nan_inf() -> None:
+    """PROP-12: `build_as_svd_residual` normalizes large BF16 spikes & sanitizes NaN/Inf without SLASCL failure."""
+    from minimax_h3_foundry.quant.ptq_engine import build_as_svd_residual
+
+    torch.manual_seed(111)
+    w_bf16 = torch.randn(64, 128, dtype=torch.float32)
+    w_q = w_bf16 + torch.randn_like(w_bf16) * 0.05
+    x_aud = torch.randn(48, 128, dtype=torch.float32) * 1e5
+    x_aud[0, 0] = float("inf")
+    x_aud[1, 3] = float("nan")
+    u_a, v_a = build_as_svd_residual(
+        w_bf16,
+        w_q,
+        x_aud,
+        basis_rank=32,
+        residual_rank=8,
+        rotation_block_size=32,
+        convrot_kind="sylvester",
+    )
+    assert u_a.shape == (64, 8) and v_a.shape == (8, 128)
+    assert torch.isfinite(u_a).all() and torch.isfinite(v_a).all()
+
+
+
+

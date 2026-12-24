@@ -20,10 +20,12 @@ model:
 
 lifecycle:
   stage1_offload_text_encoder: true
-  stage2_block_swap_blocks: 24
+  stage2_block_swap_blocks: 6
   stage3_tiled_video_vae: true
   audio_vae_dtype: float32
   time_embed_dtype: float32
+  vae_tile_batch_size: 14
+  vae_int8_decoder: false
 
 inference:
   num_inference_steps: 20
@@ -39,5 +41,6 @@ inference:
 
 acceleration:
   attention_backend: sageattn2
-  cache_mode: none
+  cache_mode: easycache
   lora_checkpoint: null
+  keep_fused_qkv: true

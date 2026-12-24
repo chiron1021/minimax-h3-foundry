@@ -350,9 +350,17 @@ class SingleGPURunner:
             )
 
         pipe = self._build_m3_pipeline(output_dir=out_root)
+        ir_mode = str(self.profile.inference.get("context_ir_mode", "none"))
+        eff_prompt = prompt
+        if ir_mode != "none":
+            from minimax_h3_foundry.models.context_ir import H3ContextIRCompiler
+
+            ir_cache = self.profile.inference.get("context_ir_cache_path")
+            eff_prompt = H3ContextIRCompiler(mode=ir_mode, cache_path=ir_cache).compile(prompt, prompt_id=prompt_id)
+
         with tracker.track_stage(1):
             cond = pipe.encode_conditions(
-                prompt=prompt,
+                prompt=eff_prompt,
                 images=images,
                 ref_videos=ref_videos,
                 ref_audios=ref_audios,

@@ -1,0 +1,46 @@
+profile_name: rtx4090_24gb_int8_turbo4
+target_tier: "24 GB Consumer/Workstation (RTX 4090) — Fast 4-Step Champion"
+vram_cap_mib: 24000
+require_free_mib: 20480
+enforce_mem_fraction: false
+
+model:
+  variant: fl2va
+  dit_checkpoint: "models/Comfy-Org-MiniMax-H3/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors"
+  dit_format: comfy_pruned
+  quant_mode: int8_convrot
+  text_encoder_checkpoint: "models/Comfy-Org-MiniMax-H3/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+  text_encoder_config_dir: "models/MiniMax-H3/text_encoder"
+  tokenizer_dir: "models/MiniMax-H3/tokenizer"
+  processor_dir: "models/MiniMax-H3/processor"
+  video_vae_dir: "models/MiniMax-H3/vae"
+  audio_vae_dir: "models/MiniMax-H3/audio_vae"
+  scheduler_dir: "models/MiniMax-H3/scheduler"
+  audio_scheduler_dir: "models/MiniMax-H3/audio_scheduler"
+
+lifecycle:
+  stage1_offload_text_encoder: true
+  stage2_block_swap_blocks: 9
+  stage3_tiled_video_vae: true
+  audio_vae_dtype: float32
+  time_embed_dtype: float32
+  vae_tile_batch_size: 14
+  vae_int8_decoder: false
+
+inference:
+  num_inference_steps: 4
+  guidance_distilled_no_cfg: true
+  fps: 24
+  short_edge: 768
+  max_pixels: 1032192
+  canvas_multiple: 32
+  num_frames: 124
+  video_shift: 12.0
+  audio_shift: 3.0
+  audio_latents_per_second: 40
+
+acceleration:
+  attention_backend: sageattn2
+  cache_mode: none
+  lora_checkpoint: "models/Comfy-Org-MiniMax-H3/loras/minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors"
+  keep_fused_qkv: true

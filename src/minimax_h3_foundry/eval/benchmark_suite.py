@@ -158,6 +158,16 @@ def _execute_single_benchmark_item(
             dry_run=dry_run,
         )
         gen_res = gen_obj.to_dict()
+        # Lift simulated consumer-GPU VRAM cap strictly AFTER generation finishes (and telemetry is recorded)
+        # so the 11-backbone offline Tier-1 evaluator (~12 GiB) can score 12 GB / 10 GB tier runs cleanly.
+        if not dry_run:
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.set_per_process_memory_fraction(1.0, gpu_id)
+            except Exception:
+                pass
 
     if dry_run:
         frames, stereo = _synthetic_av_for_dry_run(seed=seed, num_frames=num_frames)
@@ -205,11 +215,166 @@ def _execute_single_benchmark_item(
 
 
 def _benchmark_shard_worker(gpu_id: int, shard: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Top-level picklable worker function for GPUPool.run_parallel_workers (spawn)."""
+    """Top-level picklable worker function for GPUPool.run_parallel_workers (spawn).
+
+    Two-phase per shard:
+      1. Generate ALL prompts in `shard` first while GPU has zero evaluator VRAM (prevents
+         16 GB / 12 GB simulated VRAM guard self-contention on prompt #2+).
+      2. Lift simulated mem_fraction cap, instantiate Tier-1 evaluators ONCE, and score all
+         generated media in `shard` back-to-back (saves ~25s/prompt backbone reload!).
+    """
+    import gc
+
     enforce_home_env()
-    out: list[dict[str, Any]] = []
+    if not shard:
+        return []
+    if len(shard) == 1:
+        return [_execute_single_benchmark_item(shard[0], gpu_id)]
+
+    # Phase 1: Generation only
+    staged: list[tuple[dict[str, Any], dict[str, Any], DeployProfileConfig]] = []
     for task in shard:
-        out.append(_execute_single_benchmark_item(task, gpu_id))
+        prompt_item = task["prompt_item"]
+        profile_path = Path(task["profile_path"])
+        run_dir = Path(task["run_dir"])
+        candidate_gpus = list(task["gpus"])
+        dry_run = bool(task["dry_run"])
+        skip_guards = bool(task["skip_guards"])
+
+        profile = DeployProfileConfig.from_yaml(profile_path)
+        profile.validate_invariants()
+        pid = str(prompt_item.get("id", "sample"))
+        prompt_text = str(prompt_item.get("prompt", ""))
+        seed = int(prompt_item.get("seed", 42))
+        num_frames = int(prompt_item.get("num_frames", profile.inference.get("num_frames", 124)))
+
+        is_multi_usp = (
+            bool(profile.topology.get("dit_usp_gpus"))
+            or bool(profile.topology.get("dit_pp_gpus"))
+            or profile.topology.get("parallel_mode") in ("ulysses_sequence_parallel", "pipeline_4gpu")
+        )
+        if is_multi_usp:
+            mrunner = MultiGPURunner(profile, gpu_pool=None)
+            gen_res = mrunner.run_heterogeneous_prompt(
+                prompt=prompt_text,
+                prompt_id=pid,
+                seed=seed,
+                num_frames=num_frames,
+                output_dir=run_dir / "media",
+                candidate_gpus=candidate_gpus,
+                dry_run=dry_run,
+                skip_guards=skip_guards or dry_run,
+            )
+            del mrunner
+        else:
+            srunner = SingleGPURunner(profile, device_index=gpu_id, gpu_pool=None)
+            gen_obj = srunner.run_prompt(
+                prompt=prompt_text,
+                prompt_id=pid,
+                seed=seed,
+                num_frames=num_frames,
+                output_dir=run_dir / "media",
+                skip_pool_lock=True,
+                skip_mem_guard=False,
+                dry_run=dry_run,
+            )
+            gen_res = gen_obj.to_dict()
+            del srunner, gen_obj
+        staged.append((task, gen_res, profile))
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    # Phase 2: Lift consumer VRAM cap and score all generated samples with 1 shared evaluator pair
+    first_task, _, first_profile = staged[0]
+    dry_run0 = bool(first_task["dry_run"])
+    enable_tier20 = bool(first_task["enable_tier2"])
+    use_heavy0 = bool(first_task["use_heavy_visual_backbones"])
+    if not dry_run0:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.set_per_process_memory_fraction(1.0, gpu_id)
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    vis_eval = VisualMetricsEvaluator(
+        VisualEvalConfig(
+            device="cpu" if dry_run0 else f"cuda:{gpu_id}",
+            use_heavy_backbones=(not dry_run0) and use_heavy0,
+            allow_proxy_fallback=dry_run0,
+            enable_tier2=enable_tier20,
+        )
+    )
+    aud_eval = AudioAVEvaluator(
+        AudioAVEvalConfig(
+            device="cpu",
+            fps=int(first_profile.inference.get("fps", 24)),
+            enable_tier2=enable_tier20,
+        )
+    )
+
+    out: list[dict[str, Any]] = []
+    for task, gen_res, profile in staged:
+        prompt_item = task["prompt_item"]
+        dry_run = bool(task["dry_run"])
+        ref_vid = task.get("teacher_video_path")
+        pid = str(prompt_item.get("id", "sample"))
+        prompt_text = str(prompt_item.get("prompt", ""))
+        seed = int(prompt_item.get("seed", 42))
+        num_frames = int(prompt_item.get("num_frames", profile.inference.get("num_frames", 124)))
+
+        if dry_run:
+            frames, stereo = _synthetic_av_for_dry_run(seed=seed, num_frames=num_frames)
+            vis_scores = vis_eval.evaluate_sample(frames=frames, prompt=prompt_text)
+            aud_scores = aud_eval.evaluate_sample(waveform=stereo, video_frames=frames, prompt=prompt_text)
+        else:
+            vpath = gen_res.get("muxed_mp4_path") or gen_res.get("video_path")
+            apath = gen_res.get("audio_path")
+            if vpath is None or not Path(vpath).exists():
+                raise FileNotFoundError(
+                    f"Benchmark real-mode expected generated video file at {vpath!r} for prompt_id={pid!r}."
+                )
+            if apath is None or not Path(apath).exists():
+                raise FileNotFoundError(
+                    f"Benchmark real-mode expected generated audio file at {apath!r} for prompt_id={pid!r}."
+                )
+            frames = read_video_frames_np(vpath)
+            vis_scores = vis_eval.evaluate_sample(
+                frames=frames,
+                prompt=prompt_text,
+                reference_video_path=ref_vid,
+            )
+            aud_scores = aud_eval.evaluate_sample(
+                audio_path=apath,
+                video_frames=frames,
+                prompt=prompt_text,
+            )
+        out.append(
+            {
+                "prompt_id": pid,
+                "seed": seed,
+                "task_type": prompt_item.get("task_type", "t2va"),
+                "category": prompt_item.get("category", "general"),
+                "language": prompt_item.get("language", "en"),
+                "prompt": prompt_text,
+                "gpu_id": gpu_id,
+                "video_path": gen_res.get("video_path"),
+                "audio_path": gen_res.get("audio_path"),
+                "muxed_mp4_path": gen_res.get("muxed_mp4_path"),
+                "telemetry": gen_res.get("telemetry", {}),
+                "visual": vis_scores,
+                "audio_av": aud_scores,
+                "status": gen_res.get("status", "ok"),
+            }
+        )
     return out
 
 
@@ -303,9 +468,24 @@ class BenchmarkSuite:
             )
             if is_pp4 and self._sample_executor is None:
                 # 1+4 zero-swap pipelined PP4 batching (up to 4 prompts in flight across GPU 1->2->3->4)
+                # Generate all PP4 microbatches FIRST while GPU 0 is completely free of evaluator weights;
+                # only instantiate VisualMetricsEvaluator/AudioAVEvaluator AFTER PP4 generation finishes!
                 mb_size = int(self.profile.topology.get("pipeline_microbatch_size", 4))
                 mrunner = MultiGPURunner(self.profile, gpu_pool=self.gpu_pool)
                 active_gpu = self.cfg.gpus[0] if self.cfg.gpus else 0
+                generated_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+                for b_start in range(0, len(pending), max(1, mb_size)):
+                    batch_items = pending[b_start : b_start + max(1, mb_size)]
+                    gen_batch = mrunner.run_pp4_batch_pipelined(
+                        batch_items,
+                        output_dir=self.run_dir / "media",
+                        candidate_gpus=self.cfg.gpus,
+                        microbatch_size=mb_size,
+                        dry_run=self.cfg.dry_run,
+                        skip_guards=self.cfg.skip_guards or self.cfg.dry_run,
+                    )
+                    generated_pairs.extend(zip(batch_items, gen_batch))
+
                 vis_eval = VisualMetricsEvaluator(
                     VisualEvalConfig(
                         device="cpu" if self.cfg.dry_run else f"cuda:{active_gpu}",
@@ -321,57 +501,47 @@ class BenchmarkSuite:
                         enable_tier2=self.cfg.enable_tier2,
                     )
                 )
-                for b_start in range(0, len(pending), max(1, mb_size)):
-                    batch_items = pending[b_start : b_start + max(1, mb_size)]
-                    gen_batch = mrunner.run_pp4_batch_pipelined(
-                        batch_items,
-                        output_dir=self.run_dir / "media",
-                        candidate_gpus=self.cfg.gpus,
-                        microbatch_size=mb_size,
-                        dry_run=self.cfg.dry_run,
-                        skip_guards=self.cfg.skip_guards or self.cfg.dry_run,
-                    )
-                    batch_records: list[dict[str, Any]] = []
-                    for item, gen_res in zip(batch_items, gen_batch):
-                        pid = str(item.get("id", "sample"))
-                        prompt_text = str(item.get("prompt", ""))
-                        seed = int(item.get("seed", 42))
-                        num_frames = int(item.get("num_frames", self.profile.inference.get("num_frames", 124)))
-                        ref_entry = teacher_by_id.get(pid, {})
-                        ref_vid = ref_entry.get("muxed_mp4_path") or ref_entry.get("video_path")
-                        if self.cfg.dry_run:
-                            frames, stereo = _synthetic_av_for_dry_run(seed=seed, num_frames=num_frames)
-                            vis_scores = vis_eval.evaluate_sample(frames=frames, prompt=prompt_text)
-                            aud_scores = aud_eval.evaluate_sample(waveform=stereo, video_frames=frames, prompt=prompt_text)
-                        else:
-                            vpath = gen_res.get("muxed_mp4_path") or gen_res.get("video_path")
-                            apath = gen_res.get("audio_path")
-                            if vpath is None or not Path(vpath).exists():
-                                raise FileNotFoundError(f"PP4 real-mode missing generated video {vpath!r} for {pid!r}")
-                            if apath is None or not Path(apath).exists():
-                                raise FileNotFoundError(f"PP4 real-mode missing generated audio {apath!r} for {pid!r}")
-                            frames = read_video_frames_np(vpath)
-                            vis_scores = vis_eval.evaluate_sample(frames=frames, prompt=prompt_text, reference_video_path=ref_vid)
-                            aud_scores = aud_eval.evaluate_sample(audio_path=apath, video_frames=frames, prompt=prompt_text)
-                        rec = {
-                            "prompt_id": pid,
-                            "seed": seed,
-                            "task_type": item.get("task_type", "t2va"),
-                            "category": item.get("category", "general"),
-                            "language": item.get("language", "en"),
-                            "prompt": prompt_text,
-                            "gpu_id": active_gpu,
-                            "video_path": gen_res.get("video_path"),
-                            "audio_path": gen_res.get("audio_path"),
-                            "muxed_mp4_path": gen_res.get("muxed_mp4_path"),
-                            "telemetry": gen_res.get("telemetry", {}),
-                            "visual": vis_scores,
-                            "audio_av": aud_scores,
-                            "status": gen_res.get("status", "ok"),
-                        }
-                        batch_records.append(rec)
-                        new_records.append(rec)
-                    _append_jsonl_atomic(self.samples_jsonl_path, batch_records)
+                batch_records: list[dict[str, Any]] = []
+                for item, gen_res in generated_pairs:
+                    pid = str(item.get("id", "sample"))
+                    prompt_text = str(item.get("prompt", ""))
+                    seed = int(item.get("seed", 42))
+                    num_frames = int(item.get("num_frames", self.profile.inference.get("num_frames", 124)))
+                    ref_entry = teacher_by_id.get(pid, {})
+                    ref_vid = ref_entry.get("muxed_mp4_path") or ref_entry.get("video_path")
+                    if self.cfg.dry_run:
+                        frames, stereo = _synthetic_av_for_dry_run(seed=seed, num_frames=num_frames)
+                        vis_scores = vis_eval.evaluate_sample(frames=frames, prompt=prompt_text)
+                        aud_scores = aud_eval.evaluate_sample(waveform=stereo, video_frames=frames, prompt=prompt_text)
+                    else:
+                        vpath = gen_res.get("muxed_mp4_path") or gen_res.get("video_path")
+                        apath = gen_res.get("audio_path")
+                        if vpath is None or not Path(vpath).exists():
+                            raise FileNotFoundError(f"PP4 real-mode missing generated video {vpath!r} for {pid!r}")
+                        if apath is None or not Path(apath).exists():
+                            raise FileNotFoundError(f"PP4 real-mode missing generated audio {apath!r} for {pid!r}")
+                        frames = read_video_frames_np(vpath)
+                        vis_scores = vis_eval.evaluate_sample(frames=frames, prompt=prompt_text, reference_video_path=ref_vid)
+                        aud_scores = aud_eval.evaluate_sample(audio_path=apath, video_frames=frames, prompt=prompt_text)
+                    rec = {
+                        "prompt_id": pid,
+                        "seed": seed,
+                        "task_type": item.get("task_type", "t2va"),
+                        "category": item.get("category", "general"),
+                        "language": item.get("language", "en"),
+                        "prompt": prompt_text,
+                        "gpu_id": active_gpu,
+                        "video_path": gen_res.get("video_path"),
+                        "audio_path": gen_res.get("audio_path"),
+                        "muxed_mp4_path": gen_res.get("muxed_mp4_path"),
+                        "telemetry": gen_res.get("telemetry", {}),
+                        "visual": vis_scores,
+                        "audio_av": aud_scores,
+                        "status": gen_res.get("status", "ok"),
+                    }
+                    batch_records.append(rec)
+                    new_records.append(rec)
+                _append_jsonl_atomic(self.samples_jsonl_path, batch_records)
             elif self.cfg.dry_run or is_multi_usp or self._sample_executor is not None:
                 active_gpu = self.cfg.gpus[0] if self.cfg.gpus else 0
                 for item in pending:

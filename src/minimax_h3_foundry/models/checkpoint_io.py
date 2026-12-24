@@ -656,6 +656,7 @@ def convert_minimax_h3_state_dict(
     dequantize: bool = False,
     reverse_convrot: bool = False,
     target_dtype: torch.dtype = torch.bfloat16,
+    keep_fused_qkv: bool = False,
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
     """Convert raw Comfy-Org or Diffusers MiniMax-H3 state dict to canonical Diffusers keys."""
     if qkv_layout not in ("stacked", "interleaved"):
@@ -731,8 +732,15 @@ def convert_minimax_h3_state_dict(
                 )
 
         if new_key.endswith(".attn.qkv_proj.weight"):
-            to_q, to_k, to_v = split_qkv_weight(val, qkv_layout=qkv_layout, num_heads=num_heads, head_dim=head_dim)
             base = new_key[: -len(".attn.qkv_proj.weight")]
+            if keep_fused_qkv and qkv_layout == "stacked" and base.startswith("transformer_blocks."):
+                # PROP-11 Fix 11-1: Keep 50 transformer_blocks QKV fused natively (`to_qkv`),
+                # eliminating 100 redundant ConvRot + INT8 quant passes/step while leaving token_refiner unfused.
+                converted[f"{base}.attn.to_qkv.weight"] = val
+                if new_key in remapped_meta:
+                    remapped_meta[f"{base}.attn.to_qkv.weight"] = remapped_meta.pop(new_key)
+                continue
+            to_q, to_k, to_v = split_qkv_weight(val, qkv_layout=qkv_layout, num_heads=num_heads, head_dim=head_dim)
             converted[f"{base}.attn.to_q.weight"] = to_q
             converted[f"{base}.attn.to_k.weight"] = to_k
             converted[f"{base}.attn.to_v.weight"] = to_v
@@ -829,6 +837,7 @@ class UnifiedCheckpointLoader:
         dequantize: bool = False,
         reverse_convrot: bool = False,
         device: str = "cpu",
+        keep_fused_qkv: bool = False,
     ) -> CheckpointBundle:
         p = self._validate_path(path)
         fmt = self.detect_checkpoint_format(p)
@@ -864,6 +873,7 @@ class UnifiedCheckpointLoader:
             comfy_quant_meta=cq_meta,
             dequantize=dequantize,
             reverse_convrot=reverse_convrot,
+            keep_fused_qkv=keep_fused_qkv,
         )
         cfg = dict(MINIMAX_H3_CONFIG)
         if info.get("norm_out_table") is not None:
@@ -1211,6 +1221,7 @@ class UnifiedCheckpointLoader:
         protect_audio_tokens: bool = True,
         group_size: int = 128,
         restore_protected_from_bf16: str | Path | None = None,
+        keep_fused_qkv: bool = False,
     ) -> tuple[nn.Module, CheckpointBundle]:
         """Instantiate `MiniMaxH3Transformer3DModel` from a `Comfy-Org` or Diffusers checkpoint."""
         from diffusers.models.transformers.transformer_minimax_h3 import MiniMaxH3Transformer3DModel
@@ -1232,10 +1243,42 @@ class UnifiedCheckpointLoader:
             allow_pruned_adaln=True,
             dequantize=False,
             device="cpu",
+            keep_fused_qkv=keep_fused_qkv,
         )
 
         with torch.device("meta"):
             model = MiniMaxH3Transformer3DModel(**model_cfg)
+
+        # PROP-11 Fix 11-1: Install native fused `attn.to_qkv` directly from state_dict & delete meta to_q/k/v
+        if keep_fused_qkv and hasattr(model, "transformer_blocks"):
+            for idx, blk in enumerate(model.transformer_blocks):
+                attn = getattr(blk, "attn", None)
+                w_key = f"transformer_blocks.{idx}.attn.to_qkv.weight"
+                b_key = f"transformer_blocks.{idx}.attn.to_qkv.bias"
+                if attn is None or w_key not in bundle.state_dict:
+                    continue
+                if w_key in bundle.comfy_quant_meta:
+                    qkv_mod: nn.Module = QuantizedLinear.from_comfy_quant(
+                        bundle.state_dict.pop(w_key),
+                        bundle.comfy_quant_meta[w_key],
+                        bias=bundle.state_dict.pop(b_key, None),
+                        name=f"transformer_blocks.{idx}.attn.to_qkv",
+                        group_size=group_size,
+                        protect_audio_tokens=protect_audio_tokens,
+                    )
+                else:
+                    w_t = bundle.state_dict.pop(w_key).to(dtype=torch_dtype, device="cpu")
+                    b_t = bundle.state_dict.pop(b_key, None)
+                    qkv_lin = nn.Linear(w_t.shape[1], w_t.shape[0], bias=(b_t is not None), device="meta")
+                    qkv_lin.weight = nn.Parameter(w_t, requires_grad=False)
+                    if b_t is not None:
+                        qkv_lin.bias = nn.Parameter(b_t.to(dtype=torch_dtype, device="cpu"), requires_grad=False)
+                    qkv_mod = qkv_lin
+                attn.to_qkv = qkv_mod
+                attn.fused_projections = True
+                for split_attr in ("to_q", "to_k", "to_v"):
+                    if hasattr(attn, split_attr):
+                        delattr(attn, split_attr)
 
         def _install_quant_modules(parent: nn.Module, prefix: str) -> None:
             for child_name, child in list(parent.named_children()):

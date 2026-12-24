@@ -785,6 +785,7 @@ class Qwen3VLAdapterLoader:
         low_vram_mode: bool = False,
         mc_ara_checkpoint: str | Path | None = None,
         mc_ara_int8_trunk: bool = False,
+        load_visual: bool = False,
     ) -> tuple[nn.Module, Any, Any]:
         from transformers import Qwen2TokenizerFast, Qwen3VLForConditionalGeneration, Qwen3VLProcessor
 
@@ -818,7 +819,7 @@ class Qwen3VLAdapterLoader:
                     config_path,
                     device=device,
                     torch_dtype=torch_dtype,
-                    load_visual=False,
+                    load_visual=bool(load_visual),
                 )
             else:
                 model = self.instantiate_comfy_qwen3vl_model(
@@ -879,9 +880,17 @@ class Qwen3VLAdapterLoader:
         if keyframes:
             # Fix 21-3: Lazy-load model.visual.* for MC-ARA-W4 when FL2VA/Ref2VA keyframes are provided!
             if getattr(model, "_mc_ara_w4_path", None) and not getattr(model, "_mc_ara_w4_has_visual", True):
+                import gc
+
+                w4_p = model._mc_ara_w4_path
+                w4_cfg = model._mc_ara_w4_config_path
+                del model
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
                 model, self.adapter = _load_mc_ara_w4_model_and_adapter(
-                    model._mc_ara_w4_path,
-                    model._mc_ara_w4_config_path,
+                    w4_p,
+                    w4_cfg,
                     device=device,
                     torch_dtype=torch_dtype,
                     load_visual=True,
@@ -1038,6 +1047,7 @@ class Qwen3VLAdapterLoader:
             low_vram_mode=low_vram_mode,
             mc_ara_checkpoint=mc_ara_checkpoint,
             mc_ara_int8_trunk=mc_ara_int8_trunk,
+            load_visual=bool(keyframes),
         )
         return self._encode_with_loaded(
             model,
@@ -1079,6 +1089,7 @@ class Qwen3VLAdapterLoader:
             low_vram_mode=low_vram_mode,
             mc_ara_checkpoint=mc_ara_checkpoint,
             mc_ara_int8_trunk=mc_ara_int8_trunk,
+            load_visual=bool(keyframes_list and any(bool(k) for k in keyframes_list)),
         )
         results: list[tuple[torch.Tensor, torch.Tensor]] = []
         try:

@@ -440,6 +440,7 @@ class QuantizedLinear(nn.Module):
         self.register_buffer("qweight", torch.empty(0, dtype=torch.uint8), persistent=True)
         self.register_buffer("w_scale", torch.empty(0, dtype=torch.float16), persistent=True)
         self.register_buffer("w_s_rel", torch.empty(0, dtype=torch.float16), persistent=True)
+        self.register_buffer("w4p2_shifts", torch.empty(0, dtype=torch.uint8), persistent=True)
         self.register_buffer("w_min", torch.empty(0, dtype=torch.float16), persistent=True)
         self.register_buffer("super_scale", torch.empty(0, dtype=torch.float32), persistent=True)
         self.register_buffer("input_scale", torch.empty(0, dtype=torch.float32), persistent=True)
@@ -452,6 +453,7 @@ class QuantizedLinear(nn.Module):
         self._lora_buf_scale: float = 0.0
         self._lora_block_diag_3: bool = False
         self._w6a8_repacked: bool = False
+        self._w4p2_group_size: int = 128
         self._lora_adapters: list[tuple[torch.Tensor, torch.Tensor, float]] = []
 
         if bias:
@@ -717,6 +719,17 @@ class QuantizedLinear(nn.Module):
                 scale_full = s_ch
             return q_signed * scale_full
 
+        if raw_fmt == "w4p2_int8":
+            from minimax_h3_foundry.quant.triton_w4p2 import triton_unpack_w4p2_to_int8
+
+            w_i8 = triton_unpack_w4p2_to_int8(
+                self.qweight, self.w4p2_shifts, group_size=int(getattr(self, "_w4p2_group_size", 128))
+            )
+            w = w_i8.to(dtype)
+            if self.w_scale.numel() > 0:
+                w = self._apply_scale_broadcast(w, self.w_scale, dtype)
+            return w
+
         if self.mode in ("int8_convrot", "fp8_scaled"):
             w = self.qweight.to(dtype)
             if self.w_scale.numel() > 0:
@@ -755,6 +768,51 @@ class QuantizedLinear(nn.Module):
             return (vals * s.unsqueeze(-1)).reshape(self.out_features, -1)[:, : self.in_features]
         raise RuntimeError(f"Unexpected mode {self.mode!r}")
 
+    @torch.no_grad()
+    def convert_to_w4p2_inplace(self, *, group_size: int = 128, mse_search: bool = True) -> None:
+        """PROP-31 (Fix 31-1): Convert an `int8_convrot` layer in-place to `w4p2_int8` (0.51 B/param)."""
+        if self.qweight.dtype != torch.int8 or self.in_features % group_size != 0:
+            return
+        from minimax_h3_foundry.quant.triton_w4p2 import pack_w4p2_int8
+
+        dev = self.qweight.device
+        out_f, in_f = int(self.out_features), int(self.in_features)
+        n_groups = in_f // group_size
+        q4_u8 = torch.empty((out_f, in_f // 2), dtype=torch.uint8, device=dev)
+        shifts_u8 = torch.empty((out_f, n_groups), dtype=torch.uint8, device=dev)
+        s_row = torch.empty((out_f,), dtype=torch.float32, device=dev)
+        is_row_scale = self.w_scale.numel() == out_f
+        is_scalar_scale = self.w_scale.numel() == 1
+        sc_f = self.w_scale.float()
+        step = 4096
+        for r0 in range(0, out_f, step):
+            r1 = min(out_f, r0 + step)
+            wf = self.qweight[r0:r1].float()
+            if is_row_scale:
+                wf.mul_(sc_f[r0:r1].view(-1, 1))
+            elif is_scalar_scale:
+                wf.mul_(sc_f.view(1, 1))
+            q_c, sh_c, s_c = pack_w4p2_int8(wf, group_size=group_size, mse_search=mse_search, row_chunk=step)
+            q4_u8[r0:r1] = q_c
+            shifts_u8[r0:r1] = sh_c
+            s_row[r0:r1] = s_c
+        self.qweight = q4_u8
+        self.w4p2_shifts = shifts_u8
+        self.w_scale = s_row
+        self._comfy_raw_format = "w4p2_int8"
+        self._w4p2_group_size = int(group_size)
+
+    def _get_int8_weight_view(self, device: torch.device) -> torch.Tensor:
+        if getattr(self, "_comfy_raw_format", None) == "w4p2_int8":
+            from minimax_h3_foundry.quant.triton_w4p2 import triton_unpack_w4p2_to_int8
+
+            return triton_unpack_w4p2_to_int8(
+                self.qweight.to(device=device, non_blocking=True) if self.qweight.device != device else self.qweight,
+                self.w4p2_shifts.to(device=device, non_blocking=True) if self.w4p2_shifts.device != device else self.w4p2_shifts,
+                group_size=int(getattr(self, "_w4p2_group_size", 128)),
+            )
+        return self.qweight
+
     def _cuda_int8_mm_2d(
         self,
         x_2d: torch.Tensor,
@@ -776,7 +834,7 @@ class QuantizedLinear(nn.Module):
             triton_int32_rescale_epilogue,
         )
 
-        w_t = self.qweight.t()
+        w_t = self._get_int8_weight_view(x_2d.device).t()
         chunk_m = 4096
 
         if _HAS_TRITON_EPILOGUE and x_2d.is_cuda:
@@ -852,10 +910,11 @@ class QuantizedLinear(nn.Module):
         in registers inside Triton (eliminating the full `387 MiB` `x_rot` buffer!), while the
         tiny `~414` audio rows are rotated once for exact Split-INT8 + `AS-SVD`.
         """
+        is_w4p2 = getattr(self, "_comfy_raw_format", None) == "w4p2_int8"
         if (
             not x_rot.is_cuda
             or getattr(self, "_comfy_raw_format", None) == "w6a8_int8"
-            or self.qweight.dtype != torch.int8
+            or (not is_w4p2 and self.qweight.dtype != torch.int8)
             or not hasattr(torch, "_int_mm")
             or x_rot.ndim < 2
             or (self.in_features % 8 != 0)
@@ -972,7 +1031,7 @@ class QuantizedLinear(nn.Module):
         compute_dtype = orig_dtype if orig_dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
         dev = q_mid.device
         out = torch.empty((m_orig, self.out_features), dtype=compute_dtype, device=dev)
-        w_t = self.qweight.t()
+        w_t = self._get_int8_weight_view(dev).t()
         ws_f = self.w_scale.to(device=dev, dtype=torch.float32)
         if ws_f.ndim == 2 and ws_f.shape[1] == 1:
             ws_f = ws_f.squeeze(-1)
@@ -1037,7 +1096,7 @@ class QuantizedLinear(nn.Module):
         if m_pad > m_cat:
             q_cat = F.pad(q_cat, (0, 0, 0, m_pad - m_cat))
 
-        acc_cat = torch._int_mm(q_cat, self.qweight.t())
+        acc_cat = torch._int_mm(q_cat, self._get_int8_weight_view(x_aud_2d.device).t())
         acc_hi = acc_cat[:m_orig].float()
         acc_lo = acc_cat[m_orig : 2 * m_orig].float()
 

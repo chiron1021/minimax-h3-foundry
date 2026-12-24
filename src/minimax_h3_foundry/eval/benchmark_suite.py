@@ -493,17 +493,28 @@ class BenchmarkSuite:
 
         if pending:
             parallel_mode = str(self.profile.topology.get("parallel_mode", ""))
-            is_pp4 = parallel_mode == "pipeline_4gpu" or bool(self.profile.topology.get("dit_pp_gpus"))
+            is_pp4_ring = parallel_mode == "pipeline_4gpu_ring"
+            is_pp4 = parallel_mode == "pipeline_4gpu" or (not is_pp4_ring and bool(self.profile.topology.get("dit_pp_gpus")))
             is_multi_usp = bool(self.profile.topology.get("dit_usp_gpus")) or (
                 parallel_mode == "ulysses_sequence_parallel"
             )
-            if (is_pp4 or (is_multi_usp and not self.cfg.dry_run)) and self._sample_executor is None:
-                # 1+4 zero-swap pipelined PP4 or persistent warm INT8 Ulysses SP + Tile-Parallel VAE batching!
+            if (is_pp4_ring or is_pp4 or (is_multi_usp and not self.cfg.dry_run)) and self._sample_executor is None:
+                # 1+4 zero-swap pipelined PP4 / PROP-29 PP4-INT8 Continuous Ring / INT8 Ulysses SP!
                 mb_size = int(self.profile.topology.get("pipeline_microbatch_size", 4))
                 mrunner = MultiGPURunner(self.profile, gpu_pool=self.gpu_pool)
                 active_gpu = self.cfg.gpus[0] if self.cfg.gpus else 0
                 generated_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
-                if is_pp4:
+                if is_pp4_ring:
+                    gen_batch = mrunner.run_pp4_int8_ring_batch(
+                        pending,
+                        output_dir=self.run_dir / "media",
+                        candidate_gpus=self.cfg.gpus,
+                        microbatch_size=mb_size,
+                        dry_run=self.cfg.dry_run,
+                        skip_guards=self.cfg.skip_guards or self.cfg.dry_run,
+                    )
+                    generated_pairs.extend(zip(pending, gen_batch))
+                elif is_pp4:
                     for b_start in range(0, len(pending), max(1, mb_size)):
                         batch_items = pending[b_start : b_start + max(1, mb_size)]
                         gen_batch = mrunner.run_pp4_batch_pipelined(

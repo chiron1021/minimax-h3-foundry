@@ -64,6 +64,7 @@ def _collect_quant_specs(model: nn.Module) -> dict[str, dict[str, Any]]:
                 "protect_audio_tokens": bool(cfg.protect_audio_tokens),
                 "use_triton_w6a8": bool(getattr(cfg, "use_triton_w6a8", False)),
                 "comfy_raw_format": getattr(mod, "_comfy_raw_format", None),
+                "w4p2_group_size": int(getattr(mod, "_w4p2_group_size", 128)),
                 "use_rotation": bool(getattr(mod, "_use_rotation", False)),
                 "lora_buf_scale": float(getattr(mod, "_lora_buf_scale", 0.0)),
                 "lora_block_diag_3": bool(getattr(mod, "_lora_block_diag_3", False)),
@@ -228,6 +229,16 @@ def export_ring_block_archive(
             assert len(blob) == rel_off
             fb.write(blob)
             file_off += rel_off
+            # Flush & drop page cache periodically to avoid Linux ZFS `zfs_dirty_data_max` throttling
+            if (idx + 1) % 4 == 0:
+                import os as _os
+
+                fb.flush()
+                try:
+                    _os.fdatasync(fb.fileno())
+                    _os.posix_fadvise(fb.fileno(), 0, file_off, _os.POSIX_FADV_DONTNEED)
+                except Exception:
+                    pass
             max_block_bytes = max(max_block_bytes, rel_off)
             block_records.append(
                 {

@@ -1,0 +1,28 @@
+{
+  "suite": "prompts_core_30",
+  "version": "1.0",
+  "fps": 24,
+  "default_num_frames": 124,
+  "default_short_edge": 768,
+  "prompts": [
+    {
+      "id": "core_01",
+      "task_type": "t2va",
+      "category": "t2va_cinematic",
+      "language": "en",
+      "seed": 1001,
+      "num_frames": 124,
+      "prompt": "Wide anamorphic shot of a vintage steam locomotive crossing a misty stone viaduct in the Scottish Highlands at dawn, rhythmic chugging steam pistons, whistle blast echoing across the valley, and birds scattering from pine trees."
+    },
+    {
+      "id": "core_02",
+      "task_type": "t2va",
+      "category": "t2va_cinematic",
+      "language": "en",
+      "seed": 1002,
+      "num_frames": 124,
+      "prompt": "Low-angle tracking shot following a samurai walking through a bamboo forest during light snowfall, crisp footsteps crunching snow, bamboo creaking in winter wind, and a steel katana softly sliding from its scabbard."
+    }
+  ],
+  "suite_name": "prompts_smoke_2"
+}

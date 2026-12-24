@@ -602,7 +602,8 @@ class Qwen3VLAdapterLoader:
         keep_embed_on_cpu: bool = False,
         low_vram_mode: bool = False,
     ) -> nn.Module:
-        """Instantiate `Qwen3VLForConditionalGeneration` from a Comfy-Org quantized `.safetensors`."""
+        """Instantiate `Qwen3VLForConditionalGeneration` via PROP-26C streaming `safe_open` (zero `raw_sd` spike)."""
+        import gc
         from transformers import Qwen3VLConfig, Qwen3VLForConditionalGeneration
 
         cfg_p = self._check_path(config_path)
@@ -613,100 +614,140 @@ class Qwen3VLAdapterLoader:
         if hidden_size == MINIMAX_H3_TEXT_DIM:
             validate_qwen3vl_layer_contract(num_layers, MINIMAX_H3_TEXT_ENCODER_LAYER)
 
-        artifact = self.load_comfy_text_encoder_weights(
-            checkpoint_path, cfg_file, dequantize=False, device="cpu"
+        ckpt = self._check_path(checkpoint_path)
+        hdr = read_safetensors_header(ckpt)
+        meta_suffixes = (
+            ".comfy_quant",
+            ".weight_scale",
+            ".weight_scale_2",
+            ".input_scale",
+            ".pre_quant_scale",
+            ".weight_s_channel",
+            ".weight_s_rel",
         )
-        assert artifact.state_dict is not None
-        cq_meta = artifact.comfy_quant_meta or {}
 
-        # Comfy-Org Qwen3-VL checkpoints are pruned to `layers.0..49` (50 layers) without `lm_head` or final `norm`.
-        # Truncate `qwen_cfg` before meta allocation to avoid 14+ GiB of phantom zero weights in layers 50..63.
-        layer_indices = [
-            int(m.group(1))
-            for k in artifact.state_dict
-            if (m := re.search(r"(?:^|\.)layers\.(\d+)\.", k)) is not None
-        ]
-        max_layer_idx = max(layer_indices) if layer_indices else (num_layers - 1)
-        pruned_layers = max_layer_idx + 1
-        is_comfy_pruned = False
-        if pruned_layers < num_layers and pruned_layers >= MINIMAX_H3_TEXT_ENCODER_LAYER:
-            if hasattr(qwen_cfg, "text_config") and hasattr(qwen_cfg.text_config, "num_hidden_layers"):
-                qwen_cfg.text_config.num_hidden_layers = pruned_layers
-            elif hasattr(qwen_cfg, "num_hidden_layers"):
-                qwen_cfg.num_hidden_layers = pruned_layers
-            is_comfy_pruned = True
+        # PROP-26C: Inspect keys & load ONLY small quant metadata tensors first (0 GiB weight RAM spike!)
+        with safe_open(str(ckpt), framework="pt", device="cpu") as sf:
+            all_keys = list(sf.keys())
+            meta_sd: dict[str, torch.Tensor] = {}
+            for k in all_keys:
+                if k.endswith(meta_suffixes):
+                    meta_sd[k] = sf.get_tensor(k)
+            cq_meta = parse_comfy_quant_metadata(header_meta=hdr, state_dict=meta_sd, state_dict_keys=all_keys)
+            del meta_sd
 
-        has_lm_head = any(k == "lm_head.weight" or k.endswith(".lm_head.weight") for k in artifact.state_dict)
-        has_final_norm = any(
-            k in ("norm.weight", "model.norm.weight", "language_model.norm.weight", "model.language_model.norm.weight")
-            or k.endswith("language_model.norm.weight")
-            for k in artifact.state_dict
-        )
-        if not has_lm_head and hasattr(qwen_cfg, "tie_word_embeddings"):
-            qwen_cfg.tie_word_embeddings = False
+            weight_keys = [k for k in all_keys if not k.endswith(meta_suffixes)]
+            layer_indices = [
+                int(m.group(1))
+                for k in weight_keys
+                if (m := re.search(r"(?:^|\.)layers\.(\d+)\.", k)) is not None
+            ]
+            max_layer_idx = max(layer_indices) if layer_indices else (num_layers - 1)
+            pruned_layers = max_layer_idx + 1
+            is_comfy_pruned = False
+            if pruned_layers < num_layers and pruned_layers >= MINIMAX_H3_TEXT_ENCODER_LAYER:
+                if hasattr(qwen_cfg, "text_config") and hasattr(qwen_cfg.text_config, "num_hidden_layers"):
+                    qwen_cfg.text_config.num_hidden_layers = pruned_layers
+                elif hasattr(qwen_cfg, "num_hidden_layers"):
+                    qwen_cfg.num_hidden_layers = pruned_layers
+                is_comfy_pruned = True
 
-        with torch.device("meta"):
-            model = Qwen3VLForConditionalGeneration(qwen_cfg)
-            if not has_lm_head and hasattr(model, "lm_head"):
-                model.lm_head = nn.Identity()
-            if not has_final_norm:
-                lang_mod = getattr(getattr(model, "model", None), "language_model", None)
-                if lang_mod is not None and hasattr(lang_mod, "norm"):
-                    lang_mod.norm = nn.Identity()
-
-        if is_comfy_pruned:
-            setattr(model, "_comfy_pruned_layers", True)
-
-        model_keys = set(model.state_dict().keys())
-        remapped_sd = {_remap_qwen3vl_key(k, model_keys): v for k, v in artifact.state_dict.items()}
-        remapped_meta = {_remap_qwen3vl_key(k, model_keys): v for k, v in cq_meta.items()}
-        offload_embed = bool(keep_embed_on_cpu or low_vram_mode)
-
-        def _install_quant(parent: nn.Module, prefix: str) -> None:
-            for child_name, child in list(parent.named_children()):
-                full_name = f"{prefix}.{child_name}" if prefix else child_name
-                w_key = f"{full_name}.weight"
-                b_key = f"{full_name}.bias"
-                if isinstance(child, nn.Embedding) and w_key in remapped_meta:
-                    emb_w = dequantize_comfy_tensor(
-                        remapped_sd.pop(w_key),
-                        remapped_meta[w_key],
-                        target_dtype=torch_dtype,
-                    )
-                    if offload_embed:
-                        setattr(parent, child_name, _CPUOffloadedEmbedding(emb_w, output_dtype=torch_dtype))
-                    else:
-                        child.weight = nn.Parameter(emb_w, requires_grad=False)
-                elif isinstance(child, nn.Embedding) and w_key in remapped_sd and offload_embed:
-                    emb_w = remapped_sd.pop(w_key).to(dtype=torch_dtype, device="cpu")
-                    setattr(parent, child_name, _CPUOffloadedEmbedding(emb_w, output_dtype=torch_dtype))
-                elif isinstance(child, nn.Linear) and w_key in remapped_meta:
-                    q_lin = QuantizedLinear.from_comfy_quant(
-                        remapped_sd.pop(w_key),
-                        remapped_meta[w_key],
-                        bias=remapped_sd.pop(b_key, None),
-                        name=full_name,
-                        protect_audio_tokens=False,
-                    )
-                    setattr(parent, child_name, q_lin)
-                else:
-                    _install_quant(child, full_name)
-
-        _install_quant(model, "")
-
-        for name, param in list(model.named_parameters()):
-            if param.device.type != "meta":
-                continue
-            tensor = (
-                remapped_sd.pop(name).to(dtype=torch_dtype, device="cpu")
-                if name in remapped_sd
-                else torch.zeros(param.shape, dtype=torch_dtype, device="cpu")
+            has_lm_head = any(k == "lm_head.weight" or k.endswith(".lm_head.weight") for k in weight_keys)
+            has_final_norm = any(
+                k in ("norm.weight", "model.norm.weight", "language_model.norm.weight", "model.language_model.norm.weight")
+                or k.endswith("language_model.norm.weight")
+                for k in weight_keys
             )
-            parts = name.split(".")
-            sub = model
-            for part in parts[:-1]:
-                sub = getattr(sub, part)
-            setattr(sub, parts[-1], nn.Parameter(tensor, requires_grad=False))
+            if not has_lm_head and hasattr(qwen_cfg, "tie_word_embeddings"):
+                qwen_cfg.tie_word_embeddings = False
+
+            with torch.device("meta"):
+                model = Qwen3VLForConditionalGeneration(qwen_cfg)
+                if not has_lm_head and hasattr(model, "lm_head"):
+                    model.lm_head = nn.Identity()
+                if not has_final_norm:
+                    lang_mod = getattr(getattr(model, "model", None), "language_model", None)
+                    if lang_mod is not None and hasattr(lang_mod, "norm"):
+                        lang_mod.norm = nn.Identity()
+
+            if is_comfy_pruned:
+                setattr(model, "_comfy_pruned_layers", True)
+
+            model_keys = set(model.state_dict().keys())
+            remapped_key_to_raw = {_remap_qwen3vl_key(k, model_keys): k for k in weight_keys}
+            remapped_meta = {_remap_qwen3vl_key(k, model_keys): v for k, v in cq_meta.items()}
+            offload_embed = bool(keep_embed_on_cpu or low_vram_mode)
+            exec_dev = torch.device(device)
+            lang_layers = getattr(getattr(getattr(model, "model", None), "language_model", None), "layers", None)
+            use_stream_gpu = bool(
+                low_vram_mode and exec_dev.type == "cuda" and lang_layers is not None and len(lang_layers) > 24
+            )
+            resident_count = 24
+
+            def _target_dev_for_prefix(full_name: str) -> torch.device:
+                if exec_dev.type != "cuda":
+                    return exec_dev
+                if not use_stream_gpu:
+                    return exec_dev
+                m = re.search(r"language_model\.layers\.(\d+)(?:\.|$)", full_name)
+                if m is not None and int(m.group(1)) >= resident_count:
+                    return torch.device("cpu")
+                return exec_dev
+
+            def _install_quant(parent: nn.Module, prefix: str) -> None:
+                for child_name, child in list(parent.named_children()):
+                    full_name = f"{prefix}.{child_name}" if prefix else child_name
+                    w_key = f"{full_name}.weight"
+                    b_key = f"{full_name}.bias"
+                    if isinstance(child, nn.Embedding) and w_key in remapped_meta:
+                        raw_w = sf.get_tensor(remapped_key_to_raw[w_key])
+                        emb_w = dequantize_comfy_tensor(
+                            raw_w,
+                            remapped_meta.pop(w_key),
+                            target_dtype=torch_dtype,
+                        )
+                        del raw_w
+                        if offload_embed:
+                            setattr(parent, child_name, _CPUOffloadedEmbedding(emb_w, output_dtype=torch_dtype))
+                        else:
+                            child.weight = nn.Parameter(emb_w.to(_target_dev_for_prefix(full_name)), requires_grad=False)
+                    elif isinstance(child, nn.Embedding) and w_key in remapped_key_to_raw and offload_embed:
+                        emb_w = sf.get_tensor(remapped_key_to_raw[w_key]).to(dtype=torch_dtype, device="cpu")
+                        setattr(parent, child_name, _CPUOffloadedEmbedding(emb_w, output_dtype=torch_dtype))
+                    elif isinstance(child, nn.Linear) and w_key in remapped_meta:
+                        raw_w = sf.get_tensor(remapped_key_to_raw[w_key])
+                        raw_b = sf.get_tensor(remapped_key_to_raw[b_key]) if b_key in remapped_key_to_raw else None
+                        q_lin = QuantizedLinear.from_comfy_quant(
+                            raw_w,
+                            remapped_meta.pop(w_key),
+                            bias=raw_b,
+                            name=full_name,
+                            protect_audio_tokens=False,
+                        )
+                        del raw_w, raw_b
+                        t_dev = _target_dev_for_prefix(full_name)
+                        if t_dev.type == "cuda":
+                            q_lin.to(device=t_dev)
+                        setattr(parent, child_name, q_lin)
+                    else:
+                        _install_quant(child, full_name)
+
+            _install_quant(model, "")
+
+            for name, param in list(model.named_parameters()):
+                if param.device.type != "meta":
+                    continue
+                t_dev = _target_dev_for_prefix(name)
+                tensor = (
+                    sf.get_tensor(remapped_key_to_raw[name]).to(dtype=torch_dtype, device=t_dev)
+                    if name in remapped_key_to_raw
+                    else torch.zeros(param.shape, dtype=torch_dtype, device=t_dev)
+                )
+                parts = name.split(".")
+                sub = model
+                for part in parts[:-1]:
+                    sub = getattr(sub, part)
+                setattr(sub, parts[-1], nn.Parameter(tensor, requires_grad=False))
 
         # Recompute all non-persistent rotary buffers (`inv_freq`, `original_inv_freq`) left on "meta"
         for mod in model.modules():
@@ -736,11 +777,7 @@ class Qwen3VLAdapterLoader:
             except Exception:
                 pass
 
-        exec_dev = torch.device(device)
-        lang_layers = getattr(getattr(getattr(model, "model", None), "language_model", None), "layers", None)
-        if low_vram_mode and exec_dev.type == "cuda" and lang_layers is not None and len(lang_layers) > 24:
-            # Keep layers 0..23 resident on GPU (~6.5 GiB) and stream layers 24..N-1 on demand (< 9 GiB peak).
-            resident_count = 24
+        if use_stream_gpu and lang_layers is not None:
             for name, child in model.named_children():
                 if name != "model":
                     child.to(device=exec_dev)
@@ -769,6 +806,13 @@ class Qwen3VLAdapterLoader:
             setattr(model, "_low_vram_streamed_layers", len(lang_layers) - resident_count)
         else:
             model.to(device=exec_dev)
+        gc.collect()
+        try:
+            import ctypes
+
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
         model.eval()
         return model
 

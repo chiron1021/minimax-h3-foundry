@@ -395,6 +395,8 @@ def build_sparge_kv_indices(
     ta_len: int,
     keep_ratio: float = 0.45,
     local_band_blocks: int = 4,
+    rows_per_frame: int = 0,
+    pin_temporal_neighbors: bool = False,
     block_m: int = 128,
     block_n: int = 64,
     sm_scale: float | None = None,
@@ -402,18 +404,15 @@ def build_sparge_kv_indices(
     cdf_min_ratio: float = 0.14,
     cdf_max_ratio: float = 0.55,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Compute `(kv_indices, kv_counts)` with hard-pinned `[Text|Audio]` + local band (and optional CDF top-P).
-
-    When `cdf_tau > 0`, computes `softmax(S_pool)` STRICTLY BEFORE pinning Zone B2 + local band (`Fix 20-8`),
-    returning ragged per-`(B, H, n_q_blk)` `kv_counts` clamped to `[min_keep, max_keep]`.
-    """
+    """Compute `(kv_indices, kv_counts)` with hard-pinned `[Text|Audio]` + local band (and optional `t ± 1` frame pin)."""
     b, h, n_vid, d = q_vid_hnd.shape
     kv_len = int(k_all_hnd.shape[2])
     n_q_blk = (n_vid + block_m - 1) // block_m
     n_k_blk = (kv_len + block_n - 1) // block_n
     n_ta_blk = (ta_len + block_n - 1) // block_n if ta_len > 0 else 0
 
-    min_pinned = min(n_k_blk, n_ta_blk + 2 * local_band_blocks + 3)
+    extra_temporal = 8 if (pin_temporal_neighbors and rows_per_frame > 0) else 0
+    min_pinned = min(n_k_blk, n_ta_blk + 2 * local_band_blocks + 3 + extra_temporal)
 
     if cdf_tau > 0.0:
         min_keep = max(min_pinned, min(n_k_blk, int(round(cdf_min_ratio * n_k_blk))))
@@ -454,9 +453,21 @@ def build_sparge_kv_indices(
     # Hard-pin self + local spatiotemporal band using true global offset `ta_len + m*block_m` (Fix 15-1)
     q_idx = torch.arange(n_q_blk, device=q_vid_hnd.device)
     k_idx = torch.arange(n_k_blk, device=q_vid_hnd.device)
-    k_lo = ((ta_len + q_idx * block_m) // block_n - local_band_blocks).clamp(min=0)
-    k_hi = ((ta_len + (q_idx + 1) * block_m + block_n - 1) // block_n + local_band_blocks).clamp(max=n_k_blk)
+    eff_local = min(local_band_blocks, 2) if (pin_temporal_neighbors and rows_per_frame > 0) else local_band_blocks
+    q_tok_lo = ta_len + q_idx * block_m
+    q_tok_hi = ta_len + (q_idx + 1) * block_m
+    k_lo = (q_tok_lo // block_n - eff_local).clamp(min=0)
+    k_hi = ((q_tok_hi + block_n - 1) // block_n + eff_local).clamp(max=n_k_blk)
     local_mask = (k_idx.unsqueeze(0) >= k_lo.unsqueeze(1)) & (k_idx.unsqueeze(0) < k_hi.unsqueeze(1))
+
+    # PROP-25A: Exact token-space `t ± 1` frame co-located block pinning (zero fractional-stride drift!)
+    if pin_temporal_neighbors and rows_per_frame > 0:
+        rpf = int(rows_per_frame)
+        for shift in (-rpf, rpf):
+            t_lo = ((q_tok_lo + shift) // block_n - 1).clamp(min=n_ta_blk, max=n_k_blk)
+            t_hi = (((q_tok_hi + shift) + block_n - 1) // block_n + 1).clamp(min=n_ta_blk, max=n_k_blk)
+            local_mask = local_mask | ((k_idx.unsqueeze(0) >= t_lo.unsqueeze(1)) & (k_idx.unsqueeze(0) < t_hi.unsqueeze(1)))
+
     scores.masked_fill_(local_mask.unsqueeze(0).unsqueeze(0), 1.0e4)
 
     # Sorted=True when cdf_tau > 0 so ragged prefix [0 : kv_counts[b,h,q]] contains pinned + top-P blocks!
@@ -477,11 +488,14 @@ def sparge_sage_attn_h3(
     ta_len: int,
     keep_ratio: float = 0.45,
     local_band_blocks: int = 4,
+    rows_per_frame: int = 0,
+    pin_temporal_neighbors: bool = False,
     sm_scale: float | None = None,
     smooth_k: bool = True,
     use_fp8_pv: bool = False,
     cdf_tau: float = 0.0,
     out_buf: torch.Tensor | None = None,
+    skip_zone_b1: bool = False,
 ) -> torch.Tensor:
     """Audio-exempt pure-Triton block-sparse `SageAttention` over HND `(B, H, S, D)`.
 
@@ -500,7 +514,7 @@ def sparge_sage_attn_h3(
     out = out_buf if out_buf is not None else q_hnd.new_empty(q_hnd.shape)
 
     # 1. Zone B1: Exact dense BF16 SDPA for [Text | Audio] queries BEFORE k -= km & V FP8 quant (Fix 15-2 / 20-7)
-    if ta_len > 0:
+    if ta_len > 0 and not skip_zone_b1:
         out[:, :, :ta_len] = F.scaled_dot_product_attention(
             q_hnd[:, :, :ta_len], k_hnd, v_hnd, is_causal=False
         )
@@ -514,13 +528,15 @@ def sparge_sage_attn_h3(
         km = k_work.mean(dim=2, keepdim=True)
         k_work = k_work - km if k_work.is_contiguous() is False else k_work.sub_(km)
 
-    # 2. Coarse 128x64 routing with hard-pinned TA keys + local band (Fix 15-1 / 20-8)
+    # 2. Coarse 128x64 routing with hard-pinned TA keys + local band (+ PROP-25A t±1 frame co-located pins)
     kv_indices, kv_counts = build_sparge_kv_indices(
         q_vid,
         k_work,
         ta_len=ta_len,
         keep_ratio=keep_ratio,
         local_band_blocks=local_band_blocks,
+        rows_per_frame=rows_per_frame,
+        pin_temporal_neighbors=pin_temporal_neighbors,
         sm_scale=sm_scale,
         cdf_tau=cdf_tau,
     )

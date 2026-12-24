@@ -497,25 +497,33 @@ class BenchmarkSuite:
             is_multi_usp = bool(self.profile.topology.get("dit_usp_gpus")) or (
                 parallel_mode == "ulysses_sequence_parallel"
             )
-            if is_pp4 and self._sample_executor is None:
-                # 1+4 zero-swap pipelined PP4 batching (up to 4 prompts in flight across GPU 1->2->3->4)
-                # Generate all PP4 microbatches FIRST while GPU 0 is completely free of evaluator weights;
-                # only instantiate VisualMetricsEvaluator/AudioAVEvaluator AFTER PP4 generation finishes!
+            if (is_pp4 or (is_multi_usp and not self.cfg.dry_run)) and self._sample_executor is None:
+                # 1+4 zero-swap pipelined PP4 or persistent warm INT8 Ulysses SP + Tile-Parallel VAE batching!
                 mb_size = int(self.profile.topology.get("pipeline_microbatch_size", 4))
                 mrunner = MultiGPURunner(self.profile, gpu_pool=self.gpu_pool)
                 active_gpu = self.cfg.gpus[0] if self.cfg.gpus else 0
                 generated_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
-                for b_start in range(0, len(pending), max(1, mb_size)):
-                    batch_items = pending[b_start : b_start + max(1, mb_size)]
-                    gen_batch = mrunner.run_pp4_batch_pipelined(
-                        batch_items,
+                if is_pp4:
+                    for b_start in range(0, len(pending), max(1, mb_size)):
+                        batch_items = pending[b_start : b_start + max(1, mb_size)]
+                        gen_batch = mrunner.run_pp4_batch_pipelined(
+                            batch_items,
+                            output_dir=self.run_dir / "media",
+                            candidate_gpus=self.cfg.gpus,
+                            microbatch_size=mb_size,
+                            dry_run=self.cfg.dry_run,
+                            skip_guards=self.cfg.skip_guards or self.cfg.dry_run,
+                        )
+                        generated_pairs.extend(zip(batch_items, gen_batch))
+                else:
+                    gen_batch = mrunner.run_ulysses_sp_batch(
+                        pending,
                         output_dir=self.run_dir / "media",
                         candidate_gpus=self.cfg.gpus,
-                        microbatch_size=mb_size,
                         dry_run=self.cfg.dry_run,
                         skip_guards=self.cfg.skip_guards or self.cfg.dry_run,
                     )
-                    generated_pairs.extend(zip(batch_items, gen_batch))
+                    generated_pairs.extend(zip(pending, gen_batch))
 
                 vis_eval = VisualMetricsEvaluator(
                     VisualEvalConfig(

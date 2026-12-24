@@ -338,6 +338,132 @@ if HAS_TRITON:
             g = tl.load(gate_base + cols, mask=mask, other=0.0).to(tl.float32)
             tl.store(Res_ptr + row * stride_rm + cols, r + g * b, mask=mask)
 
+    @triton.jit
+    def _qkv_qknorm_rope_hnd_kernel(
+        QKV_ptr,
+        NormQW_ptr,
+        NormKW_ptr,
+        Cos_ptr,
+        Sin_ptr,
+        Q_out_ptr,
+        K_out_ptr,
+        V_out_ptr,
+        stride_qkv_b,
+        stride_qkv_s,
+        stride_cos_s,
+        stride_sin_s,
+        stride_out_b,
+        stride_out_h,
+        stride_out_s,
+        S,
+        H,
+        eps,
+        HAS_ROPE: tl.constexpr,
+        HAS_NORM_Q: tl.constexpr,
+        HAS_NORM_K: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        HALF_ROT: tl.constexpr,
+        HALF_POW2: tl.constexpr,
+        PASS_POW2: tl.constexpr,
+        BLOCK_S: tl.constexpr,
+    ):
+        """PROP-27A: Single-pass fused QKV split + QK RMSNorm + 3D-RoPE + direct `(B, H, S, D)` HND write."""
+        pid_s = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        pid_b = tl.program_id(2)
+
+        s_base = pid_s * BLOCK_S
+        offs_s = s_base + tl.arange(0, BLOCK_S)
+        mask_s = offs_s < S
+
+        hd_total = H * HEAD_DIM
+        q_col_base = pid_h * HEAD_DIM
+        k_col_base = hd_total + q_col_base
+        v_col_base = 2 * hd_total + q_col_base
+
+        qkv_row_base = QKV_ptr + pid_b * stride_qkv_b + offs_s[:, None] * stride_qkv_s
+        out_row_base = pid_b * stride_out_b + pid_h * stride_out_h + offs_s[:, None] * stride_out_s
+
+        # 1. Direct coalesced V transpose copy: (B, S, 3*H*D) -> (B, H, S, D) (supports direct BF16->FP16 cast!)
+        offs_d = tl.arange(0, HEAD_DIM)
+        v_vals = tl.load(qkv_row_base + v_col_base + offs_d[None, :], mask=mask_s[:, None], other=0.0)
+        tl.store(V_out_ptr + out_row_base + offs_d[None, :], v_vals.to(V_out_ptr.dtype.element_ty), mask=mask_s[:, None])
+
+        if HAS_ROPE:
+            offs_h = tl.arange(0, HALF_POW2)
+            mask_h = offs_h < HALF_ROT
+            mask_sh = mask_s[:, None] & mask_h[None, :]
+            rot_end = 2 * HALF_ROT
+            pass_len = HEAD_DIM - rot_end
+            offs_p = tl.arange(0, PASS_POW2)
+            mask_p = offs_p < pass_len
+            mask_sp = mask_s[:, None] & mask_p[None, :]
+
+            c_lo = tl.load(Cos_ptr + offs_s[:, None] * stride_cos_s + offs_h[None, :], mask=mask_sh, other=1.0).to(tl.float32)
+            s_lo = tl.load(Sin_ptr + offs_s[:, None] * stride_sin_s + offs_h[None, :], mask=mask_sh, other=0.0).to(tl.float32)
+            c_hi = tl.load(Cos_ptr + offs_s[:, None] * stride_cos_s + (HALF_ROT + offs_h)[None, :], mask=mask_sh, other=1.0).to(tl.float32)
+            s_hi = tl.load(Sin_ptr + offs_s[:, None] * stride_sin_s + (HALF_ROT + offs_h)[None, :], mask=mask_sh, other=0.0).to(tl.float32)
+
+            # 2. Q: load 3 slices -> RMSNorm -> split-half RoPE -> HND store
+            q_lo = tl.load(qkv_row_base + q_col_base + offs_h[None, :], mask=mask_sh, other=0.0).to(tl.float32)
+            q_hi = tl.load(qkv_row_base + q_col_base + (HALF_ROT + offs_h)[None, :], mask=mask_sh, other=0.0).to(tl.float32)
+            q_ps = tl.load(qkv_row_base + q_col_base + (rot_end + offs_p)[None, :], mask=mask_sp, other=0.0).to(tl.float32)
+            q_ss = tl.sum(q_lo * q_lo, axis=1) + tl.sum(q_hi * q_hi, axis=1) + tl.sum(q_ps * q_ps, axis=1)
+            q_rstd = tl.rsqrt(q_ss / HEAD_DIM + eps)[:, None]
+            q_lo = q_lo * q_rstd
+            q_hi = q_hi * q_rstd
+            q_ps = q_ps * q_rstd
+            if HAS_NORM_Q:
+                wq_lo = tl.load(NormQW_ptr + offs_h, mask=mask_h, other=1.0).to(tl.float32)[None, :]
+                wq_hi = tl.load(NormQW_ptr + HALF_ROT + offs_h, mask=mask_h, other=1.0).to(tl.float32)[None, :]
+                wq_ps = tl.load(NormQW_ptr + rot_end + offs_p, mask=mask_p, other=1.0).to(tl.float32)[None, :]
+                q_lo = q_lo * wq_lo
+                q_hi = q_hi * wq_hi
+                q_ps = q_ps * wq_ps
+            qr_lo = q_lo * c_lo - q_hi * s_lo
+            qr_hi = q_hi * c_hi + q_lo * s_hi
+            tl.store(Q_out_ptr + out_row_base + offs_h[None, :], qr_lo, mask=mask_sh)
+            tl.store(Q_out_ptr + out_row_base + (HALF_ROT + offs_h)[None, :], qr_hi, mask=mask_sh)
+            if pass_len > 0:
+                tl.store(Q_out_ptr + out_row_base + (rot_end + offs_p)[None, :], q_ps, mask=mask_sp)
+
+            # 3. K: load 3 slices -> RMSNorm -> split-half RoPE -> HND store
+            k_lo = tl.load(qkv_row_base + k_col_base + offs_h[None, :], mask=mask_sh, other=0.0).to(tl.float32)
+            k_hi = tl.load(qkv_row_base + k_col_base + (HALF_ROT + offs_h)[None, :], mask=mask_sh, other=0.0).to(tl.float32)
+            k_ps = tl.load(qkv_row_base + k_col_base + (rot_end + offs_p)[None, :], mask=mask_sp, other=0.0).to(tl.float32)
+            k_ss = tl.sum(k_lo * k_lo, axis=1) + tl.sum(k_hi * k_hi, axis=1) + tl.sum(k_ps * k_ps, axis=1)
+            k_rstd = tl.rsqrt(k_ss / HEAD_DIM + eps)[:, None]
+            k_lo = k_lo * k_rstd
+            k_hi = k_hi * k_rstd
+            k_ps = k_ps * k_rstd
+            if HAS_NORM_K:
+                wk_lo = tl.load(NormKW_ptr + offs_h, mask=mask_h, other=1.0).to(tl.float32)[None, :]
+                wk_hi = tl.load(NormKW_ptr + HALF_ROT + offs_h, mask=mask_h, other=1.0).to(tl.float32)[None, :]
+                wk_ps = tl.load(NormKW_ptr + rot_end + offs_p, mask=mask_p, other=1.0).to(tl.float32)[None, :]
+                k_lo = k_lo * wk_lo
+                k_hi = k_hi * wk_hi
+                k_ps = k_ps * wk_ps
+            kr_lo = k_lo * c_lo - k_hi * s_lo
+            kr_hi = k_hi * c_hi + k_lo * s_hi
+            tl.store(K_out_ptr + out_row_base + offs_h[None, :], kr_lo, mask=mask_sh)
+            tl.store(K_out_ptr + out_row_base + (HALF_ROT + offs_h)[None, :], kr_hi, mask=mask_sh)
+            if pass_len > 0:
+                tl.store(K_out_ptr + out_row_base + (rot_end + offs_p)[None, :], k_ps, mask=mask_sp)
+        else:
+            q_v = tl.load(qkv_row_base + q_col_base + offs_d[None, :], mask=mask_s[:, None], other=0.0).to(tl.float32)
+            q_rstd = tl.rsqrt(tl.sum(q_v * q_v, axis=1) / HEAD_DIM + eps)[:, None]
+            q_v = q_v * q_rstd
+            if HAS_NORM_Q:
+                q_v = q_v * tl.load(NormQW_ptr + offs_d).to(tl.float32)[None, :]
+            tl.store(Q_out_ptr + out_row_base + offs_d[None, :], q_v, mask=mask_s[:, None])
+
+            k_v = tl.load(qkv_row_base + k_col_base + offs_d[None, :], mask=mask_s[:, None], other=0.0).to(tl.float32)
+            k_rstd = tl.rsqrt(tl.sum(k_v * k_v, axis=1) / HEAD_DIM + eps)[:, None]
+            k_v = k_v * k_rstd
+            if HAS_NORM_K:
+                k_v = k_v * tl.load(NormKW_ptr + offs_d).to(tl.float32)[None, :]
+            tl.store(K_out_ptr + out_row_base + offs_d[None, :], k_v, mask=mask_s[:, None])
+
 
 def triton_dynamic_row_quant_int8(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused per-row dynamic INT8 quantization with `M >= 24, M % 8 == 0` zero-padding for `torch._int_mm`."""
@@ -600,3 +726,92 @@ def triton_residual_gate_add_inplace(
         num_warps=4,
     )
     return res_2d.view(orig_shape)
+
+
+def triton_qkv_qknorm_rope_hnd_fwd(
+    qkv: torch.Tensor,
+    num_heads: int,
+    head_dim: int,
+    norm_q_weight: torch.Tensor | None = None,
+    norm_k_weight: torch.Tensor | None = None,
+    rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
+    eps: float = 1e-5,
+    v_out_dtype: torch.dtype | None = None,
+    out_tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """PROP-27A: Single-pass fused QKV split + QK RMSNorm + 3D-RoPE -> direct `(B, H, S, D)` HND."""
+    qkv_c = qkv.contiguous()
+    bsz, seq_len, inner_3x = int(qkv_c.shape[0]), int(qkv_c.shape[1]), int(qkv_c.shape[2])
+    if inner_3x != 3 * num_heads * head_dim:
+        raise ValueError(f"Expected qkv last dim {3 * num_heads * head_dim}, got {inner_3x}")
+    if head_dim not in (64, 128):
+        raise ValueError(f"triton_qkv_qknorm_rope_hnd_fwd expects head_dim in (64, 128), got {head_dim}")
+
+    if out_tensors is not None:
+        q_out, k_out, v_out = out_tensors
+    else:
+        q_out = torch.empty((bsz, num_heads, seq_len, head_dim), dtype=qkv_c.dtype, device=qkv_c.device)
+        k_out = torch.empty((bsz, num_heads, seq_len, head_dim), dtype=qkv_c.dtype, device=qkv_c.device)
+        v_dt = v_out_dtype if v_out_dtype is not None else qkv_c.dtype
+        v_out = torch.empty((bsz, num_heads, seq_len, head_dim), dtype=v_dt, device=qkv_c.device)
+
+    has_rope = rotary_emb is not None
+    if has_rope:
+        assert rotary_emb is not None
+        cos_t = rotary_emb[0].contiguous()
+        sin_t = rotary_emb[1].contiguous()
+        rot_dim = int(cos_t.shape[-1])
+        half_rot = rot_dim // 2
+        if rot_dim <= 0 or rot_dim > head_dim or rot_dim % 2 != 0:
+            raise ValueError(f"Invalid rotary_dim={rot_dim} for head_dim={head_dim}")
+        half_pow2 = 1 << (half_rot - 1).bit_length()
+        pass_len = head_dim - rot_dim
+        pass_pow2 = max(16, 1 << (pass_len - 1).bit_length()) if pass_len > 0 else 16
+        stride_cos_s = cos_t.stride(0)
+        stride_sin_s = sin_t.stride(0)
+    else:
+        cos_t = qkv_c
+        sin_t = qkv_c
+        half_rot = 16
+        half_pow2 = 16
+        pass_pow2 = 16
+        stride_cos_s = 0
+        stride_sin_s = 0
+
+    has_nq = norm_q_weight is not None
+    has_nk = norm_k_weight is not None
+    nq_ptr = norm_q_weight.contiguous() if has_nq else qkv_c
+    nk_ptr = norm_k_weight.contiguous() if has_nk else qkv_c
+
+    block_s = 8
+    grid = (triton.cdiv(seq_len, block_s), num_heads, bsz)
+    _qkv_qknorm_rope_hnd_kernel[grid](
+        qkv_c,
+        nq_ptr,
+        nk_ptr,
+        cos_t,
+        sin_t,
+        q_out,
+        k_out,
+        v_out,
+        qkv_c.stride(0),
+        qkv_c.stride(1),
+        stride_cos_s,
+        stride_sin_s,
+        q_out.stride(0),
+        q_out.stride(1),
+        q_out.stride(2),
+        seq_len,
+        num_heads,
+        float(eps),
+        HAS_ROPE=has_rope,
+        HAS_NORM_Q=has_nq,
+        HAS_NORM_K=has_nk,
+        HEAD_DIM=head_dim,
+        HALF_ROT=half_rot,
+        HALF_POW2=half_pow2,
+        PASS_POW2=pass_pow2,
+        BLOCK_S=block_s,
+        num_warps=4,
+    )
+    return q_out, k_out, v_out

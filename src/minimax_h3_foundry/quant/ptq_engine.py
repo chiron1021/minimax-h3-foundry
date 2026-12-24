@@ -994,11 +994,11 @@ class QuantizedLinear(nn.Module):
                 y_aud = (y_aud + F.linear(F.linear(x_aud_rot_bf16.to(compute_dtype), v), u)).to(compute_dtype)
             out[a0:a1] = y_aud
 
-        # 3. Buffer-resident Turbo LoRA via pre-rotated A_rot (L2-chunked 2048 rows for non-audio, exact BF16 for audio!)
+        # 3. Buffer-resident Turbo LoRA via pre-rotated A_rot (L2-chunked 4096 rows for non-audio, exact BF16 for audio!)
         if self.lora_a_buf.numel() > 0 and self.lora_b_buf.numel() > 0:
             la_rot = self._get_rotated_lora_a(compute_dtype, dev)
             lb_c = self.lora_b_buf.to(device=dev, dtype=compute_dtype)
-            chunk_lora = 2048
+            chunk_lora = 4096
             for s in range(0, m_orig, chunk_lora):
                 e = min(s + chunk_lora, m_orig)
                 x_deq = q_mid[s:e].to(compute_dtype) * s_mid[s:e, None].to(compute_dtype)

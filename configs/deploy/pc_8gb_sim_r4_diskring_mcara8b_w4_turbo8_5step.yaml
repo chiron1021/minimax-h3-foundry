@@ -1,0 +1,66 @@
+profile_name: pc_8gb_sim_r4_diskring_mcara8b_w4_turbo8_5step
+target_tier: 8 GB Consumer PC + 16-32 GB System RAM (<= 6.0 GiB VRAM, <= 16 GiB RAM,
+  768x1344 124f)
+vram_cap_mib: 7680
+require_free_mib: 8192
+enforce_mem_fraction: true
+mem_fraction_numerator_mib: 7680
+max_mem_fraction: 0.312
+model:
+  variant: fl2va
+  dit_checkpoint: models/Comfy-Org-MiniMax-H3/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors
+  as_svd_checkpoint: outputs/quantized/int8_as_svd_turbo_v2_r16.pt
+  dit_format: comfy_pruned
+  quant_mode: int8_convrot
+  text_encoder_checkpoint: outputs/quantized/mc_ara_8b_w4.safetensors
+  text_encoder_config_dir: models/Qwen3-VL-8B-Instruct
+  tokenizer_dir: models/MiniMax-H3/tokenizer
+  processor_dir: models/MiniMax-H3/processor
+  video_vae_dir: models/MiniMax-H3/vae
+  audio_vae_dir: models/MiniMax-H3/audio_vae
+  decoder_only_vae_checkpoint: outputs/quantized/video_vae_decoder_fp16.safetensors
+  scheduler_dir: models/MiniMax-H3/scheduler
+  audio_scheduler_dir: models/MiniMax-H3/audio_scheduler
+lifecycle:
+  stage1_offload_text_encoder: true
+  stage2_block_swap_blocks: 50
+  host_ram_mode: disk_ring_buffer
+  fused_adaln: true
+  stage3_tiled_video_vae: true
+  audio_vae_dtype: float32
+  time_embed_dtype: float32
+  chunked_ffn_rows: 4096
+  vae_tile_batch_size: 1
+  vae_int8_decoder: false
+  vae_fp16_accumulation: true
+  use_nvenc: true
+  ring_archive_manifest: outputs/quantized/minimax_h3_fl2va_int8_t8_assvd_v2_ring.manifest.json
+  streaming_uint8_video_vae: true
+inference:
+  num_inference_steps: 5
+  schedule_preset: turbo8_5step_tail
+  guidance_distilled_no_cfg: true
+  fps: 24
+  short_edge: 768
+  max_pixels: 1032192
+  canvas_multiple: 32
+  num_frames: 124
+  video_shift: 12.0
+  audio_shift: 3.0
+  audio_latents_per_second: 40
+acceleration:
+  attention_backend: sparge_sage
+  sparge_keep_ratio: 0.35
+  sparge_step0_keep_ratio: 0.65
+  sparge_local_band_blocks: 4
+  audio_velocity_gain_schedule:
+  - 1.0
+  - 1.0
+  - 1.0
+  - 1.02
+  - 1.05
+  cache_mode: none
+  lora_checkpoint: models/Comfy-Org-MiniMax-H3/loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors
+  keep_fused_qkv: true
+  fused_qkv_qknorm_rope: true
+  sparge_pin_temporal_neighbors: true

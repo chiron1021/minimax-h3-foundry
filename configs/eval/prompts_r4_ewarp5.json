@@ -1,0 +1,55 @@
+{
+  "suite": "prompts_core_30",
+  "version": "1.0",
+  "fps": 24,
+  "default_num_frames": 124,
+  "default_short_edge": 768,
+  "prompts": [
+    {
+      "id": "core_04",
+      "task_type": "t2va",
+      "category": "t2va_cinematic",
+      "language": "en",
+      "seed": 1004,
+      "num_frames": 124,
+      "prompt": "Inside a candlelit medieval observatory, brass astrolabe rings spin smoothly above parchment star maps while rain taps against stained glass windows and a pendulum clock ticks steadily."
+    },
+    {
+      "id": "core_20",
+      "task_type": "t2va",
+      "category": "physics_action",
+      "language": "en",
+      "seed": 1020,
+      "num_frames": 124,
+      "prompt": "High-speed camera pan tracking a rally car drifting around a wet gravel hairpin turn, mud and pebbles spraying against metal wheel arches, turbo blow-off flutter and gravel crunch."
+    },
+    {
+      "id": "core_23",
+      "task_type": "t2va",
+      "category": "physics_action",
+      "language": "en",
+      "seed": 1023,
+      "num_frames": 124,
+      "prompt": "Slow-motion macro view of a crimson water balloon bursting upon touching a needle tip, elastic membrane snapping back as a sphere of water splashes outward with a crisp pop and water splatter."
+    },
+    {
+      "id": "core_24",
+      "task_type": "t2va",
+      "category": "physics_action",
+      "language": "zh",
+      "seed": 1024,
+      "num_frames": 124,
+      "prompt": "冬日结冰湖面上，花样滑冰运动员起跳完成三周半旋转后稳稳落冰滑行，冰刀刮擦冰面发出清脆锐利的沙沙切冰声。"
+    },
+    {
+      "id": "core_29",
+      "task_type": "t2va",
+      "category": "bilingual_culture",
+      "language": "zh",
+      "seed": 1029,
+      "num_frames": 124,
+      "prompt": "非遗木偶戏舞台后台，老艺人手指灵巧牵动丝线，精致戏服木偶伴随京胡与板鼓节奏抬袖转身，锣鼓点精准卡在动作定格瞬间。"
+    }
+  ],
+  "suite_name": "prompts_r4_ewarp5"
+}

@@ -13,7 +13,9 @@ import contextlib
 import gc
 import json
 import multiprocessing as mp
+import resource
 import socket
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -1117,6 +1119,315 @@ def _pp4_rank_worker(
             dist.destroy_process_group()
 
 
+def _ulysses_sp_batch_rank_worker(
+    rank: int,
+    world_size: int,
+    master_port: int,
+    placement_dict: dict[str, Any],
+    profile_dict: dict[str, Any],
+    jobs: list[dict[str, Any]],
+    project_root: str,
+    output_dir: str,
+    result_queue: Any,
+) -> None:
+    """PROP-27B: Persistent warm multi-prompt INT8 Ulysses SP + SpargeSage + Multi-GPU Tile-Parallel VAE worker."""
+    from concurrent.futures import ThreadPoolExecutor
+    from minimax_h3_foundry.models.lifecycle_pipeline import (
+        _mux_av_mp4,
+        _write_audio_wav,
+        _write_video_mp4,
+        decode_video_distributed_uint8,
+        release_stage_memory,
+    )
+
+    enforce_home_env(project_root=project_root)
+    dit_gpus: list[int] = list(placement_dict["dit_gpus"])
+    enc_gpu: int = int(placement_dict["encoder_vae_gpu"])
+    local_gpu = dit_gpus[rank]
+
+    use_cuda = bool(torch is not None and torch.cuda.is_available())
+    if use_cuda:
+        torch.cuda.set_device(local_gpu)
+
+    backend = "nccl" if use_cuda else "gloo"
+    dist.init_process_group(
+        backend=backend,
+        init_method=f"tcp://127.0.0.1:{master_port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        cfg = DeployProfileConfig(**profile_dict)
+        out_root = Path(output_dir)
+        out_root.mkdir(parents=True, exist_ok=True)
+        all_devs = sorted(set([enc_gpu] + dit_gpus))
+        n_jobs = len(jobs)
+
+        # ---- Stage 1: Warm-batched encoding on enc_gpu (Rank 0 only) ----
+        s1_times: list[float] = [0.0] * n_jobs
+        s1_peaks: list[float] = [0.0] * n_jobs
+        cond_payloads: list[Any] = [None] * n_jobs
+        if rank == 0:
+            enc_dev = f"cuda:{enc_gpu}" if use_cuda else "cpu"
+            pipe_enc = LifecyclePipeline.from_profile_dict(
+                profile_dict,
+                project_root=project_root,
+                device=enc_dev,
+                allow_synthetic_fallback=False,
+                output_dir=out_root,
+            )
+            if use_cuda:
+                torch.cuda.reset_peak_memory_stats(enc_gpu)
+                torch.cuda.synchronize(enc_gpu)
+            t0 = time.perf_counter()
+            conds = pipe_enc.encode_conditions_batch(
+                [j["prompt"] for j in jobs],
+                backend_cfg=cfg.model,
+            )
+            if use_cuda:
+                torch.cuda.synchronize(enc_gpu)
+                s1_peak_all = torch.cuda.max_memory_allocated(enc_gpu) / (1024.0 * 1024.0)
+            else:
+                s1_peak_all = 0.0
+            s1_total = time.perf_counter() - t0
+            for idx, cond in enumerate(conds):
+                s1_peaks[idx] = s1_peak_all
+                s1_times[idx] = s1_total / max(1, n_jobs)
+                cond_payloads[idx] = {
+                    "prompt_embeds": cond.prompt_embeds.cpu(),
+                    "text_token_tags": cond.text_token_tags.cpu(),
+                    "condition_latents": [t.cpu() for t in cond.condition_latents],
+                    "audio_condition_latents": [t.cpu() for t in cond.audio_condition_latents],
+                    "metadata": cond.metadata,
+                }
+            del pipe_enc, conds
+            gc.collect()
+            if use_cuda:
+                torch.cuda.empty_cache()
+
+        dist.broadcast_object_list(cond_payloads, src=0)
+
+        # ---- Stage 2: Persistent warm Ulysses SP + SpargeSage across all `world_size` DiT GPUs ----
+        dit_dev = f"cuda:{local_gpu}" if use_cuda else "cpu"
+        pipe_dit = LifecyclePipeline.from_profile_dict(
+            profile_dict,
+            project_root=project_root,
+            device=dit_dev,
+            allow_synthetic_fallback=False,
+            usp_group=dist.group.WORLD,
+            usp_rank=rank,
+            usp_world_size=world_size,
+            use_fp8_all_to_all=bool(placement_dict["use_fp8_all_to_all"]),
+            output_dir=out_root,
+        )
+        q_mode = str(cfg.model.get("quant_mode", "pruned_bf16"))
+        cfg_swap = int(cfg.lifecycle.get("stage2_block_swap_blocks", 0))
+        eff_swap = max(cfg_swap, 26) if q_mode in ("bf16", "pruned_bf16") else cfg_swap
+        pipe_dit.config.stage2_block_swap_blocks = eff_swap
+
+        s2_times: list[float] = [0.0] * n_jobs
+        s2_peaks: list[float] = [0.0] * n_jobs
+        latents_list: list[Any] = []
+        for idx, job in enumerate(jobs):
+            c_obj = cond_payloads[idx]
+            cond_bundle = ConditioningBundle(
+                prompt_embeds=c_obj["prompt_embeds"],
+                text_token_tags=c_obj["text_token_tags"],
+                condition_latents=c_obj["condition_latents"],
+                audio_condition_latents=c_obj["audio_condition_latents"],
+                metadata=c_obj["metadata"],
+            )
+            gen = torch.Generator(device="cpu").manual_seed(int(job["seed"]))
+            dist.barrier()
+            if use_cuda:
+                torch.cuda.reset_peak_memory_stats(local_gpu)
+                torch.cuda.synchronize(local_gpu)
+            t0 = time.perf_counter()
+            lat = pipe_dit.denoise_latents(
+                cond_bundle,
+                num_frames=int(job["aligned_num_frames"]),
+                height=int(job["height"]),
+                width=int(job["width"]),
+                num_inference_steps=int(job["steps"]),
+                generator=gen,
+                dit_cfg={
+                    **cfg.model,
+                    "stage2_block_swap_blocks": eff_swap,
+                    "usp_rank": rank,
+                    "usp_world_size": world_size,
+                    "usp_gpus": dit_gpus,
+                    "heads_per_rank": int(placement_dict["heads_per_rank"]),
+                    "use_fp8_all_to_all": bool(placement_dict["use_fp8_all_to_all"]),
+                    "parallel_mode": placement_dict["mode"],
+                    "lora_checkpoint": cfg.acceleration.get("lora_checkpoint"),
+                },
+                step_cfg={
+                    "num_inference_steps": int(job["steps"]),
+                    "num_frames": int(job["aligned_num_frames"]),
+                    "seed": int(job["seed"]),
+                    "video_shift": float(cfg.inference.get("video_shift", 12.0)),
+                    "audio_shift": float(cfg.inference.get("audio_shift", 3.0)),
+                    "attention_backend": cfg.acceleration.get("attention_backend", "sdpa"),
+                    "cache_mode": cfg.acceleration.get("cache_mode", "none"),
+                },
+                unload_after=False,
+            )
+            if use_cuda:
+                torch.cuda.synchronize(local_gpu)
+                s2_peaks[idx] = torch.cuda.max_memory_allocated(local_gpu) / (1024.0 * 1024.0)
+            dist.barrier()
+            s2_times[idx] = time.perf_counter() - t0
+            latents_list.append(lat)
+
+        release_stage_memory(pipe_dit.components, ("transformer",), device=dit_dev)
+        if getattr(pipe_dit, "_block_swap_mgr", None) is not None:
+            pipe_dit._block_swap_mgr.detach()
+            pipe_dit._block_swap_mgr = None
+        del pipe_dit
+        gc.collect()
+        if use_cuda:
+            torch.cuda.empty_cache()
+
+        # ---- Stage 3: Persistent warm Multi-GPU Spatial Tile-Parallel FP16-Accum Video VAE + Audio VAE ----
+        pipe_vae = LifecyclePipeline.from_profile_dict(
+            profile_dict,
+            project_root=project_root,
+            device=dit_dev,
+            allow_synthetic_fallback=False,
+            output_dir=out_root,
+        )
+        video_vae = pipe_vae._load_video_vae_only(None)
+        if hasattr(video_vae, "enable_tiling"):
+            video_vae.enable_tiling()
+        v_dtype = next(video_vae.post_quant_conv.parameters()).dtype if hasattr(video_vae, "post_quant_conv") else torch.float16
+        v_cfg = getattr(video_vae, "config", None)
+        audio_vae = pipe_vae._load_audio_vae_only(None) if rank == 0 else None
+        if audio_vae is not None and use_cuda:
+            audio_vae = audio_vae.to(device=f"cuda:{enc_gpu}", dtype=torch.float32)
+
+        tile_bsz_dist = max(1, int(cfg.lifecycle.get("vae_tile_batch_size", 0)) or (28 // world_size))
+        use_nvenc = bool(cfg.lifecycle.get("use_nvenc", True))
+        use_fp16_acc = bool(cfg.lifecycle.get("vae_fp16_accumulation", True))
+
+        results: list[dict[str, Any]] = []
+        for idx, (job, lat) in enumerate(zip(jobs, latents_list)):
+            dist.barrier()
+            if use_cuda:
+                torch.cuda.reset_peak_memory_stats(local_gpu)
+                torch.cuda.synchronize(local_gpu)
+            t0 = time.perf_counter()
+
+            with torch.no_grad():
+                v_lat = lat.video_latents.to(device=dit_dev, dtype=v_dtype)
+                if v_cfg is not None and getattr(v_cfg, "latents_mean", None) is not None:
+                    l_mean = torch.tensor(v_cfg.latents_mean, device=dit_dev, dtype=v_dtype).view(1, -1, 1, 1, 1)
+                    l_std = torch.tensor(v_cfg.latents_std, device=dit_dev, dtype=v_dtype).view(1, -1, 1, 1, 1)
+                    v_lat = v_lat * l_std + l_mean
+
+                prev_fp16_acc = None
+                if use_fp16_acc and use_cuda and hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
+                    prev_fp16_acc = bool(torch.backends.cuda.matmul.allow_fp16_accumulation)
+                    torch.backends.cuda.matmul.allow_fp16_accumulation = True
+                try:
+                    vid_u8_cpu = decode_video_distributed_uint8(
+                        video_vae,
+                        v_lat,
+                        dist.group.WORLD,
+                        rank,
+                        world_size,
+                        tile_batch_size=tile_bsz_dist,
+                    )
+                finally:
+                    if prev_fp16_acc is not None:
+                        torch.backends.cuda.matmul.allow_fp16_accumulation = prev_fp16_acc
+                del v_lat
+
+            if use_cuda:
+                torch.cuda.synchronize(local_gpu)
+                s3_peak = torch.cuda.max_memory_allocated(local_gpu) / (1024.0 * 1024.0)
+            else:
+                s3_peak = 0.0
+
+            if rank == 0:
+                assert vid_u8_cpu is not None and audio_vae is not None
+                stem = str(job["prompt_id"])
+                video_path = out_root / f"{stem}.mp4"
+                audio_path = out_root / f"{stem}.wav"
+                muxed_path = out_root / f"{stem}_av.mp4"
+                nvenc_ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3_usp_nvenc")
+                nvenc_fut = nvenc_ex.submit(
+                    _write_video_mp4,
+                    vid_u8_cpu,
+                    video_path,
+                    fps=int(job["fps"]),
+                    use_nvenc=use_nvenc,
+                    gpu_index=enc_gpu if use_cuda else 0,
+                )
+                try:
+                    with torch.no_grad():
+                        a_dev = f"cuda:{enc_gpu}" if use_cuda else "cpu"
+                        a_lat = lat.audio_latents.to(device=a_dev, dtype=torch.float32)
+                        a_cfg = getattr(audio_vae, "config", None)
+                        if a_cfg is not None and getattr(a_cfg, "latents_mean", None) is not None:
+                            a_mean = torch.tensor(a_cfg.latents_mean, device=a_dev, dtype=torch.float32).view(1, -1, 1)
+                            a_std = torch.tensor(a_cfg.latents_std, device=a_dev, dtype=torch.float32).view(1, -1, 1)
+                            a_lat = a_lat * a_std + a_mean
+                        aud = audio_vae.decode(a_lat, return_dict=False)[0]
+                        audio_tensor = aud.float().permute(1, 0, 2).cpu()
+                        del a_lat, aud
+                    _write_audio_wav(audio_tensor, audio_path, sampling_rate=32000)
+                    nvenc_fut.result()
+                    _mux_av_mp4(video_path, audio_path, muxed_path)
+                finally:
+                    nvenc_ex.shutdown(wait=True)
+
+                s3_time = time.perf_counter() - t0
+                e2e_s = s1_times[idx] + s2_times[idx] + s3_time
+                steps_n = int(job["steps"])
+                h_px, w_px = int(job["height"]), int(job["width"])
+                n_fr = int(job["aligned_num_frames"])
+                dur_s = n_fr / max(1.0, float(job["fps"]))
+                mp_per_min = ((h_px * w_px / 1e6) * dur_s) / max(1e-6, e2e_s / 60.0)
+                host_ram_hwm_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+                telem = {
+                    "stage1_vram_peak_mib": round(s1_peaks[idx], 2),
+                    "stage2_vram_peak_mib": round(s2_peaks[idx], 2),
+                    "stage3_vram_peak_mib": round(s3_peak, 2),
+                    "overall_vram_peak_mib": round(max(s1_peaks[idx], s2_peaks[idx], s3_peak), 2),
+                    "host_ram_peak_mib": round(host_ram_hwm_mib, 2),
+                    "stage1_latency_s": round(s1_times[idx], 4),
+                    "stage2_latency_s": round(s2_times[idx], 4),
+                    "stage3_latency_s": round(s3_time, 4),
+                    "e2e_latency_s": round(e2e_s, 4),
+                    "ttff_s": round(e2e_s, 4),
+                    "dit_s_per_nfe": round(s2_times[idx] / max(1, steps_n), 4),
+                    "throughput_mp_s_per_min": round(mp_per_min, 4),
+                    "pcie_offload_ms": 0.0,
+                }
+                results.append({
+                    "prompt_id": stem,
+                    "prompt": job["prompt"],
+                    "seed": int(job["seed"]),
+                    "profile_name": cfg.profile_name,
+                    "placement": placement_dict,
+                    "video_path": str(video_path),
+                    "audio_path": str(audio_path),
+                    "muxed_mp4_path": str(muxed_path),
+                    "aligned_num_frames": n_fr,
+                    "audio_latent_frames": int(job["audio_latent_frames"]),
+                    "telemetry": telem,
+                    "status": "ok",
+                })
+            dist.barrier()
+
+        release_stage_memory({"video_vae": video_vae, "audio_vae": audio_vae}, ("video_vae", "audio_vae"), device=dit_dev)
+        if rank == 0:
+            result_queue.put(results)
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
 def _ulysses_sp_rank_worker(
     rank: int,
     world_size: int,
@@ -1465,6 +1776,104 @@ class MultiGPURunner:
             )
             all_results.extend(result_queue.get(timeout=60))
         return all_results
+
+    def run_ulysses_sp_batch(
+        self,
+        prompts: Sequence[dict[str, Any]],
+        *,
+        output_dir: Path | str | None = None,
+        candidate_gpus: Sequence[int] | None = None,
+        prefer_fp8_all_to_all: bool | None = None,
+        dry_run: bool = False,
+        skip_guards: bool = False,
+    ) -> list[dict[str, Any]]:
+        """PROP-27B: Persistent warm multi-prompt INT8 Ulysses SP + SpargeSage + Tile-Parallel VAE."""
+        if not prompts:
+            return []
+        out_root = validate_path_under_home(
+            Path(output_dir) if output_dir is not None else self.project_root / "outputs" / "deploy" / self.profile.profile_name
+        )
+        out_root.mkdir(parents=True, exist_ok=True)
+        use_fp8 = (
+            bool(prefer_fp8_all_to_all)
+            if prefer_fp8_all_to_all is not None
+            else bool(self.profile.topology.get("use_fp8_all_to_all", True))
+        )
+        placement = self.plan_heterogeneous(
+            candidate_gpus=candidate_gpus,
+            require_idle=not skip_guards,
+            prefer_fp8_all_to_all=use_fp8,
+            parallel_mode="ulysses_sequence_parallel",
+        )
+        fps = int(self.profile.inference.get("fps", 24))
+        short_edge = int(self.profile.inference.get("short_edge", 768))
+        max_pixels = int(self.profile.inference.get("max_pixels", 768 * 1344))
+        canvas_mult = int(self.profile.inference.get("canvas_multiple", 32))
+        height, width = resolve_canvas_size(16, 9, canvas_mult, short_edge, max_pixels)
+        steps = int(self.profile.inference.get("num_inference_steps", 20))
+
+        jobs: list[dict[str, Any]] = []
+        for i, p in enumerate(prompts):
+            req_f = int(p.get("num_frames") or self.profile.inference.get("num_frames", 124))
+            aligned_f = align_num_frames(req_f, 17, 5)
+            aud_lat_f = audio_latent_num_frames(
+                aligned_f,
+                fps=fps,
+                latents_per_second=int(self.profile.inference.get("audio_latents_per_second", 40)),
+            )
+            jobs.append({
+                "prompt_id": str(p.get("id", f"usp_{i:03d}")),
+                "prompt": str(p["prompt"]),
+                "seed": int(p.get("seed", 42 + i)),
+                "aligned_num_frames": aligned_f,
+                "audio_latent_frames": aud_lat_f,
+                "height": height,
+                "width": width,
+                "fps": fps,
+                "steps": steps,
+            })
+
+        if dry_run:
+            return [
+                self.run_heterogeneous_prompt(
+                    prompt=j["prompt"],
+                    prompt_id=j["prompt_id"],
+                    seed=j["seed"],
+                    num_frames=j["aligned_num_frames"],
+                    output_dir=out_root,
+                    candidate_gpus=candidate_gpus,
+                    prefer_fp8_all_to_all=use_fp8,
+                    dry_run=True,
+                    skip_guards=skip_guards,
+                )
+                for j in jobs
+            ]
+
+        if torch is None:
+            raise RuntimeError("PyTorch is required for non-dry-run Ulysses SP execution.")
+        probe_runner = SingleGPURunner(self.profile, device_index=placement.encoder_vae_gpu, project_root=self.project_root)
+        probe_runner._validate_required_weights_exist()
+
+        world_size = len(placement.dit_gpus)
+        master_port = _find_free_port()
+        ctx = mp.get_context("spawn")
+        result_queue = ctx.Queue()
+        torch.multiprocessing.spawn(
+            _ulysses_sp_batch_rank_worker,
+            args=(
+                world_size,
+                master_port,
+                placement.to_dict(),
+                self.profile.to_dict(),
+                jobs,
+                str(self.project_root),
+                str(out_root),
+                result_queue,
+            ),
+            nprocs=world_size,
+            join=True,
+        )
+        return result_queue.get(timeout=120)
 
     def run_heterogeneous_prompt(
         self,

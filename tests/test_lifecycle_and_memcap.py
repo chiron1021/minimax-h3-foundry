@@ -511,26 +511,23 @@ def test_block_swap_cpu_first_load_and_ulysses_padding_mask(tmp_path: Path, monk
     assert bool(pm[0, 0, 0, :7].all()) is True
     assert bool(pm[0, 0, 0, 7].item()) is False
 
-    # Also verify use_fp8_all_to_all=True exchanges per-rank scales via dist.all_gather
-    gathered_scale_calls: list[int] = []
+    # Also verify use_fp8_all_to_all=True exchanges per-rank scales via packed dist.all_gather_into_tensor
+    gathered_scale_elems: list[int] = []
 
-    def spy_all_gather(out_list: list[torch.Tensor], in_t: torch.Tensor, group: object = None) -> None:
-        if in_t.numel() == 1:
-            gathered_scale_calls.append(len(out_list))
-            out_list[0].copy_(in_t)
-            if len(out_list) > 1:
-                out_list[1].copy_(in_t * 2.0)
-        else:
-            for o in out_list:
-                o.copy_(in_t)
+    def spy_all_gather_into_tensor(out_t: torch.Tensor, in_t: torch.Tensor, group: object = None) -> None:
+        gathered_scale_elems.append(int(in_t.numel()))
+        src = in_t.reshape(out_t[0].shape)
+        out_t[0].copy_(src)
+        for r in range(1, out_t.shape[0]):
+            out_t[r].copy_(src * float(r + 1))
 
-    monkeypatch.setattr(dist, "all_gather", spy_all_gather)
+    monkeypatch.setattr(dist, "all_gather_into_tensor", spy_all_gather_into_tensor)
     wrap_transformer_for_ulysses_sp(
         usp_model, usp_group=object(), usp_rank=0, usp_world_size=2, use_fp8_all_to_all=True
     )
     out_fp8 = usp_model(torch.randn(1, 7, 16))
     assert out_fp8.shape == (1, 7, 16) and torch.isfinite(out_fp8).all()
-    assert len(gathered_scale_calls) == 4  # q, k, v seq->head + attn_out head->seq
+    assert gathered_scale_elems == [3, 1]  # packed QKV (3 scales) seq->head + attn_out (1 scale) head->seq
 
 
 def test_telemetry_pre_cuda_init_guards(monkeypatch: pytest.MonkeyPatch) -> None:

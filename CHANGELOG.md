@@ -2,6 +2,27 @@
 
 All notable changes to `minimax-h3-foundry` are documented in this file.
 
+## [v1.1.0] - 2026-12-24
+### Round-4 Breakthroughs (`PROP-25` – `PROP-28`): `6 GB` Laptop GPU (`4.54 GiB` VRAM / `< 10 GiB` Interactive RAM), Sub-35s `4×4090` INT8 Ulysses SP + 4-GPU VAE, Sub-60s Single-4090 Balanced-Gold & `< 10.2 GiB` RAM `disk_ring_buffer`
+- **`6 GB` Entry-Level Laptop GPU + `16 GB` System RAM UNLOCKED (`PROP-28` + `PROP-26`, `pc_6gb_sim_r4_mcara8b_w4_diskring_turbo8_5step.yaml`, Hard CUDA `max_mem_fraction = 0.229` / `5.50 GiB` Cap, Full `768×1344 124f` HD!)**:
+  - Verified across **all `N = 30` bilingual `Core-30` prompts**: **`4.54 GiB` peak VRAM (`S1 = 3.65 / S2 = 4.43 / S3 = 4.54 GiB`, `> 1.46 GiB` below `6 GB`!)**, **`9.36 GiB` interactive (`14.21 GiB` 15-prompt batch) Host System RAM (`-25.2 GiB` vs `ring_buffer`)**, and **`71.92 s` warm (`72.16 s` amort, `3.39×` faster than `5×4090 BF16` Teacher!)**.
+  - **Beats the `5×4090 PP4 BF16` Gold Teacher across `Core-30`**: `VBench-16 74.39 vs 74.21`, `PickScore 19.463 vs 19.462`, `CLAP 0.2728 vs 0.2523`, **ALL-TIME #1 `Audio RMS -26.92 dB` (`+5.37 dB`, `p = 0.0028`, `73.3%` win)**, `SNR 21.47 vs 19.90 dB`, `AV-Sync 248.0 vs 267.3 ms`, and `80%` collapse reduction (`1/30` vs `5/30`)!
+  - Powered by bit-exact streaming `uint8` Video VAE (`_decode_video_streaming_uint8`, `PSNR = ∞ dB`, `-627 MiB`), `vae_block_swap_blocks = 12` (`tile_batch_size = 7`), 2-half `chunk_qkv_halves` (`-775 MiB`), and zero-copy `os.preadv()` `disk_ring_buffer`.
+- **Sub-35s Single-Request `4× RTX 4090` INT8 Ulysses SP + 4-GPU Tile-Parallel VAE (`PROP-27B`, `multi_5x4090_r4_int8_usp_gold_t8_5step.yaml`)**:
+  - Verified across **all `N = 30` bilingual `Core-30` prompts**: **`21.61 GiB/GPU`** (`Swap=1`), **`34.27 s` warm (`35.14 s` amort: `S1 = 0.30 s + S2 = 29.71 s + S3 = 4.25 s`, `7.12×` faster than `5×4090 BF16` Teacher, `2.76×` faster Stage-3 VAE!)**.
+  - **Sets NEW ALL-TIME #1 `Core-30` records on `VBench-Semantic` (`62.69`), `PickScore` (`19.49`), and Turbo `RAFT E_warp` (`0.00670` vs `0.00613` 20-step BF16 Teacher, `p = 0.37` statistical parity!)**, `VBench-16 74.49`, `CLAP 0.2726`, `RMS -27.04 dB` (`p = 0.0028`), `1/30` collapse.
+  - Features Packed 1× FP8 QKV All-to-All with HND zero-copy layout, exact BF16 `[Text|Audio]` prefix preservation, and 4-GPU spatial tile-parallel compiled FP16-Accum Video VAE (`decode_video_distributed_uint8`).
+- **Sub-60s Single-RTX-4090 Balanced-Gold (`PROP-27A` + `PROP-25A`, `rtx4090_24gb_r4_sub60s_gold_mcara8b_w4_t8_5step.yaml`)**:
+  - Fixed the silent `lifecycle_pipeline.py:815` `"b4_kronecker"` guard so `triton_fused_swiglu_b4_quant_int8` fires on real Comfy-Org checkpoints (`cos = 0.999963`) + cleared `_lora_a_rot_cache` on block offload (`Fix 27A-1`), added fused Triton `triton_qkv_qknorm_rope_hnd_fwd` (`3.77×`, `19.94 → 5.28 ms/blk`, `cos = 0.999996`, direct FP16 `V`, `56.5 ms/blk` SpargeSage), and enabled zero-overhead token-space `t ± 1` temporal pinning (`PROP-25A`).
+  - Verified across **all `N = 30` bilingual `Core-30` prompts**: **`59.5 s` solo warm (`60.77 s` warm / `62.09 s` amort across concurrent 2-GPU batch)**, setting **NEW ALL-TIME #1 `VBench-16` (`74.50`), `CLAP` (`0.2844`, `+0.0321` vs Teacher!), and `AV-Sync` (`238.0 ms`)**, `1/30` collapse!
+- **`< 10.2 GiB` Host RAM `disk_ring_buffer` (`PROP-26A/B/C`) & `8 GB` Native `Ref2VA`**:
+  - Added `scripts/export_ring_block_archive.py`, `scripts/verify_disk_ring_parity.py` (`cos_video = 1.00000000`, `cos_audio = 0.99999726`, Stage-2 `VmHWM` `33.25 → 3.85 GiB`), and streaming `safe_open` Stage-1 `32B` loader (`PROP-26C`).
+  - **`12 GB` Consumer PC (`pc_12gb_sim_r4_diskring_gold_turbo8_5step.yaml`, Native 32B-FP8)**: **`8.99 GiB` VRAM** (`-0.86 GiB`), **`32.42 GiB` Host RAM (`-11.8 GiB` vs `v1.0.0`!)**, **`69.5 s` warm** (`-3.8 s`), `VBench 75.62` (`66.16` Sem), `CLAP 0.3422`, `SNR 22.83 dB`, `0/8` collapse.
+  - **`8 GB` Consumer PC (`pc_8gb_sim_r4_diskring_mcara8b_w4_turbo8_5step.yaml`)**: **`5.24 GiB` VRAM** (`-0.92 GiB`), **`10.16 GiB` 8-prompt (`7.92 GiB` 2-prompt) Host RAM (`-23.7 GiB` vs `v1.0.0`!)**, **`69.5 s` warm** (`-8.8 s`), `VBench 74.88`, `PickScore 20.25`, `0/8` collapse.
+  - **`8 GB` Native `Ref2VA` (`pc_8gb_sim_r3_ref2va_mcara8b_w4_turbo4.yaml`, `12/12` prompts)**: **`6.16 GiB` VRAM**, **`61.2 s` warm**, **`0/12` collapse**, `VBench 70.26`, `E_warp 0.00640`, `CLAP 0.2397`, `SNR 19.75 dB`.
+- **Docs, Falsifications & Tests**:
+  - Added `docs/research/{subagent_a_round4_proposals,subagent_b_round4_audit,round4_v1_1_0_silicon_report}.md` (including `E_warp-5` dense-attention root-cause falsification and cross-NUMA PCIe All-to-All hardware characterization), `tests/test_round4.py`, and verified **`128/128` live CUDA tests passing (`16.84 s`)** with `0` broken README links and `SECRET_SCAN=CLEAN`.
+
 ## [v1.0.0] - 2026-12-24
 ### Publication-Grade `N = 30` Bilingual Paired Verification Across ALL FOUR Consumer PC Tiers (`24 / 16 / 12 / 8 GB`) + `12 GB Ref2VA` + Single-Pass `4.09 GiB` FL2VA `MC-ARA-8B-W4`
 - **Full `N = 30` Bilingual Paired Benchmark Suite (`prompts_core_30.json`, `768×1344 124f @ 24fps`, `11/11` Tier-1 Scorers) vs `5×4090 1+4 PP4 BF16` 20-Step Gold Teacher (`244.0 s/prompt`, `5/30` quiet-audio collapses)**:

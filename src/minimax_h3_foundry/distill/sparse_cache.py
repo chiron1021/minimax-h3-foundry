@@ -86,6 +86,8 @@ class SparseAndCacheConfig:
     sparge_keep_ratio: float = 0.45
     sparge_step0_keep_ratio: float = 0.70
     sparge_local_band_blocks: int = 4
+    sparge_rows_per_frame: int = 0
+    sparge_pin_temporal_neighbors: bool = False
     sparge_use_fp8_pv: bool = False
     sparge_cdf_tau: float = 0.0
     tile_align_text_audio: int = 64
@@ -290,6 +292,9 @@ class VEDAModalityAwareAttention(nn.Module):
         key: torch.Tensor,
         value: torch.Tensor,
         token_tags: torch.Tensor | None = None,
+        *,
+        out_buf: torch.Tensor | None = None,
+        skip_zone_b1: bool = False,
     ) -> torch.Tensor:
         """Execute attention over `(B, H, S, D)` with dense Audio/Text & BlockMask `flex_attention` Video.
 
@@ -318,8 +323,12 @@ class VEDAModalityAwareAttention(nn.Module):
                                 ta_len=ta_len,
                                 keep_ratio=float(eff_keep),
                                 local_band_blocks=int(self.config.sparge_local_band_blocks),
+                                rows_per_frame=int(self.config.sparge_rows_per_frame),
+                                pin_temporal_neighbors=bool(self.config.sparge_pin_temporal_neighbors),
                                 use_fp8_pv=bool(self.config.sparge_use_fp8_pv),
                                 cdf_tau=float(self.config.sparge_cdf_tau),
+                                out_buf=out_buf,
+                                skip_zone_b1=skip_zone_b1,
                             )
                 except Exception as exc:
                     if not getattr(self, "_warned_sparge_fallback", False):

@@ -460,13 +460,18 @@ def parse_comfy_quant_metadata(
 
         if entry.format == "bf16" and (wsc_key in key_set or wsr_key in key_set):
             entry.format = "w6a8_int8"
-        if entry.format == "bf16" and state_dict is not None:
-            w_tensor = state_dict[wk]
-            if w_tensor.dtype == torch.int8:
+        if entry.format == "bf16":
+            w_tensor = state_dict.get(wk) if state_dict is not None else None
+            hdr_dtype = (header_meta.get(wk) or {}).get("dtype") if isinstance(header_meta, dict) else None
+            if (w_tensor is not None and w_tensor.dtype == torch.int8) or hdr_dtype == "I8":
                 entry.format = "int8_convrot"
-            elif hasattr(torch, "float8_e4m3fn") and w_tensor.dtype == torch.float8_e4m3fn:
+            elif (
+                w_tensor is not None
+                and hasattr(torch, "float8_e4m3fn")
+                and w_tensor.dtype == torch.float8_e4m3fn
+            ) or hdr_dtype in ("F8_E4M3", "F8_E5M2"):
                 entry.format = "fp8_scaled"
-            elif w_tensor.dtype == torch.uint8 and ws2_key in state_dict:
+            elif ((w_tensor is not None and w_tensor.dtype == torch.uint8) or hdr_dtype == "U8") and ws2_key in key_set:
                 entry.format = "nvfp4_awq"
             elif ws_key in key_set:
                 entry.format = "fp8_scaled"

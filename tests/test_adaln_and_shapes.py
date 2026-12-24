@@ -386,6 +386,8 @@ def test_20_nfe_single_pass_no_cfg_contract() -> None:
             preset = (data.get("inference") or {}).get("schedule_preset", "default")
             if preset == "turbo8_6step_tail":
                 assert steps == 6 and "8step" in str(lora).lower()
+            elif preset == "turbo8_5step_tail":
+                assert steps == 5 and "8step" in str(lora).lower()
             else:
                 assert steps in (4, 8)
         else:

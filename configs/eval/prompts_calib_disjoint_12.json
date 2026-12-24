@@ -1,0 +1,113 @@
+{
+  "suite": "prompts_calib_disjoint_12",
+  "prompts": [
+    {
+      "id": "calib12_01",
+      "task_type": "t2va",
+      "category": "foley_liquid_pour",
+      "language": "en",
+      "seed": 3101,
+      "num_frames": 124,
+      "prompt": "Slow dolly-in over dew-kissed porcelain teacups on a marble table; steaming black coffee cascades into one, sending micro-splashes that shimmer in low-key studio lighting—each drop lands with a whispered “drip-drip” and distant ice chime."
+    },
+    {
+      "id": "calib12_02",
+      "task_type": "t2va",
+      "category": "foley_rain_window",
+      "language": "en",
+      "seed": 3102,
+      "num_frames": 124,
+      "prompt": "Close-up of an umbrella’s waxed cotton canopy trembling as rain beads slide off its edge, each drip hitting stone pavement with a soft *plink* while distant thunder rolls like velvet fingers across the sky."
+    },
+    {
+      "id": "calib12_03",
+      "task_type": "t2va",
+      "category": "foley_ceramic_tea",
+      "language": "zh",
+      "seed": 3103,
+      "num_frames": 124,
+      "prompt": "水从高冲壶嘴倾泻而下，雾气升腾模糊壶身轮廓，耳边是“嘶——”的水流破空声与木桌微颤。"
+    },
+    {
+      "id": "calib12_04",
+      "task_type": "t2va",
+      "category": "foley_wind_meadow",
+      "language": "en",
+      "seed": 3104,
+      "num_frames": 124,
+      "prompt": "Golden afternoon light glints off dew-kissed bamboo stalks swaying in rhythm with the wind, their leaves chiming like tiny bells as a child’s giggles mingle with the *tink-tink-tink* of hanging wind chimes."
+    },
+    {
+      "id": "calib12_05",
+      "task_type": "t2va",
+      "category": "speech_podcast",
+      "language": "en",
+      "seed": 3105,
+      "num_frames": 124,
+      "prompt": "Extreme tight shot of fingertips brushing over a wooden table as they gesture toward each other—warm overhead light glints off skin pores—and distant keyboard clicks fade into shared chuckles."
+    },
+    {
+      "id": "calib12_06",
+      "task_type": "t2va",
+      "category": "speech_news_anchor",
+      "language": "zh",
+      "seed": 3106,
+      "num_frames": 124,
+      "prompt": "镜头俯拍主播桌面，她手执话筒轻点桌面，桌上咖啡杯蒸汽袅袅，远处传来地铁站广播“列车即将进站”。"
+    },
+    {
+      "id": "calib12_07",
+      "task_type": "t2va",
+      "category": "speech_chef_vlog",
+      "language": "en",
+      "seed": 3107,
+      "num_frames": 124,
+      "prompt": "Macro shot of garlic cloves scattering across a wooden board as he mashes them with a pestle, fragrant oil swirling in slow motion under golden backlight, accompanied by the *crunch-crunch* of crushing skins and a sudden *sizzle-sizzle* from the pan."
+    },
+    {
+      "id": "calib12_08",
+      "task_type": "t2va",
+      "category": "speech_street_interview",
+      "language": "en",
+      "seed": 3108,
+      "num_frames": 124,
+      "prompt": "Handheld tremble follows the reporter’s quick pivot toward a laughing passerby; streetlamp glow casts long shadows as wind whispers bus ads and his voice booms, “What’s your favorite part of this chaos?"
+    },
+    {
+      "id": "calib12_09",
+      "task_type": "t2va",
+      "category": "music_piano_solo",
+      "language": "zh",
+      "seed": 3109,
+      "num_frames": 124,
+      "prompt": "深色天鹅绒帷幕半开，一束斜射阳光照亮琴键上飞舞的尘埃，钢琴家双手悬停于琴键上方，无声静止中传来风掠过管风琴管道的呜咽声。"
+    },
+    {
+      "id": "calib12_10",
+      "task_type": "t2va",
+      "category": "music_guzheng_erhu",
+      "language": "en",
+      "seed": 3110,
+      "num_frames": 124,
+      "prompt": "Raindrops patter gently on slate tiles beside her feet as she bows over the instrument, fingers trembling slightly—each string’s vibration met by distant thunder rumbles and damp wood creaks."
+    },
+    {
+      "id": "calib12_11",
+      "task_type": "t2va",
+      "category": "craft_wok_cooking",
+      "language": "en",
+      "seed": 3111,
+      "num_frames": 124,
+      "prompt": "Golden-brown pork slices sizzle violently as they hit hot oil, bursting with crisp crackles, while the spatula’s rhythmic taps on the wok’s edge sync with distant chatter from a sunlit outdoor market."
+    },
+    {
+      "id": "calib12_12",
+      "task_type": "t2va",
+      "category": "nature_mountain_river",
+      "language": "zh",
+      "seed": 3112,
+      "num_frames": 124,
+      "prompt": "水流裹挟细小卵石在深绿苔藓上滑行，特写水流纹理如丝绸般流动，配以“哗啦啦—沙沙沙”的石粒摩擦与水流低吟。"
+    }
+  ]
+}

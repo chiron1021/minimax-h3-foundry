@@ -172,6 +172,23 @@ def compute_turbo8_6step_tail_sigmas(
     return vid_sigmas, 1.0 - vid_sigmas[:-1], aud_sigmas, 1.0 - aud_sigmas[:-1]
 
 
+def compute_turbo8_5step_tail_sigmas(
+    video_shift: float = 12.0,
+    audio_shift: float = 3.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """PROP-23A: Exact 5-NFE sub-schedule slicing Turbo-8 knots `[0, 2, 4, 6, 7, 8]`.
+
+    Matches Turbo-4 knots `[0, 2, 4, 6, 8]` while inserting ONLY exact Turbo-8 knot `7`
+    (`sigma_v=0.6316, sigma_a=0.3000`) to eliminate the giant final Euler jump.
+    """
+    sig_v8, _ = compute_shifted_sigmas(8, video_shift)
+    sig_a8, _ = compute_shifted_sigmas(8, audio_shift)
+    idx = [0, 2, 4, 6, 7, 8]
+    vid_sigmas = sig_v8[idx].contiguous()
+    aud_sigmas = sig_a8[idx].contiguous()
+    return vid_sigmas, 1.0 - vid_sigmas[:-1], aud_sigmas, 1.0 - aud_sigmas[:-1]
+
+
 def _spatial_position_grid(dim: int, patch: int, sqrt_area: float) -> torch.Tensor:
     ratio = dim / sqrt_area
     left = (1.0 - ratio) / 2.0
@@ -693,6 +710,74 @@ def _patch_low_vram_transformer_forward(transformer: nn.Module) -> None:
     transformer._foundry_low_vram_fwd_patched = True  # type: ignore[attr-defined]
 
 
+def _patch_fused_adaln_transformer_blocks(transformer: nn.Module) -> int:
+    """PROP-20A (Fix 20-1/20-2): Zero-materialization fused Triton AdaLN + RMSNorm + Residual-Gate.
+
+    Eliminates 6× `.index_select(0, adaln_indices)` (`232.5 GB/NFE` HBM traffic + `775 MiB` peak VRAM)
+    under `torch.no_grad()` CUDA inference while leaving `self.adaln_proj(temb)` untouched for
+    `AdalnTableModulation` pre-hooks and Ulysses SP.
+    """
+    import types
+
+    from minimax_h3_foundry.quant.triton_int8_epilogue import (
+        HAS_TRITON,
+        triton_residual_gate_add_inplace,
+        triton_residual_gate_rmsnorm_adaln_fwd,
+        triton_rmsnorm_adaln_fwd,
+    )
+
+    if not HAS_TRITON:
+        return 0
+    blocks = getattr(transformer, "transformer_blocks", None)
+    if blocks is None:
+        return 0
+
+    patched = 0
+    for blk in blocks:
+        if getattr(blk, "_foundry_fused_adaln_patched", False):
+            continue
+        if not (hasattr(blk, "adaln_proj") and hasattr(blk, "norm1") and hasattr(blk, "norm2")):
+            continue
+        orig_fwd = blk.forward
+
+        def _fused_block_forward(
+            self_blk: Any,
+            hidden_states: torch.Tensor,
+            temb: torch.Tensor,
+            adaln_indices: torch.Tensor,
+            rotary_emb: tuple[torch.Tensor, torch.Tensor],
+            attention_mask: torch.Tensor | None = None,
+            _orig=orig_fwd,
+        ) -> torch.Tensor:
+            if torch.is_grad_enabled() or not hidden_states.is_cuda:
+                return _orig(hidden_states, temb, adaln_indices, rotary_emb, attention_mask)
+            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self_blk.adaln_proj(temb)
+            n1_eps = float(getattr(self_blk.norm1, "eps", 1e-5) or 1e-5)
+            n2_eps = float(getattr(self_blk.norm2, "eps", 1e-5) or 1e-5)
+            n1_w = getattr(self_blk.norm1, "weight", None)
+            n2_w = getattr(self_blk.norm2, "weight", None)
+
+            norm_hs = triton_rmsnorm_adaln_fwd(
+                hidden_states, n1_w, scale_msa, shift_msa, adaln_indices, eps=n1_eps
+            )
+            attn_out = self_blk.attn(norm_hs, rotary_emb, attention_mask)
+            del norm_hs
+            hidden_states, norm_hs2 = triton_residual_gate_rmsnorm_adaln_fwd(
+                hidden_states, attn_out, gate_msa, n2_w, scale_mlp, shift_mlp, adaln_indices, eps=n2_eps
+            )
+            del attn_out
+            ff_out = self_blk.ff(norm_hs2)
+            del norm_hs2
+            hidden_states = triton_residual_gate_add_inplace(hidden_states, ff_out, gate_mlp, adaln_indices)
+            del ff_out
+            return hidden_states
+
+        blk.forward = types.MethodType(_fused_block_forward, blk)  # type: ignore[method-assign]
+        blk._foundry_fused_adaln_patched = True  # type: ignore[attr-defined]
+        patched += 1
+    return patched
+
+
 class _HoistedTextEmbedBypass(nn.Module):
     """PROP-09 Mechanism A (Fix 9A-1): Returns precomputed `token_refiner(context_embedder(x))` with `bf16` dtype anchor."""
 
@@ -706,21 +791,109 @@ class _HoistedTextEmbedBypass(nn.Module):
 
 
 class _RowChunkedFFNWrapper(nn.Module):
-    """PROP-09 Mechanism B (Fix 9B-1): Row-chunked SwiGLU FFN preserving per-chunk `active_token_tags_context`."""
+    """PROP-09 Mechanism B + PROP-20B (Fix 20-3/20-5): Row-chunked SwiGLU FFN with fused SwiGLU+B4+INT8 fast path."""
 
     def __init__(self, inner_ff: nn.Module, chunk_m: int = 8192) -> None:
         super().__init__()
         self.inner_ff = inner_ff
         self.chunk_m = int(chunk_m)
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if hidden_states.ndim != 3 or hidden_states.shape[1] <= self.chunk_m:
-            return self.inner_ff(hidden_states)
-        from minimax_h3_foundry.quant.ptq_engine import active_token_tags_context, get_active_token_tags
+    def _can_use_fused_swiglu_b4(self, x: torch.Tensor) -> tuple[Any, Any] | None:
+        if torch.is_grad_enabled() or not x.is_cuda or x.ndim != 3 or x.shape[0] != 1:
+            return None
+        net = getattr(self.inner_ff, "net", None)
+        if net is None or len(net) < 3:
+            return None
+        act_mod = net[0]
+        fc1 = getattr(act_mod, "proj", None)
+        fc2 = net[2]
+        if fc1 is None or act_mod.__class__.__name__.lower() != "swiglu":
+            return None
+        if (
+            getattr(fc2, "mode", None) != "int8_convrot"
+            or not getattr(fc2, "_use_rotation", False)
+            or getattr(getattr(fc2, "cfg", None), "convrot_kind", None) != "b4"
+            or getattr(getattr(fc2, "cfg", None), "rotation_block_size", 0) != 256
+            or getattr(fc2, "in_features", 0) % 256 != 0
+            or getattr(fc2, "_comfy_raw_format", None) == "w6a8_int8"
+            or getattr(fc2, "qweight", None) is None
+            or fc2.qweight.dtype != torch.int8
+            or fc2.pre_quant_scale.numel() > 0
+            or bool(getattr(fc2, "_lora_adapters", None))
+        ):
+            return None
+        ss_ptr = (fc2.smooth_scales.data_ptr(), fc2.smooth_scales.device)
+        if getattr(fc2, "_smooth_ones_key", None) != ss_ptr:
+            fc2._smooth_is_ones = bool(torch.all(fc2.smooth_scales == 1.0).item())
+            fc2._smooth_ones_key = ss_ptr
+        if not fc2._smooth_is_ones:
+            return None
+        from minimax_h3_foundry.quant.triton_int8_epilogue import HAS_TRITON
 
-        seq_len = int(hidden_states.shape[1])
+        if not HAS_TRITON:
+            return None
+        return fc1, fc2
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        from minimax_h3_foundry.quant.ptq_engine import (
+            _get_cached_audio_split,
+            active_token_tags_context,
+            get_active_token_tags,
+        )
+
+        fused_pair = self._can_use_fused_swiglu_b4(hidden_states)
+        seq_len = int(hidden_states.shape[1]) if hidden_states.ndim == 3 else 0
         tags = get_active_token_tags()
         has_matching_tags = tags is not None and int(tags.numel()) == seq_len
+
+        if fused_pair is not None:
+            from minimax_h3_foundry.quant.triton_int8_epilogue import triton_fused_swiglu_b4_quant_int8
+
+            fc1, fc2 = fused_pair
+            # Check if audio forms a single contiguous span (or absent) so we can preserve exact BF16 audio rows
+            use_fused = True
+            glob_a0, glob_a1 = 0, 0
+            if has_matching_tags and fc2.cfg.protect_audio_tokens:
+                assert tags is not None
+                split = _get_cached_audio_split(tags, hidden_states.device)
+                if split[0]:
+                    if split[6]:
+                        glob_a0, glob_a1 = int(split[7]), int(split[8])
+                    else:
+                        use_fused = False
+
+            if use_fused:
+                step_m = min(self.chunk_m, 4096) if self.chunk_m > 0 else 4096
+                out = hidden_states.new_empty(hidden_states.shape)
+                for s in range(0, seq_len, step_m):
+                    e = min(s + step_m, seq_len)
+                    chunk = hidden_states[:, s:e, :]
+                    if has_matching_tags:
+                        assert tags is not None
+                        with active_token_tags_context(tags[s:e]):
+                            fc1_out = fc1(chunk)
+                    else:
+                        fc1_out = fc1(chunk)
+                    loc_a0 = max(0, glob_a0 - s)
+                    loc_a1 = min(e - s, glob_a1 - s)
+                    aud_span = (loc_a0, loc_a1) if loc_a1 > loc_a0 else None
+                    q_mid, s_mid, aud_rot = triton_fused_swiglu_b4_quant_int8(fc1_out[0], audio_span=aud_span)
+                    del fc1_out
+                    y_2d = fc2.forward_from_prequant(
+                        q_mid,
+                        s_mid,
+                        aud_rot,
+                        m_orig=e - s,
+                        audio_span=aud_span,
+                        orig_dtype=chunk.dtype,
+                    )
+                    out[0, s:e, :] = y_2d
+                    del q_mid, s_mid, aud_rot, y_2d
+                return out
+
+        if hidden_states.ndim != 3 or hidden_states.shape[1] <= self.chunk_m:
+            return self.inner_ff(hidden_states)
+
         out = hidden_states.new_empty(hidden_states.shape)
         for s in range(0, seq_len, self.chunk_m):
             e = min(s + self.chunk_m, seq_len)
@@ -848,6 +1021,79 @@ def _quantize_video_vae_decoder_int8(video_vae: nn.Module) -> int:
     for blk in blocks:
         _replace(blk)
     return count
+
+
+class _FP8TensorwiseVAELinear(nn.Module):
+    """PROP-20D (Fix 20-9/20-10): Tensorwise FP8 E4M3 `torch._scaled_mm(use_fast_accum=True)` for ViT3D VAE.
+
+    Hits `285–355 TFLOPS` (`1.8×–2.2×` over FP16) on RTX 4090 SM89, halves VAE weight VRAM
+    (`4.51 -> 2.26 GiB`, unlocking `B_tile=6` on 8 GB PCs), is `torch.compile`-safe, and keeps
+    a `float16` parameter anchor so `get_parameter_dtype(self.attn.to_q)` returns `torch.float16`.
+    """
+
+    def __init__(
+        self,
+        qweight: torch.Tensor,
+        w_scale: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> None:
+        super().__init__()
+        self.out_features = int(qweight.shape[0])
+        self.in_features = int(qweight.shape[1])
+        self.register_buffer("qweight", qweight.contiguous())
+        self.register_buffer("w_scale", w_scale.to(torch.float32).reshape(()).contiguous())
+        if bias is not None:
+            self.bias = nn.Parameter(bias.detach().to(torch.float16).contiguous(), requires_grad=False)
+        else:
+            self.register_parameter("bias", None)
+        self._dtype_anchor = nn.Parameter(torch.zeros(1, dtype=torch.float16), requires_grad=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, self.in_features)
+        if x_2d.is_cuda and hasattr(torch, "_scaled_mm"):
+            amax = x_2d.abs().amax().to(torch.float32)
+            a_scale = (amax / 448.0).clamp(min=1e-8)
+            x_fp8 = (x_2d.to(torch.float32) / a_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+            y = torch._scaled_mm(
+                x_fp8,
+                self.qweight.t(),
+                scale_a=a_scale,
+                scale_b=self.w_scale,
+                bias=self.bias,
+                out_dtype=torch.float16,
+                use_fast_accum=True,
+            )
+            return y.to(x.dtype).reshape(*orig_shape[:-1], self.out_features)
+        w_deq = (self.qweight.to(torch.float32) * self.w_scale).to(x.dtype)
+        b = self.bias.to(x.dtype) if self.bias is not None else None
+        return torch.nn.functional.linear(x, w_deq, b)
+
+
+def _install_fp8_video_vae_decoder_weights(video_vae: nn.Module, sd: dict[str, torch.Tensor]) -> int:
+    """Install pre-exported tensorwise FP8 weights (`__fp8_scale__`) into `video_vae.decoder` blocks."""
+    fp8_keys = [k for k in list(sd.keys()) if f"{k}.__fp8_scale__" in sd]
+    non_fp8_sd = {
+        k: v for k, v in sd.items() if (not k.endswith(".__fp8_scale__")) and (f"{k}.__fp8_scale__" not in sd)
+    }
+    video_vae.load_state_dict(non_fp8_sd, strict=False, assign=True)
+
+    installed = 0
+    for w_key in fp8_keys:
+        if not w_key.endswith(".weight"):
+            continue
+        mod_path = w_key[: -len(".weight")]
+        parts = mod_path.split(".")
+        parent: nn.Module = video_vae
+        for p in parts[:-1]:
+            parent = getattr(parent, p)
+        leaf_name = parts[-1]
+        bias_key = f"{mod_path}.bias"
+        bias_t = sd.get(bias_key)
+        fp8_mod = _FP8TensorwiseVAELinear(sd[w_key], sd[f"{w_key}.__fp8_scale__"], bias=bias_t)
+        setattr(parent, leaf_name, fp8_mod)
+        installed += 1
+    return installed
 
 
 def _write_video_mp4(
@@ -1057,6 +1303,9 @@ class LifecycleConfig:
     sparge_keep_ratio: float = 0.45
     sparge_step0_keep_ratio: float = 0.70
     sparge_local_band_blocks: int = 4
+    sparge_use_fp8_pv: bool = False
+    sparge_cdf_tau: float = 0.0
+    sparge_step_schedule: tuple[float, ...] = ()
     schedule_preset: str = "default"
     cache_mode: str = "none"
     quant_mode: str = "bf16"
@@ -1068,8 +1317,12 @@ class LifecycleConfig:
     chunked_ffn_rows: int = 8192
     vae_tile_batch_size: int = 0
     vae_int8_decoder: bool = False
+    vae_fp8_decoder: bool = False
+    vae_fp16_accumulation: bool = True
     compile_video_vae_decoder: bool = False
     decoder_only_vae_checkpoint: Path | str | None = None
+    fused_adaln: bool = True
+    host_ram_mode: str = "ring_buffer"
     use_nvenc: bool = True
     audio_velocity_gain_schedule: tuple[float, ...] = ()
     allow_synthetic_fallback: bool = False
@@ -1093,23 +1346,39 @@ class LifecycleConfig:
 
 
 class BlockSwapManager:
-    """Pinned-RAM + async copy-stream CPU <-> GPU block streaming hooks (`PROP-09` upgrade).
+    """Pinned-RAM + async copy-stream CPU <-> GPU block streaming hooks (`PROP-09` + `PROP-22` upgrade).
 
-    When running on CUDA:
-    - Pins offloaded CPU block parameter/buffer tensors once via `.pin_memory()`.
-    - Overlaps 1-block-ahead async H2D prefetch (`non_blocking=True`) on a dedicated copy stream.
-    - Restores pinned CPU shadow pointers on post-hook (zero D2H PCIe traffic for frozen weights).
+    Supports two `host_ram_mode` strategies on CUDA:
+    - `"ring_buffer"` (`PROP-22`, default for `> 2` offloaded blocks): Keeps offloaded blocks in regular
+      pageable CPU memory (eliminating `~21 GiB` duplicate `cudaHostAlloc` memory on 50-block swap!) and
+      streams through a 2-slot `256`-byte-aligned pinned staging ring buffer on a persistent 1-worker
+      background thread with strict per-slot `slot_h2d_done` CUDA event synchronization (`Fix 22-1`).
+    - `"pinned_all"`: Legacy Round-1/2 mode pinning every offloaded block up front.
     """
 
-    def __init__(self, num_resident_blocks: int = 34, execution_device: torch.device | str = "cuda:0") -> None:
+    def __init__(
+        self,
+        num_resident_blocks: int = 34,
+        execution_device: torch.device | str = "cuda:0",
+        host_ram_mode: str = "ring_buffer",
+    ) -> None:
         self.num_resident_blocks = max(0, int(num_resident_blocks))
         self.execution_device = torch.device(execution_device)
+        self.host_ram_mode = str(host_ram_mode or "ring_buffer")
         self._handles: list[Any] = []
         self._offloaded_indices: list[int] = []
         self._cpu_shadows: dict[int, tuple[dict[tuple[int, str], torch.Tensor], dict[tuple[int, str], torch.Tensor]]] = {}
         self._copy_stream: Any = None
         self._prefetched_idx: int | None = None
         self._blocks_ref: Any = None
+        self._prev_done_event: Any = None
+        # PROP-22 Fix 22-1: 2-slot pinned ring buffer state
+        self._ring_enabled: bool = False
+        self._ring_slots: list[torch.Tensor] = []
+        self._slot_h2d_done: list[Any] = []
+        self._prefetch_executor: Any = None
+        self._prefetch_future: Any = None
+        self._block_items: dict[int, list[tuple[Any, bool, str, torch.Tensor]]] = {}
 
     @staticmethod
     def _stage_block_to_device(blk: nn.Module, dev: torch.device) -> None:
@@ -1119,6 +1388,45 @@ class BlockSwapManager:
         for b in blk.buffers():
             if b.device != dev:
                 b.data = b.data.to(dev, non_blocking=(dev.type == "cuda"))
+
+    def _stage_block_via_ring_slot(self, idx: int, slot: int) -> None:
+        """Copy pageable block `idx` -> `256`-byte-aligned `pinned_slot[slot]` -> GPU on `_copy_stream`."""
+        ev = self._slot_h2d_done[slot]
+        if ev is not None:
+            ev.synchronize()
+            self._slot_h2d_done[slot] = None
+
+        ring_u8 = self._ring_slots[slot]
+        items = self._block_items[idx]
+        staged_views: list[tuple[Any, torch.Tensor]] = []
+        off = 0
+        for obj, _is_param, _name, cpu_t in items:
+            if cpu_t.numel() == 0:
+                staged_views.append((obj, cpu_t))
+                continue
+            nbytes = int(cpu_t.numel()) * int(cpu_t.element_size())
+            off = (off + 255) & ~255
+            pin_view = ring_u8[off : off + nbytes].view(cpu_t.dtype).view(cpu_t.shape)
+            pin_view.copy_(cpu_t)
+            staged_views.append((obj, pin_view))
+            off += nbytes
+
+        with torch.cuda.device(self.execution_device):
+            with torch.cuda.stream(self._copy_stream):
+                for obj, pin_view in staged_views:
+                    if pin_view.numel() == 0:
+                        obj.data = pin_view.to(self.execution_device)
+                    else:
+                        obj.data = pin_view.to(self.execution_device, non_blocking=True)
+                done_ev = torch.cuda.Event()
+                done_ev.record(self._copy_stream)
+                self._slot_h2d_done[slot] = done_ev
+
+    def _wait_prefetch_future(self) -> None:
+        fut = self._prefetch_future
+        if fut is not None:
+            self._prefetch_future = None
+            fut.result()
 
     def _restore_cpu_shadow(self, idx: int, blk: nn.Module) -> None:
         shadows = self._cpu_shadows.get(idx)
@@ -1138,6 +1446,8 @@ class BlockSwapManager:
                     b.data = sh
 
     def attach(self, transformer: nn.Module) -> list[int]:
+        from concurrent.futures import ThreadPoolExecutor
+
         self.detach()
         blocks = getattr(transformer, "transformer_blocks", None)
         if blocks is None or self.num_resident_blocks >= len(blocks):
@@ -1147,63 +1457,107 @@ class BlockSwapManager:
         use_cuda = self.execution_device.type == "cuda" and torch.cuda.is_available()
         self._copy_stream = torch.cuda.Stream(device=self.execution_device) if use_cuda else None
         self._prefetched_idx = None
-        self._prev_done_event: Any = None
+        self._prev_done_event = None
+
+        num_offloaded = len(blocks) - self.num_resident_blocks
+        use_ring = use_cuda and self.host_ram_mode == "ring_buffer" and num_offloaded > 2
+        self._ring_enabled = use_ring
 
         offloaded: list[int] = []
+        max_block_bytes = 0
         for idx in range(self.num_resident_blocks, len(blocks)):
             blk = blocks[idx]
             blk.to("cpu")
             p_map: dict[tuple[int, str], torch.Tensor] = {}
             b_map: dict[tuple[int, str], torch.Tensor] = {}
+            items: list[tuple[Any, bool, str, torch.Tensor]] = []
+            blk_bytes = 0
             for submod in blk.modules():
                 mid = id(submod)
                 for pname, p in submod.named_parameters(recurse=False):
-                    t = p.data.cpu()
-                    if use_cuda:
+                    t = p.data.cpu().contiguous()
+                    if use_cuda and not use_ring:
                         try:
                             t = t.pin_memory()
                         except Exception:
                             pass
                     p.data = t
                     p_map[(mid, pname)] = t
+                    items.append((p, True, pname, t))
+                    blk_bytes = ((blk_bytes + 255) & ~255) + int(t.numel()) * int(t.element_size())
                 for bname, b in submod.named_buffers(recurse=False):
-                    t = b.data.cpu()
-                    if use_cuda and t.numel() > 0:
+                    t = b.data.cpu().contiguous()
+                    if use_cuda and (not use_ring) and t.numel() > 0:
                         try:
                             t = t.pin_memory()
                         except Exception:
                             pass
                     b.data = t
                     b_map[(mid, bname)] = t
+                    items.append((b, False, bname, t))
+                    blk_bytes = ((blk_bytes + 255) & ~255) + int(t.numel()) * int(t.element_size())
             self._cpu_shadows[idx] = (p_map, b_map)
+            self._block_items[idx] = items
+            if blk_bytes > max_block_bytes:
+                max_block_bytes = blk_bytes
             offloaded.append(idx)
+
+        if use_ring and max_block_bytes > 0:
+            aligned_cap = (max_block_bytes + 4095) & ~4095
+            self._ring_slots = [
+                torch.empty((aligned_cap,), dtype=torch.uint8, pin_memory=True),
+                torch.empty((aligned_cap,), dtype=torch.uint8, pin_memory=True),
+            ]
+            self._slot_h2d_done = [None, None]
+            self._prefetch_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3_swap")
+            self._prefetch_future = None
+
+        for idx in offloaded:
+            blk = blocks[idx]
 
             def _pre_hook(module: nn.Module, args: tuple[Any, ...], b_idx: int = idx) -> None:
                 if not use_cuda:
                     return
                 with torch.cuda.device(self.execution_device):
-                    # Bound host-ahead queue depth to 1 block so record_stream buffers are reclaimed
-                    # before staging the next offloaded block (prevents multi-block allocator pile-up).
                     if self._prev_done_event is not None:
                         self._prev_done_event.synchronize()
                         self._prev_done_event = None
                     cur_stream = torch.cuda.current_stream(self.execution_device)
-                    if self._copy_stream is not None and self._prefetched_idx == b_idx:
-                        cur_stream.wait_stream(self._copy_stream)
-                        self._prefetched_idx = None
-                    self._stage_block_to_device(module, self.execution_device)
+                    if self._ring_enabled:
+                        if self._prefetched_idx == b_idx:
+                            self._wait_prefetch_future()
+                            if self._copy_stream is not None:
+                                cur_stream.wait_stream(self._copy_stream)
+                            self._prefetched_idx = None
+                        else:
+                            self._wait_prefetch_future()
+                            self._stage_block_via_ring_slot(b_idx, b_idx % 2)
+                            if self._copy_stream is not None:
+                                cur_stream.wait_stream(self._copy_stream)
+                    else:
+                        if self._copy_stream is not None and self._prefetched_idx == b_idx:
+                            cur_stream.wait_stream(self._copy_stream)
+                            self._prefetched_idx = None
+                        self._stage_block_to_device(module, self.execution_device)
+
                     for p in module.parameters():
                         if p.data.device == self.execution_device:
                             p.data.record_stream(cur_stream)
                     for b in module.buffers():
                         if b.data.device == self.execution_device:
                             b.data.record_stream(cur_stream)
-                    # 1-block-ahead async H2D prefetch on dedicated copy stream
+
                     nxt = b_idx + 1
                     if self._copy_stream is not None and nxt < len(blocks) and nxt >= self.num_resident_blocks:
-                        with torch.cuda.stream(self._copy_stream):
-                            self._stage_block_to_device(blocks[nxt], self.execution_device)
-                        self._prefetched_idx = nxt
+                        if self._ring_enabled and self._prefetch_executor is not None:
+                            self._prefetch_future = self._prefetch_executor.submit(
+                                self._stage_block_via_ring_slot, nxt, nxt % 2
+                            )
+                            self._prefetched_idx = nxt
+                        else:
+                            with torch.cuda.stream(self._copy_stream):
+                                self._stage_block_to_device(blocks[nxt], self.execution_device)
+                            self._prefetched_idx = nxt
 
             def _post_hook(module: nn.Module, args: tuple[Any, ...], output: Any, b_idx: int = idx) -> None:
                 if use_cuda:
@@ -1222,12 +1576,20 @@ class BlockSwapManager:
 
     def reset_state(self) -> None:
         """Synchronize in-flight streams/events and restore CPU shadows between prompts when `unload_after=False`."""
+        self._wait_prefetch_future()
         if self._prev_done_event is not None and torch.cuda.is_available():
             try:
                 self._prev_done_event.synchronize()
             except Exception:
                 pass
             self._prev_done_event = None
+        for i, ev in enumerate(self._slot_h2d_done):
+            if ev is not None and torch.cuda.is_available():
+                try:
+                    ev.synchronize()
+                except Exception:
+                    pass
+                self._slot_h2d_done[i] = None
         if self._copy_stream is not None and torch.cuda.is_available():
             try:
                 self._copy_stream.synchronize()
@@ -1240,6 +1602,13 @@ class BlockSwapManager:
         self._prefetched_idx = None
 
     def detach(self) -> None:
+        self._wait_prefetch_future()
+        if self._prefetch_executor is not None:
+            try:
+                self._prefetch_executor.shutdown(wait=True)
+            except Exception:
+                pass
+            self._prefetch_executor = None
         if self._copy_stream is not None and torch.cuda.is_available():
             try:
                 self._copy_stream.synchronize()
@@ -1254,9 +1623,24 @@ class BlockSwapManager:
                     self._restore_cpu_shadow(idx, self._blocks_ref[idx])
         self._offloaded_indices.clear()
         self._cpu_shadows.clear()
+        self._block_items.clear()
+        self._ring_slots.clear()
+        self._slot_h2d_done.clear()
+        self._ring_enabled = False
         self._copy_stream = None
         self._prefetched_idx = None
+        self._prev_done_event = None
         self._blocks_ref = None
+
+
+def _trim_host_heap() -> None:
+    """PROP-22C: Ask glibc to return freed multi-GB host arenas to the OS (`madvise(MADV_DONTNEED)`)."""
+    try:
+        import ctypes
+
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
 
 
 def release_stage_memory(
@@ -1280,6 +1664,7 @@ def release_stage_memory(
                 del obj
 
     gc.collect()
+    _trim_host_heap()
     cuda_emptied = False
     allocated_mib = 0.0
     if torch.cuda.is_available():
@@ -1441,6 +1826,9 @@ class LifecyclePipeline:
                 sparge_keep_ratio=float(acc.get("sparge_keep_ratio", 0.45)),
                 sparge_step0_keep_ratio=float(acc.get("sparge_step0_keep_ratio", 0.70)),
                 sparge_local_band_blocks=int(acc.get("sparge_local_band_blocks", 4)),
+                sparge_use_fp8_pv=bool(acc.get("sparge_use_fp8_pv", False)),
+                sparge_cdf_tau=float(acc.get("sparge_cdf_tau", 0.0)),
+                sparge_step_schedule=tuple(float(x) for x in acc.get("sparge_step_schedule") or ()),
                 schedule_preset=str(inf.get("schedule_preset", "default")),
                 cache_mode=str(acc.get("cache_mode", "none")),
                 quant_mode=str(mod.get("quant_mode", "bf16")),
@@ -1452,8 +1840,12 @@ class LifecyclePipeline:
                 chunked_ffn_rows=int(lc.get("chunked_ffn_rows", 8192)),
                 vae_tile_batch_size=int(lc.get("vae_tile_batch_size", 0)),
                 vae_int8_decoder=bool(lc.get("vae_int8_decoder", False)),
+                vae_fp8_decoder=bool(lc.get("vae_fp8_decoder", False)),
+                vae_fp16_accumulation=bool(lc.get("vae_fp16_accumulation", True)),
                 compile_video_vae_decoder=bool(lc.get("compile_video_vae_decoder", False)),
                 decoder_only_vae_checkpoint=lc.get("decoder_only_vae_checkpoint") or mod.get("decoder_only_vae_checkpoint"),
+                fused_adaln=bool(lc.get("fused_adaln", True)),
+                host_ram_mode=str(lc.get("host_ram_mode", "ring_buffer")),
                 use_nvenc=bool(lc.get("use_nvenc", True)),
                 audio_velocity_gain_schedule=tuple(float(g) for g in acc.get("audio_velocity_gain_schedule") or ()),
                 allow_synthetic_fallback=allow_synthetic_fallback,
@@ -1611,10 +2003,17 @@ class LifecyclePipeline:
                         blocks[idx].to(self.device)
                 else:
                     child.to(self.device)
-            self._block_swap_mgr = BlockSwapManager(num_resident_blocks=resident, execution_device=self.device)
+            self._block_swap_mgr = BlockSwapManager(
+                num_resident_blocks=resident,
+                execution_device=self.device,
+                host_ram_mode=self.config.host_ram_mode,
+            )
             self._block_swap_mgr.attach(model)
+            _trim_host_heap()
 
         _patch_low_vram_transformer_forward(model)
+        if self.config.fused_adaln and self.device.type == "cuda":
+            _patch_fused_adaln_transformer_blocks(model)
         return model
 
     def _load_video_vae_only(self, vae_cfg: dict[str, Any] | None) -> nn.Module:
@@ -1628,10 +2027,15 @@ class LifecyclePipeline:
         if v_dir is None or not v_dir.exists():
             raise FileNotFoundError(f"Video VAE directory not found: {v_dir}")
 
-        # PROP-17: Fast-load 4.52 GiB FP16 decoder-only safetensors when available (-5.8s Stage-3 load!)
+        # PROP-20D / PROP-17: Fast-load FP8 (2.26 GiB) or FP16 (4.52 GiB) decoder-only safetensors
         dec_ckpt = self._resolve_model_path(
             cfg_src.get("decoder_only_vae_checkpoint") or self.config.decoder_only_vae_checkpoint
         )
+        if self.config.vae_fp8_decoder:
+            fp8_cand = self.project_root / "outputs/quantized/video_vae_decoder_fp8.safetensors"
+            if dec_ckpt is None or not str(dec_ckpt).endswith("_fp8.safetensors"):
+                if fp8_cand.exists():
+                    dec_ckpt = fp8_cand
         if dec_ckpt is None:
             default_dec = self.project_root / "outputs/quantized/video_vae_decoder_fp16.safetensors"
             if default_dec.exists():
@@ -1649,8 +2053,12 @@ class LifecyclePipeline:
             except Exception:
                 video_vae = AutoencoderKLMiniMaxH3.from_config(vae_cfg_dict)
             sd = load_file(str(dec_ckpt), device="cpu")
-            video_vae.load_state_dict(sd, strict=False, assign=True)
+            if any(k.endswith(".__fp8_scale__") for k in sd.keys()):
+                _install_fp8_video_vae_decoder_weights(video_vae, sd)
+            else:
+                video_vae.load_state_dict(sd, strict=False, assign=True)
             del sd
+            _trim_host_heap()
         else:
             video_vae = AutoencoderKLMiniMaxH3.from_pretrained(
                 str(v_dir), torch_dtype=torch.float16, local_files_only=True
@@ -1942,6 +2350,12 @@ class LifecyclePipeline:
                 sparge_local_band_blocks=int(
                     (step_cfg or {}).get("sparge_local_band_blocks", self.config.sparge_local_band_blocks)
                 ),
+                sparge_use_fp8_pv=bool(
+                    (step_cfg or {}).get("sparge_use_fp8_pv", self.config.sparge_use_fp8_pv)
+                ),
+                sparge_cdf_tau=float(
+                    (step_cfg or {}).get("sparge_cdf_tau", self.config.sparge_cdf_tau)
+                ),
             )
             if cache_mode != "none":
                 cache_mgr = DualSpectrumCacheManager(sparse_cfg)
@@ -1973,6 +2387,15 @@ class LifecyclePipeline:
             vid_sigmas, vid_timesteps, aud_sigmas, aud_timesteps = compute_turbo8_6step_tail_sigmas(
                 self.config.video_shift, self.config.audio_shift
             )
+        elif schedule_preset == "turbo8_5step_tail":
+            lora_p = str(self.config.lora_checkpoint or self.model_paths.get("lora_checkpoint") or "")
+            if lora_p and "8step" not in lora_p.lower():
+                raise ValueError(
+                    f"schedule_preset='turbo8_5step_tail' requires 8-step Turbo LoRA, got {lora_p!r}"
+                )
+            vid_sigmas, vid_timesteps, aud_sigmas, aud_timesteps = compute_turbo8_5step_tail_sigmas(
+                self.config.video_shift, self.config.audio_shift
+            )
         else:
             vid_sigmas, vid_timesteps = compute_shifted_sigmas(steps, self.config.video_shift)
             aud_sigmas, aud_timesteps = compute_shifted_sigmas(steps, self.config.audio_shift)
@@ -1995,7 +2418,11 @@ class LifecyclePipeline:
         if transformer is not None and self.config.stage2_block_swap_blocks > 0 and self._block_swap_mgr is None:
             blocks = getattr(transformer, "transformer_blocks", [])
             resident = max(0, len(blocks) - self.config.stage2_block_swap_blocks)
-            self._block_swap_mgr = BlockSwapManager(num_resident_blocks=resident, execution_device=self.device)
+            self._block_swap_mgr = BlockSwapManager(
+                num_resident_blocks=resident,
+                execution_device=self.device,
+                host_ram_mode=self.config.host_ram_mode,
+            )
             self._block_swap_mgr.attach(transformer)
 
         rand_device = generator.device if generator is not None else self.device
@@ -2341,9 +2768,12 @@ class LifecyclePipeline:
                                 if sparse_cfg is not None and sparse_cfg.attention_backend == "sparge_sage":
                                     from minimax_h3_foundry.distill.sparse_cache import active_sparge_keep_ratio_context
 
-                                    step_keep = (
-                                        sparse_cfg.sparge_step0_keep_ratio if i == 0 else sparse_cfg.sparge_keep_ratio
-                                    )
+                                    if self.config.sparge_step_schedule and i < len(self.config.sparge_step_schedule):
+                                        step_keep = float(self.config.sparge_step_schedule[i])
+                                    else:
+                                        step_keep = (
+                                            sparse_cfg.sparge_step0_keep_ratio if i == 0 else sparse_cfg.sparge_keep_ratio
+                                        )
                                     sparge_ctx: Any = active_sparge_keep_ratio_context(step_keep)
                                 else:
                                     sparge_ctx = nullcontext()
@@ -2511,7 +2941,20 @@ class LifecyclePipeline:
                     l_mean = torch.tensor(v_cfg.latents_mean, device=self.device, dtype=v_lat.dtype).view(1, -1, 1, 1, 1)
                     l_std = torch.tensor(v_cfg.latents_std, device=self.device, dtype=v_lat.dtype).view(1, -1, 1, 1, 1)
                     v_lat = v_lat * l_std + l_mean
-                dec = video_vae.decode(v_lat, return_dict=False)[0]
+                # PROP-20D Path D2 (Fix 20-9): Strictly scoped allow_fp16_accumulation around video_vae.decode ONLY
+                prev_fp16_acc = None
+                if (
+                    self.config.vae_fp16_accumulation
+                    and self.device.type == "cuda"
+                    and hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation")
+                ):
+                    prev_fp16_acc = bool(torch.backends.cuda.matmul.allow_fp16_accumulation)
+                    torch.backends.cuda.matmul.allow_fp16_accumulation = True
+                try:
+                    dec = video_vae.decode(v_lat, return_dict=False)[0]
+                finally:
+                    if prev_fp16_acc is not None:
+                        torch.backends.cuda.matmul.allow_fp16_accumulation = prev_fp16_acc
                 del v_lat
                 if self.device.type == "cuda" and output_stem and self.config.output_dir is not None and dec.ndim == 5:
                     # PROP-17: In-place FP16 denorm -> uint8 on GPU (-3.9 GiB VRAM, 4x faster D2H!)
@@ -2536,6 +2979,32 @@ class LifecyclePipeline:
             release_stage_memory(self.components, ("video_vae",), device=self.device)
             video_vae = None
 
+        # PROP-20D Fix 20-11: Overlap hardware h264_nvenc encode (dedicated ASIC) with GPU Audio VAE decode!
+        video_path = None
+        audio_path = None
+        muxed_path = None
+        gpu_idx = int(self.device.index or 0) if self.device.type == "cuda" else 0
+        nvenc_executor = None
+        nvenc_future = None
+        out_dir = None
+        if output_stem and self.config.output_dir is not None:
+            out_dir = validate_path_under_home(self.config.output_dir, allow_missing=True)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            vid_payload = video_u8_cpu if video_u8_cpu is not None else video_tensor
+            if vid_payload is not None:
+                from concurrent.futures import ThreadPoolExecutor
+
+                video_path = out_dir / f"{output_stem}.mp4"
+                nvenc_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3_nvenc")
+                nvenc_future = nvenc_executor.submit(
+                    _write_video_mp4,
+                    vid_payload,
+                    video_path,
+                    fps=int(self.config.fps),
+                    use_nvenc=bool(self.config.use_nvenc),
+                    gpu_index=gpu_idx,
+                )
+
         # Stage 3b: Strict FP32 Audio VAE
         if sequential_low_vram and audio_vae is None and has_cfg_vaes:
             try:
@@ -2559,29 +3028,18 @@ class LifecyclePipeline:
                 audio_tensor = aud.float().permute(1, 0, 2).cpu()
                 del a_lat, aud
 
-        video_path = None
-        audio_path = None
-        muxed_path = None
-        gpu_idx = int(self.device.index or 0) if self.device.type == "cuda" else 0
-        if output_stem and self.config.output_dir is not None:
-            out_dir = validate_path_under_home(self.config.output_dir, allow_missing=True)
-            out_dir.mkdir(parents=True, exist_ok=True)
-            vid_payload = video_u8_cpu if video_u8_cpu is not None else video_tensor
-            if vid_payload is not None:
-                video_path = out_dir / f"{output_stem}.mp4"
-                _write_video_mp4(
-                    vid_payload,
-                    video_path,
-                    fps=int(self.config.fps),
-                    use_nvenc=bool(self.config.use_nvenc),
-                    gpu_index=gpu_idx,
-                )
-            if audio_tensor is not None:
+        try:
+            if out_dir is not None and output_stem and audio_tensor is not None:
                 audio_path = out_dir / f"{output_stem}.wav"
                 _write_audio_wav(audio_tensor, audio_path, sampling_rate=32000)
-            if video_path is not None and audio_path is not None:
+            if nvenc_future is not None:
+                nvenc_future.result()
+            if out_dir is not None and output_stem and video_path is not None and audio_path is not None:
                 muxed_path = out_dir / f"{output_stem}_av.mp4"
                 _mux_av_mp4(video_path, audio_path, muxed_path)
+        finally:
+            if nvenc_executor is not None:
+                nvenc_executor.shutdown(wait=True)
 
         if unload_after or sequential_low_vram:
             cleanup = release_stage_memory(self.components, ("video_vae", "audio_vae"), device=self.device)

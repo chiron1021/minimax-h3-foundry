@@ -110,6 +110,7 @@ class ConditioningAdapter(nn.Module):
         *,
         norm_eps: float = 1e-5,
         use_out_norm: bool = False,
+        dropout: float = 0.0,
     ) -> None:
         super().__init__()
         self.in_dim = int(in_dim)
@@ -122,6 +123,7 @@ class ConditioningAdapter(nn.Module):
         )
         self.w_gate = nn.Linear(self.in_dim, self.hidden_dim, bias=False)
         self.w_up = nn.Linear(self.in_dim, self.hidden_dim, bias=False)
+        self.drop = nn.Dropout(float(dropout)) if float(dropout) > 0.0 else nn.Identity()
         self.w_down = nn.Linear(self.hidden_dim, self.out_dim, bias=False)
         # Fix 18-3: Qwen3-VL hidden_states[50] is pre-norm (std ~ 2.2-4.8); default Identity preserves target norm
         self.out_norm: nn.Module = nn.RMSNorm(self.out_dim, eps=norm_eps) if use_out_norm else nn.Identity()
@@ -141,17 +143,16 @@ class ConditioningAdapter(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         normed = self.in_norm(hidden_states)
-        swiglu = F.silu(self.w_gate(normed)) * self.w_up(normed)
+        swiglu = self.drop(F.silu(self.w_gate(normed)) * self.w_up(normed))
         residual = self.proj_res(hidden_states)
         return self.out_norm(residual + self.w_down(swiglu))
 
 
 class MultiLayerGatedAdapter(nn.Module):
-    """PROP-18: Multi-layer gated student hidden-state fusion + pre-norm ConditioningAdapter (`d_s -> 5120`).
+    """PROP-18 & PROP-21 (v2): Multi-layer gated student hidden-state fusion + ConditioningAdapter (`d_s -> 5120`).
 
-    Combines `len(layer_indices)` intermediate Qwen3-VL-4B/8B layers (default `(24, 28, 32, 34)` for 36-layer
-    students) via learned softmax gates initialized peaked on the deepest layer, then projects via
-    `ConditioningAdapter(..., use_out_norm=False)` to match 32B `hidden_states[50]` scale & geometry.
+    When `preserve_input_norm=True` (`PROP-21 MC-ARA v2`), omits `layer_norms[i]` on the linear skip path so
+    per-token salience & attention-sink norms are preserved intact for `proj_res(fused_raw)`.
     """
 
     def __init__(
@@ -162,15 +163,22 @@ class MultiLayerGatedAdapter(nn.Module):
         layer_indices: tuple[int, ...] = (24, 28, 32, 34),
         *,
         norm_eps: float = 1e-5,
+        preserve_input_norm: bool = False,
+        dropout: float = 0.0,
     ) -> None:
         super().__init__()
         self.layer_indices = tuple(int(i) for i in layer_indices)
         self.in_dim = int(in_dim)
         self.out_dim = int(out_dim)
+        self.preserve_input_norm = bool(preserve_input_norm)
         init_logits = torch.zeros(len(self.layer_indices), dtype=torch.float32)
         init_logits[-1] = 2.0  # start biased toward deepest layer
         self.layer_logits = nn.Parameter(init_logits)
-        self.layer_norms = nn.ModuleList([nn.RMSNorm(self.in_dim, eps=norm_eps) for _ in self.layer_indices])
+        self.layer_norms = (
+            nn.ModuleList([nn.Identity() for _ in self.layer_indices])
+            if self.preserve_input_norm
+            else nn.ModuleList([nn.RMSNorm(self.in_dim, eps=norm_eps) for _ in self.layer_indices])
+        )
         self.layer_scales = nn.Parameter(torch.ones(len(self.layer_indices), dtype=torch.float32))
         self.adapter = ConditioningAdapter(
             in_dim=self.in_dim,
@@ -178,18 +186,23 @@ class MultiLayerGatedAdapter(nn.Module):
             hidden_dim=hidden_dim,
             norm_eps=norm_eps,
             use_out_norm=False,
+            dropout=dropout,
         )
+
+    def fuse_layers(self, layer_states: list[torch.Tensor] | tuple[torch.Tensor, ...]) -> torch.Tensor:
+        weights = torch.softmax(self.layer_logits, dim=0)
+        fused = None
+        for idx, h in enumerate(layer_states):
+            h_in = h if self.preserve_input_norm else self.layer_norms[idx](h)
+            term = (weights[idx] * self.layer_scales[idx]).to(h.dtype) * h_in
+            fused = term if fused is None else (fused + term)
+        assert fused is not None
+        return fused
 
     def forward(self, layer_states: list[torch.Tensor] | tuple[torch.Tensor, ...] | torch.Tensor) -> torch.Tensor:
         if isinstance(layer_states, torch.Tensor):
             return self.adapter(layer_states)
-        weights = torch.softmax(self.layer_logits, dim=0)
-        fused = None
-        for idx, h in enumerate(layer_states):
-            term = (weights[idx] * self.layer_scales[idx]).to(h.dtype) * self.layer_norms[idx](h)
-            fused = term if fused is None else (fused + term)
-        assert fused is not None
-        return self.adapter(fused)
+        return self.adapter(self.fuse_layers(layer_states))
 
 
 class _Int8StudentLinear(nn.Module):
@@ -256,10 +269,138 @@ def _apply_mc_ara_checkpoint_to_student(
         out_dim=int(meta.get("out_dim", MINIMAX_H3_TEXT_DIM)),
         hidden_dim=int(meta["hidden_dim"]),
         layer_indices=tuple(int(i) for i in meta["layer_indices"]),
+        preserve_input_norm=bool(meta.get("preserve_input_norm", False)),
     )
     adapter.load_state_dict(payload["adapter_state_dict"], strict=True)
     adapter.eval()
     return adapter
+
+
+def _load_mc_ara_w4_model_and_adapter(
+    w4_ckpt_path: str | Path,
+    config_path: str | Path,
+    *,
+    device: str | torch.device = "cuda:0",
+    torch_dtype: torch.dtype = torch.bfloat16,
+    load_visual: bool = False,
+) -> tuple[nn.Module, MultiLayerGatedAdapter]:
+    """PROP-21 Part C (Fix 21-3): Fast-load single-file `mc_ara_8b_w4.safetensors` (`~4.1 GiB` VRAM, `< 2 s` cold).
+
+    - Uses `bitsandbytes` `Linear4bit` (`NF4`, `compress_statistics=True`) directly from serialized packed quant_state.
+    - Strips `lm_head`, wraps `embed_tokens` in `_CPUOffloadedEmbedding` (`0 GiB` VRAM).
+    - Skips `model.visual.*` when `load_visual=False` (T2VA) and lazy-loads it if `keyframes` are passed (`FL2VA/Ref2VA`).
+    """
+    import bitsandbytes as bnb
+    from accelerate import init_empty_weights
+    from safetensors import safe_open
+    from transformers import AutoConfig, Qwen3VLForConditionalGeneration
+
+    exec_dev = torch.device(device)
+    w4_p = Path(w4_ckpt_path)
+    cfg = AutoConfig.from_pretrained(str(config_path), local_files_only=True)
+    with init_empty_weights(include_buffers=False):
+        model = Qwen3VLForConditionalGeneration(cfg)
+    model.lm_head = nn.Identity()
+
+    with safe_open(str(w4_p), framework="pt", device="cpu") as f:
+        meta_hdr = f.metadata() or {}
+        adapter_meta = json.loads(meta_hdr["mc_ara_adapter_meta"])
+        all_keys = list(f.keys())
+
+        # Group NF4 quantized linear bases (`<mod>.weight` + `<mod>.weight.<qstate_suffix>`)
+        nf4_bases: dict[str, list[str]] = {}
+        plain_keys: list[str] = []
+        adapter_sd: dict[str, torch.Tensor] = {}
+        for k in all_keys:
+            if k.startswith("__adapter__."):
+                adapter_sd[k[len("__adapter__.") :]] = f.get_tensor(k)
+                continue
+            if not load_visual and k.startswith("model.visual."):
+                continue
+            if ".weight.quant_state." in k or k.endswith(
+                (".weight.absmax", ".weight.quant_map", ".weight.nested_absmax", ".weight.nested_quant_map")
+            ):
+                base = k.split(".weight.", 1)[0]
+                nf4_bases.setdefault(base, []).append(k)
+            else:
+                plain_keys.append(k)
+
+        nf4_weight_keys = {f"{b}.weight" for b in nf4_bases}
+        non_nf4_sd: dict[str, torch.Tensor] = {}
+        for k in plain_keys:
+            if k in nf4_weight_keys:
+                continue
+            if k == "model.language_model.embed_tokens.weight":
+                continue
+            non_nf4_sd[k] = f.get_tensor(k)
+
+        # Load embed_tokens strictly on CPU (`_CPUOffloadedEmbedding`, 0.00 GiB VRAM!)
+        emb_w = f.get_tensor("model.language_model.embed_tokens.weight")
+        model.model.language_model.embed_tokens = _CPUOffloadedEmbedding(emb_w.to(torch_dtype))
+
+        # Install NF4 Linear4bit modules directly onto GPU
+        name_to_mod = dict(model.named_modules())
+        for base, qs_keys in nf4_bases.items():
+            parent_name, _, leaf = base.rpartition(".")
+            parent = name_to_mod[parent_name]
+            orig_lin = getattr(parent, leaf)
+            in_f = int(orig_lin.in_features)
+            out_f = int(orig_lin.out_features)
+            has_bias = f"{base}.bias" in non_nf4_sd
+            bias_t = non_nf4_sd.pop(f"{base}.bias") if has_bias else None
+
+            w_data = f.get_tensor(f"{base}.weight")
+            stats_dict: dict[str, Any] = {}
+            for qk in qs_keys:
+                sub_k = qk.split(".weight.", 1)[1]
+                stats_dict[sub_k] = f.get_tensor(qk)
+            with init_empty_weights():
+                lin4 = bnb.nn.Linear4bit(
+                    in_f,
+                    out_f,
+                    bias=has_bias,
+                    compute_dtype=torch_dtype,
+                    compress_statistics=True,
+                    quant_type="nf4",
+                )
+            lin4.weight = bnb.nn.Params4bit.from_prequantized(
+                data=w_data,
+                quantized_stats=stats_dict,
+                requires_grad=False,
+                device=exec_dev,
+                module=lin4,
+            )
+            if bias_t is not None:
+                lin4.bias = nn.Parameter(bias_t.to(device=exec_dev, dtype=torch_dtype), requires_grad=False)
+            setattr(parent, leaf, lin4)
+
+        # Load remaining non-quantized norms/biases/rotary params
+        if non_nf4_sd:
+            model.load_state_dict(non_nf4_sd, strict=False, assign=True)
+            for mod in model.modules():
+                if isinstance(mod, _CPUOffloadedEmbedding):
+                    continue
+                for pname, p in mod.named_parameters(recurse=False):
+                    if not p.is_meta and p.device != exec_dev and not isinstance(p, bnb.nn.Params4bit):
+                        p.data = p.data.to(device=exec_dev, dtype=torch_dtype if p.is_floating_point() else p.dtype)
+                for bname, b in mod.named_buffers(recurse=False):
+                    if not b.is_meta and b.device != exec_dev:
+                        b.data = b.data.to(device=exec_dev)
+
+    adapter = MultiLayerGatedAdapter(
+        in_dim=int(adapter_meta["in_dim"]),
+        out_dim=int(adapter_meta.get("out_dim", MINIMAX_H3_TEXT_DIM)),
+        hidden_dim=int(adapter_meta["hidden_dim"]),
+        layer_indices=tuple(int(i) for i in adapter_meta["layer_indices"]),
+        preserve_input_norm=bool(adapter_meta.get("preserve_input_norm", True)),
+    )
+    adapter.load_state_dict(adapter_sd, strict=True)
+    adapter.to(device=exec_dev, dtype=torch.float32).eval()
+    model._mc_ara_w4_path = str(w4_p)  # type: ignore[attr-defined]
+    model._mc_ara_w4_config_path = str(config_path)  # type: ignore[attr-defined]
+    model._mc_ara_w4_has_visual = bool(load_visual)  # type: ignore[attr-defined]
+    model.eval()
+    return model, adapter
 
 
 def _centered_linear_cka(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -662,15 +803,32 @@ class Qwen3VLAdapterLoader:
         ckpt_p = self._check_path(checkpoint_path) if checkpoint_path is not None else None
         if ckpt_p is not None and ckpt_p.is_file() and ckpt_p.suffix == ".safetensors":
             if config_path is None:
-                raise ValueError("config_path is required when loading a Comfy-Org single-file text encoder.")
-            model = self.instantiate_comfy_qwen3vl_model(
-                ckpt_p,
-                config_path,
-                device=device,
-                torch_dtype=torch_dtype,
-                keep_embed_on_cpu=keep_embed_on_cpu,
-                low_vram_mode=low_vram_mode,
-            )
+                raise ValueError("config_path is required when loading a single-file text encoder.")
+            is_mc_ara_w4 = False
+            try:
+                from safetensors import safe_open
+
+                with safe_open(str(ckpt_p), framework="pt", device="cpu") as _sf:
+                    is_mc_ara_w4 = (_sf.metadata() or {}).get("format") == "mc_ara_w4_nf4"
+            except Exception:
+                is_mc_ara_w4 = False
+            if is_mc_ara_w4:
+                model, self.adapter = _load_mc_ara_w4_model_and_adapter(
+                    ckpt_p,
+                    config_path,
+                    device=device,
+                    torch_dtype=torch_dtype,
+                    load_visual=False,
+                )
+            else:
+                model = self.instantiate_comfy_qwen3vl_model(
+                    ckpt_p,
+                    config_path,
+                    device=device,
+                    torch_dtype=torch_dtype,
+                    keep_embed_on_cpu=keep_embed_on_cpu,
+                    low_vram_mode=low_vram_mode,
+                )
         elif ckpt_p is not None and ckpt_p.is_dir():
             model = Qwen3VLForConditionalGeneration.from_pretrained(
                 str(ckpt_p), torch_dtype=torch_dtype, local_files_only=True, use_kernels=False
@@ -719,6 +877,15 @@ class Qwen3VLAdapterLoader:
         token_ids: list[int] = []
         token_tags: list[int] = []
         if keyframes:
+            # Fix 21-3: Lazy-load model.visual.* for MC-ARA-W4 when FL2VA/Ref2VA keyframes are provided!
+            if getattr(model, "_mc_ara_w4_path", None) and not getattr(model, "_mc_ara_w4_has_visual", True):
+                model, self.adapter = _load_mc_ara_w4_model_and_adapter(
+                    model._mc_ara_w4_path,
+                    model._mc_ara_w4_config_path,
+                    device=device,
+                    torch_dtype=torch_dtype,
+                    load_visual=True,
+                )
             vision = processor.image_processor(images=keyframes, return_tensors="pt")
             image_grid_thw = vision["image_grid_thw"]
             vision_inputs = {"pixel_values": vision["pixel_values"], "image_grid_thw": image_grid_thw}

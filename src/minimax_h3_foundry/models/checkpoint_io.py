@@ -657,6 +657,7 @@ def convert_minimax_h3_state_dict(
     reverse_convrot: bool = False,
     target_dtype: torch.dtype = torch.bfloat16,
     keep_fused_qkv: bool = False,
+    consume_input: bool = False,
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
     """Convert raw Comfy-Org or Diffusers MiniMax-H3 state dict to canonical Diffusers keys."""
     if qkv_layout not in ("stacked", "interleaved"):
@@ -669,7 +670,9 @@ def convert_minimax_h3_state_dict(
     t_grid: torch.Tensor | None = None
     remapped_meta: dict[str, ComfyQuantTensorMeta] = {}
 
-    for raw_key, tensor in state_dict.items():
+    raw_keys = list(state_dict.keys())
+    for raw_key in raw_keys:
+        tensor = state_dict.pop(raw_key) if consume_input else state_dict[raw_key]
         clean_key = _strip_common_prefixes(raw_key)
 
         if clean_key.endswith((
@@ -756,7 +759,9 @@ def convert_minimax_h3_state_dict(
         if new_key.endswith(".ff.net.0.proj.weight") and ".mlp.fc1." in clean_key:
             num_rows = val.shape[0]
             gate, value = torch.chunk(val, 2, dim=0)
-            val = torch.cat([value, gate], dim=0).contiguous()
+            swapped = torch.cat([value, gate], dim=0).contiguous()
+            del val, gate, value
+            val = swapped
             if new_key in remapped_meta:
                 m = remapped_meta[new_key]
                 m.weight_scale = _swap_halves_row_scale(m.weight_scale, num_rows)
@@ -765,6 +770,7 @@ def convert_minimax_h3_state_dict(
                 m.weight_s_rel = _swap_halves_row_scale(m.weight_s_rel, num_rows)
 
         converted[new_key] = val
+        del tensor
 
     info = {
         "adaln_t_table": adaln_t_table,
@@ -874,7 +880,9 @@ class UnifiedCheckpointLoader:
             dequantize=dequantize,
             reverse_convrot=reverse_convrot,
             keep_fused_qkv=keep_fused_qkv,
+            consume_input=True,
         )
+        raw_sd.clear()
         cfg = dict(MINIMAX_H3_CONFIG)
         if info.get("norm_out_table") is not None:
             cfg["_norm_out_table"] = info["norm_out_table"]

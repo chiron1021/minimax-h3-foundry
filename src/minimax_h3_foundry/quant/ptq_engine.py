@@ -762,6 +762,7 @@ class QuantizedLinear(nn.Module):
         *,
         out_buf: torch.Tensor | None = None,
         row_indices: torch.Tensor | None = None,
+        fuse_b4: bool = False,
     ) -> torch.Tensor:
         m = int(x_2d.shape[0])
         out = out_buf if out_buf is not None else torch.empty((m, self.out_features), dtype=out_dtype, device=x_2d.device)
@@ -771,6 +772,7 @@ class QuantizedLinear(nn.Module):
         from minimax_h3_foundry.quant.triton_int8_epilogue import (
             HAS_TRITON as _HAS_TRITON_EPILOGUE,
             triton_dynamic_row_quant_int8,
+            triton_fused_b4_quant_int8,
             triton_int32_rescale_epilogue,
         )
 
@@ -782,10 +784,14 @@ class QuantizedLinear(nn.Module):
             if ws_f.ndim == 2 and ws_f.shape[1] == 1:
                 ws_f = ws_f.squeeze(-1)
             bias_f = self.bias.to(device=x_2d.device, dtype=torch.float32) if self.bias is not None else None
+            use_fused_b4 = fuse_b4 and (self.in_features % 256 == 0)
             for start in range(0, m, chunk_m):
                 end = min(start + chunk_m, m)
                 cm = end - start
-                x_int8, x_scale = triton_dynamic_row_quant_int8(x_2d[start:end])
+                if use_fused_b4:
+                    x_int8, x_scale = triton_fused_b4_quant_int8(x_2d[start:end])
+                else:
+                    x_int8, x_scale = triton_dynamic_row_quant_int8(x_2d[start:end])
                 acc_i32 = torch._int_mm(x_int8, w_t)
                 del x_int8
                 if row_indices is not None:
@@ -836,8 +842,16 @@ class QuantizedLinear(nn.Module):
         self,
         x_rot: torch.Tensor,
         token_tags: torch.Tensor | None,
+        *,
+        fuse_b4: bool = False,
+        apply_as_svd: bool = False,
     ) -> torch.Tensor | None:
-        """Fast CUDA `torch._int_mm` path for `int8_convrot` splitting out protected audio rows."""
+        """Fast CUDA `torch._int_mm` path for `int8_convrot` splitting out protected audio rows.
+
+        When `fuse_b4=True`, `x_rot` is UNROTATED; non-audio rows fuse `B4^{⊗4} + INT8 quant`
+        in registers inside Triton (eliminating the full `387 MiB` `x_rot` buffer!), while the
+        tiny `~414` audio rows are rotated once for exact Split-INT8 + `AS-SVD`.
+        """
         if (
             not x_rot.is_cuda
             or getattr(self, "_comfy_raw_format", None) == "w6a8_int8"
@@ -863,7 +877,11 @@ class QuantizedLinear(nn.Module):
             x_2d = x_rot.reshape(-1, self.in_features)
             if x_2d.shape[0] <= 16:
                 return None
-            return self._cuda_int8_mm_2d(x_2d, compute_dtype).reshape(*x_rot.shape[:-1], self.out_features).to(x_rot.dtype)
+            return (
+                self._cuda_int8_mm_2d(x_2d, compute_dtype, fuse_b4=fuse_b4)
+                .reshape(*x_rot.shape[:-1], self.out_features)
+                .to(x_rot.dtype)
+            )
 
         # Isolate protected audio rows (`token_tags == 2`) while running 98.75% of tokens via _int_mm
         split = _get_cached_audio_split(token_tags, x_rot.device)
@@ -871,46 +889,129 @@ class QuantizedLinear(nn.Module):
             x_2d = x_rot.reshape(-1, self.in_features)
             if x_2d.shape[0] <= 16:
                 return None
-            return self._cuda_int8_mm_2d(x_2d, compute_dtype).reshape(*x_rot.shape[:-1], self.out_features).to(x_rot.dtype)
+            return (
+                self._cuda_int8_mm_2d(x_2d, compute_dtype, fuse_b4=fuse_b4)
+                .reshape(*x_rot.shape[:-1], self.out_features)
+                .to(x_rot.dtype)
+            )
 
         _has_aud, has_na, na_idx, aud_idx, non_aud_mask, aud_mask, is_contig_aud, a0, a1 = split
         out = x_rot.new_empty((*x_rot.shape[:-1], self.out_features), dtype=compute_dtype)
+
+        def _aud_mm(x_aud_raw: torch.Tensor) -> torch.Tensor:
+            x_aud_b = (
+                apply_convrot(x_aud_raw, block_size=self.cfg.rotation_block_size, kind=self.cfg.convrot_kind)
+                if fuse_b4
+                else x_aud_raw
+            )
+            y_aud = self._cuda_split_int8_audio_mm(x_aud_b, compute_dtype)
+            if apply_as_svd and self.as_svd_u.numel() > 0:
+                u = self.as_svd_u.to(device=y_aud.device, dtype=compute_dtype)
+                v = self.as_svd_v.to(device=y_aud.device, dtype=compute_dtype)
+                y_aud = (y_aud.to(compute_dtype) + F.linear(F.linear(x_aud_b.to(compute_dtype), v), u)).to(compute_dtype)
+            return y_aud
 
         # PROP-15 Part B: Zero-copy contiguous slicing when audio forms a single span [a0:a1) (standard MiniMax-H3)
         if x_rot.ndim == 3 and x_rot.shape[0] == 1 and is_contig_aud:
             s_tot = int(x_rot.shape[1])
             if a0 > 0:
-                self._cuda_int8_mm_2d(x_rot[0, :a0], compute_dtype, out_buf=out[0, :a0])
+                self._cuda_int8_mm_2d(x_rot[0, :a0], compute_dtype, out_buf=out[0, :a0], fuse_b4=fuse_b4)
             if a1 < s_tot:
-                self._cuda_int8_mm_2d(x_rot[0, a1:], compute_dtype, out_buf=out[0, a1:])
-            out[0, a0:a1] = self._cuda_split_int8_audio_mm(x_rot[0, a0:a1], compute_dtype)
+                self._cuda_int8_mm_2d(x_rot[0, a1:], compute_dtype, out_buf=out[0, a1:], fuse_b4=fuse_b4)
+            out[0, a0:a1] = _aud_mm(x_rot[0, a0:a1])
             return out.to(x_rot.dtype)
 
         if has_na:
             if x_rot.ndim == 3 and x_rot.shape[0] == 1:
                 x_na = x_rot[0].index_select(0, na_idx)
-                self._cuda_int8_mm_2d(x_na, compute_dtype, out_buf=out[0], row_indices=na_idx)
+                self._cuda_int8_mm_2d(x_na, compute_dtype, out_buf=out[0], row_indices=na_idx, fuse_b4=fuse_b4)
                 del x_na
             else:
                 x_na = x_rot[..., non_aud_mask, :].reshape(-1, self.in_features)
-                out[..., non_aud_mask, :] = self._cuda_int8_mm_2d(x_na, compute_dtype).reshape(
-                    *x_rot.shape[:-2], int(na_idx.numel()), self.out_features
-                )
+                out[..., non_aud_mask, :] = self._cuda_int8_mm_2d(
+                    x_na, compute_dtype, fuse_b4=fuse_b4
+                ).reshape(*x_rot.shape[:-2], int(na_idx.numel()), self.out_features)
                 del x_na
 
-        # PROP-09 Mechanism C (Fixes 9C-1..3): Zero-dequant single-call fused 2*M_aud Split-INT8 Audio GEMM!
-        # Achieves ~14-bit activation dynamic range (1.7x more accurate than BF16 weight dequant!) while
-        # eliminating 180.9 GB/step of HBM BF16 weight dequantization & 308 MB transient allocations.
         if x_rot.ndim == 3 and x_rot.shape[0] == 1:
             x_aud = x_rot[0].index_select(0, aud_idx)
-            out[0].index_copy_(0, aud_idx, self._cuda_split_int8_audio_mm(x_aud, compute_dtype))
+            out[0].index_copy_(0, aud_idx, _aud_mm(x_aud))
         else:
             x_aud = x_rot[..., aud_mask, :].reshape(-1, self.in_features)
-            out[..., aud_mask, :] = self._cuda_split_int8_audio_mm(x_aud, compute_dtype).reshape(
+            out[..., aud_mask, :] = _aud_mm(x_aud).reshape(
                 *x_rot.shape[:-2], int(aud_idx.numel()), self.out_features
             )
 
         return out.to(x_rot.dtype)
+
+    def _get_rotated_lora_a(self, compute_dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+        """PROP-20B (Fix 20-4): Lazily compute & cache `A_rot = apply_convrot(lora_a_buf)` (`K=K^T`)."""
+        cache_key = (self.lora_a_buf.data_ptr(), device, compute_dtype)
+        if getattr(self, "_lora_a_rot_cache_key", None) != cache_key:
+            la = self.lora_a_buf.to(device=device, dtype=compute_dtype)
+            la_rot = apply_convrot(
+                la, block_size=self.cfg.rotation_block_size, kind=self.cfg.convrot_kind
+            ).contiguous()
+            self._lora_a_rot_cache = la_rot
+            self._lora_a_rot_cache_key = cache_key
+        return self._lora_a_rot_cache
+
+    def forward_from_prequant(
+        self,
+        q_mid: torch.Tensor,
+        s_mid: torch.Tensor,
+        x_aud_rot_bf16: torch.Tensor | None,
+        *,
+        m_orig: int,
+        audio_span: tuple[int, int] | None,
+        orig_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """PROP-20B (Fix 20-5): Execute `fc2` directly from pre-quantized `(q_mid, s_mid)` + exact BF16 audio rows."""
+        from minimax_h3_foundry.quant.triton_int8_epilogue import triton_int32_rescale_epilogue
+
+        compute_dtype = orig_dtype if orig_dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+        dev = q_mid.device
+        out = torch.empty((m_orig, self.out_features), dtype=compute_dtype, device=dev)
+        w_t = self.qweight.t()
+        ws_f = self.w_scale.to(device=dev, dtype=torch.float32)
+        if ws_f.ndim == 2 and ws_f.shape[1] == 1:
+            ws_f = ws_f.squeeze(-1)
+        bias_f = self.bias.to(device=dev, dtype=torch.float32) if self.bias is not None else None
+
+        # 1. INT8 _int_mm over all m_orig rows directly from pre-quantized q_mid (zero extra HBM quant!)
+        acc_i32 = torch._int_mm(q_mid, w_t)
+        triton_int32_rescale_epilogue(acc_i32, s_mid, ws_f, bias_f, out, m_orig, row_indices=None)
+        del acc_i32
+
+        # 2. Overwrite protected audio span [a0:a1) with exact Split-INT8 + AS-SVD on exact BF16 x_aud_rot_bf16
+        a0, a1 = (0, 0)
+        if x_aud_rot_bf16 is not None and audio_span is not None and audio_span[1] > audio_span[0]:
+            a0, a1 = int(audio_span[0]), int(audio_span[1])
+            y_aud = self._cuda_split_int8_audio_mm(x_aud_rot_bf16, compute_dtype)
+            if self.as_svd_u.numel() > 0:
+                u = self.as_svd_u.to(device=dev, dtype=compute_dtype)
+                v = self.as_svd_v.to(device=dev, dtype=compute_dtype)
+                y_aud = (y_aud + F.linear(F.linear(x_aud_rot_bf16.to(compute_dtype), v), u)).to(compute_dtype)
+            out[a0:a1] = y_aud
+
+        # 3. Buffer-resident Turbo LoRA via pre-rotated A_rot (L2-chunked 2048 rows for non-audio, exact BF16 for audio!)
+        if self.lora_a_buf.numel() > 0 and self.lora_b_buf.numel() > 0:
+            la_rot = self._get_rotated_lora_a(compute_dtype, dev)
+            lb_c = self.lora_b_buf.to(device=dev, dtype=compute_dtype)
+            chunk_lora = 2048
+            for s in range(0, m_orig, chunk_lora):
+                e = min(s + chunk_lora, m_orig)
+                x_deq = q_mid[s:e].to(compute_dtype) * s_mid[s:e, None].to(compute_dtype)
+                if x_aud_rot_bf16 is not None and a1 > a0:
+                    ov0 = max(s, a0)
+                    ov1 = min(e, a1)
+                    if ov1 > ov0:
+                        x_deq[ov0 - s : ov1 - s] = x_aud_rot_bf16[ov0 - a0 : ov1 - a0].to(compute_dtype)
+                h = F.linear(x_deq, la_rot)
+                out[s:e].addmm_(h, lb_c.t(), alpha=self._lora_buf_scale)
+                del x_deq, h
+
+        return out.to(orig_dtype)
 
     def _cuda_split_int8_audio_mm(
         self,

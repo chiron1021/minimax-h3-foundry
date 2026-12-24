@@ -86,6 +86,8 @@ class SparseAndCacheConfig:
     sparge_keep_ratio: float = 0.45
     sparge_step0_keep_ratio: float = 0.70
     sparge_local_band_blocks: int = 4
+    sparge_use_fp8_pv: bool = False
+    sparge_cdf_tau: float = 0.0
     tile_align_text_audio: int = 64
     tile_align_video: int = 128
     block_size: int = 64
@@ -316,6 +318,8 @@ class VEDAModalityAwareAttention(nn.Module):
                                 ta_len=ta_len,
                                 keep_ratio=float(eff_keep),
                                 local_band_blocks=int(self.config.sparge_local_band_blocks),
+                                use_fp8_pv=bool(self.config.sparge_use_fp8_pv),
+                                cdf_tau=float(self.config.sparge_cdf_tau),
                             )
                 except Exception as exc:
                     if not getattr(self, "_warned_sparge_fallback", False):

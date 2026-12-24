@@ -41,6 +41,11 @@ ACOUSTIC_KEYWORDS = (
     "chirp", "bark", "meow", "applause", "echo", "melody", "rhythm", "crackle", "sizzle", "hum",
     "声", "音", "说", "唱", "笑", "哭", "雨", "风", "雷", "琴", "鼓", "歌", "喊", "叹", "滴", "响", "鸣",
 )
+FOLEY_KEYWORDS = (
+    "rain", "pour", "clink", "breeze", "rustle", "whisper", "drip", "trickle", "splash", "water",
+    "wind", "simmer", "crackle", "footstep", "page", "brush", "chime", "steam", "hiss", "quiet",
+    "雨", "风", "水", "滴", "轻", "沙沙", "倒", "茶", "冰", "叶", "纸", "微", "溪", "潮",
+)
 
 
 def _load_eval_forbidden_texts(project_root: Path) -> set[str]:
@@ -209,13 +214,35 @@ def _compute_acoustic_token_mask(tokenizer: Any, token_ids: list[int], token_tag
     return mask
 
 
+def _compute_token_weight_vector(tokenizer: Any, token_ids: list[int], token_tags: list[int]) -> torch.Tensor:
+    """Per-token weights: `4.0` on subtle foley/ambient tokens, `3.0` on speech/audio/vision tokens, `1.0` else."""
+    w = torch.ones(len(token_ids), dtype=torch.float16)
+    for idx, (tid, tag) in enumerate(zip(token_ids, token_tags)):
+        if tag != 1:
+            w[idx] = 3.0
+            continue
+        piece = tokenizer.decode([tid]).lower()
+        if any(kw in piece for kw in FOLEY_KEYWORDS):
+            w[idx] = 4.0
+        elif any(kw in piece for kw in ACOUSTIC_KEYWORDS) or '"' in piece or "“" in piece or "”" in piece:
+            w[idx] = 3.0
+    return w
+
+
 @torch.no_grad()
 def run_cache_phase(args: argparse.Namespace, project_root: Path) -> int:
     device = torch.device(f"cuda:{args.gpu}" if torch.cuda.is_available() else "cpu")
     cache_dir = validate_path_under_home(project_root / args.cache_dir, allow_missing=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    corpus = build_disjoint_corpus(project_root, num_text=args.num_text, num_vision=args.num_vision, seed=args.seed)
+    if args.corpus_json:
+        cpath = validate_path_under_home(
+            project_root / args.corpus_json if not Path(args.corpus_json).is_absolute() else args.corpus_json
+        )
+        raw_c = json.loads(cpath.read_text(encoding="utf-8"))
+        corpus = raw_c["records"] if isinstance(raw_c, dict) else raw_c
+    else:
+        corpus = build_disjoint_corpus(project_root, num_text=args.num_text, num_vision=args.num_vision, seed=args.seed)
     shard_items = [it for idx, it in enumerate(corpus) if idx % args.num_shards == args.shard_idx]
     print(f"[MC-ARA Cache] GPU {args.gpu} shard {args.shard_idx}/{args.num_shards}: {len(shard_items)} prompts")
 
@@ -269,16 +296,20 @@ def run_cache_phase(args: argparse.Namespace, project_root: Path) -> int:
             )
         token_ids += tokenizer(prompt, add_special_tokens=False)["input_ids"]
         ac_mask = _compute_acoustic_token_mask(tokenizer, token_ids, tags.tolist())
+        tok_weights = _compute_token_weight_vector(tokenizer, token_ids, tags.tolist())
 
         records.append(
             {
                 "id": item["id"],
                 "prompt": prompt,
-                "language": item["language"],
-                "has_vision": bool(item["has_vision"]),
+                "language": item.get("language", "en"),
+                "domain": item.get("domain", "default"),
+                "split": item.get("split", "train"),
+                "has_vision": bool(item.get("has_vision", False)),
                 "vision_seed": item.get("vision_seed"),
                 "token_tags": tags.to(torch.int8),
                 "acoustic_mask": ac_mask,
+                "token_weights": tok_weights,
                 "target": embeds[0].to(torch.float16).contiguous(),  # (S, 5120)
             }
         )
@@ -352,12 +383,17 @@ def _normalized_mc_ara_loss(
     target: torch.Tensor,
     acoustic_mask: torch.Tensor,
     *,
+    token_weights: torch.Tensor | None = None,
     acoustic_weight: float = 3.0,
+    cka_weight: float = 0.0,
 ) -> tuple[torch.Tensor, float, float]:
-    """Scale-balanced MC-ARA loss: weighted (1 - cos) + normalized MSE + norm-ratio + acoustic parity."""
+    """Scale-balanced MC-ARA loss: weighted (1 - cos) + normalized MSE + norm-ratio + optional CKA."""
     pred_f = pred.float()
     tgt_f = target.float()
-    w = torch.where(acoustic_mask.to(pred_f.device), float(acoustic_weight), 1.0)
+    if token_weights is not None:
+        w = token_weights.to(device=pred_f.device, dtype=torch.float32)
+    else:
+        w = torch.where(acoustic_mask.to(pred_f.device), float(acoustic_weight), 1.0)
     w_norm = w / w.mean().clamp(min=1e-8)
 
     cos_tok = F.cosine_similarity(pred_f, tgt_f, dim=-1)
@@ -367,15 +403,61 @@ def _normalized_mc_ara_loss(
     rel_mse_tok = (pred_f - tgt_f).pow(2).mean(dim=-1) / tgt_rms2
     l2_loss = (rel_mse_tok * w_norm).mean()
 
-    # Preserve exact per-token L2 norm magnitude (critical for MiniMax-H3 pre-norm hidden_states[50])
     p_norm = pred_f.norm(dim=-1)
     t_norm = tgt_f.norm(dim=-1).clamp(min=1e-4)
     mag_loss = (((p_norm - t_norm) / t_norm).pow(2) * w_norm).mean()
 
     loss = cos_loss + 0.5 * l2_loss + 0.15 * mag_loss
+    if cka_weight > 0.0 and pred_f.shape[0] >= 4:
+        from minimax_h3_foundry.models.text_encoder_adapter import _centered_linear_cka
+
+        loss = loss + float(cka_weight) * (1.0 - _centered_linear_cka(pred_f, tgt_f))
     mean_cos = float(cos_tok.detach().mean().item())
     rel_l2 = float(((pred_f - tgt_f).norm() / tgt_f.norm().clamp(min=1e-6)).detach().item())
     return loss, mean_cos, rel_l2
+
+
+def _load_frozen_context_refiner(project_root: Path, dit_ckpt_rel: str, device: torch.device) -> tuple[nn.Module, nn.Module]:
+    """PROP-21 Fix 21-1: Load ONLY frozen BF16 `context_embedder` + `token_refiner` (`~1.49 GiB`, `keep_fused_qkv=False`)."""
+    from accelerate import init_empty_weights
+    from diffusers.models.transformers import MiniMaxH3Transformer3DModel
+    from safetensors import safe_open
+
+    from minimax_h3_foundry.models.checkpoint_io import convert_minimax_h3_state_dict
+
+    t_cfg_dir = project_root / "models/MiniMax-H3/transformer"
+    cfg = MiniMaxH3Transformer3DModel.load_config(str(t_cfg_dir), local_files_only=True)
+    with init_empty_weights(include_buffers=False):
+        full_m = MiniMaxH3Transformer3DModel.from_config(cfg)
+    ctx_emb = full_m.context_embedder
+    tok_ref = full_m.token_refiner
+    del full_m
+
+    ckpt_p = project_root / dit_ckpt_rel
+    raw_sub: dict[str, torch.Tensor] = {}
+    with safe_open(str(ckpt_p), framework="pt", device="cpu") as f:
+        for k in f.keys():
+            if (
+                "condition_proj" in k
+                or "txt_in" in k
+                or "context_embedder" in k
+                or "token_refiner" in k
+                or "txt_refiner" in k
+            ):
+                raw_sub[k] = f.get_tensor(k)
+    conv, _ = convert_minimax_h3_state_dict(
+        raw_sub, qkv_layout="stacked", allow_pruned_adaln=True, dequantize=True, keep_fused_qkv=False
+    )
+    ce_sd = {k[len("context_embedder.") :]: v for k, v in conv.items() if k.startswith("context_embedder.")}
+    tr_sd = {k[len("token_refiner.") :]: v for k, v in conv.items() if k.startswith("token_refiner.")}
+    ctx_emb.load_state_dict(ce_sd, strict=True, assign=True)
+    tok_ref.load_state_dict(tr_sd, strict=True, assign=True)
+    ctx_emb = ctx_emb.to(device=device, dtype=torch.bfloat16).eval()
+    tok_ref = tok_ref.to(device=device, dtype=torch.bfloat16).eval()
+    for p in list(ctx_emb.parameters()) + list(tok_ref.parameters()):
+        p.requires_grad_(False)
+    print(f"[MC-ARA v2] Loaded frozen BF16 context_embedder ({len(ce_sd)} keys) + token_refiner ({len(tr_sd)} keys).")
+    return ctx_emb, tok_ref
 
 
 def run_train_phase(args: argparse.Namespace, project_root: Path) -> int:
@@ -392,9 +474,15 @@ def run_train_phase(args: argparse.Namespace, project_root: Path) -> int:
         all_records.extend(torch.load(str(sf), map_location="cpu", weights_only=False)["records"])
     print(f"[MC-ARA Train] Loaded {len(all_records)} cached teacher samples from {len(shard_files)} shards.")
 
-    val_size = min(100, max(20, len(all_records) // 10))
-    val_records = all_records[:val_size]
-    train_records = all_records[val_size:]
+    ood_records = [r for r in all_records if r.get("split") == "val_ood"]
+    if ood_records:
+        val_records = ood_records
+        train_records = [r for r in all_records if r.get("split") != "val_ood"]
+        print(f"[MC-ARA Train] Using concept-disjoint OOD split: train={len(train_records)}, val_ood={len(val_records)}")
+    else:
+        val_size = min(100, max(20, len(all_records) // 10))
+        val_records = all_records[:val_size]
+        train_records = all_records[val_size:]
 
     student_dir = project_root / (
         "models/Qwen3-VL-4B-Instruct" if args.student == "4b" else "models/Qwen3-VL-8B-Instruct"
@@ -414,12 +502,22 @@ def run_train_phase(args: argparse.Namespace, project_root: Path) -> int:
 
     in_dim = detect_qwen3vl_hidden_size(student.config)
     layer_indices = (24, 28, 32, 35)
+    is_v2 = bool(args.v2)
+    adapter_hidden = int(args.adapter_hidden_dim) if int(args.adapter_hidden_dim) > 0 else (2048 if is_v2 else max(in_dim * 2, MINIMAX_H3_TEXT_DIM))
+    adapter_dropout = float(args.dropout) if is_v2 else 0.0
     adapter = MultiLayerGatedAdapter(
         in_dim=in_dim,
         out_dim=MINIMAX_H3_TEXT_DIM,
-        hidden_dim=max(in_dim * 2, MINIMAX_H3_TEXT_DIM),
+        hidden_dim=adapter_hidden,
         layer_indices=layer_indices,
+        preserve_input_norm=is_v2,
+        dropout=adapter_dropout,
     ).to(device=device, dtype=torch.float32)
+
+    ctx_emb: nn.Module | None = None
+    tok_ref: nn.Module | None = None
+    if is_v2 and args.refiner_weight > 0.0:
+        ctx_emb, tok_ref = _load_frozen_context_refiner(project_root, args.dit_refiner_checkpoint, device)
 
     lora_modules = _attach_top_layer_lora(
         student,
@@ -430,21 +528,23 @@ def run_train_phase(args: argparse.Namespace, project_root: Path) -> int:
     )
     lora_params = [p for m in lora_modules.values() for p in (m.lora_a, m.lora_b)]
     print(
-        f"[MC-ARA Train] student={args.student} in_dim={in_dim} adapter_params={sum(p.numel() for p in adapter.parameters())/1e6:.2f}M "
+        f"[MC-ARA Train] v2={is_v2} student={args.student} in_dim={in_dim} hidden={adapter_hidden} "
+        f"adapter_params={sum(p.numel() for p in adapter.parameters())/1e6:.2f}M "
         f"lora_modules={len(lora_modules)} lora_params={sum(p.numel() for p in lora_params)/1e6:.2f}M"
     )
 
+    wd = float(args.weight_decay) if is_v2 else 1e-4
     optimizer = torch.optim.AdamW(
         [
-            {"params": list(adapter.parameters()), "lr": args.lr_adapter, "weight_decay": 1e-4},
-            {"params": lora_params, "lr": args.lr_lora, "weight_decay": 1e-4},
+            {"params": list(adapter.parameters()), "lr": args.lr_adapter, "weight_decay": wd},
+            {"params": lora_params, "lr": args.lr_lora, "weight_decay": wd},
         ]
     )
     grad_accum = int(args.grad_accum)
     total_steps = max(1, (len(train_records) * args.epochs) // grad_accum)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps, eta_min=1e-5)
 
-    def _forward_student(rec: dict[str, Any]) -> torch.Tensor:
+    def _extract_student_states(rec: dict[str, Any]) -> list[torch.Tensor]:
         prompt = str(rec["prompt"])
         kfs = [_make_procedural_keyframe(int(rec["vision_seed"]))] if rec["has_vision"] else None
         vis_kwargs: dict[str, Any] = {}
@@ -475,15 +575,41 @@ def run_train_phase(args: argparse.Namespace, project_root: Path) -> int:
             output_hidden_states=True,
             **vis_kwargs,
         )
-        states = [outputs.hidden_states[li][0].float() for li in layer_indices]
-        return adapter(states)  # (S, 5120) fp32
+        return [outputs.hidden_states[li][0].float() for li in layer_indices]
+
+    # PROP-21 Fix 21-2: Streaming FP64 closed-form Ridge initialization for proj_res before Epoch 1!
+    if is_v2 and isinstance(adapter.adapter.proj_res, nn.Linear):
+        t_ridge = time.perf_counter()
+        xtx = torch.zeros((in_dim, in_dim), dtype=torch.float64, device=device)
+        xty = torch.zeros((in_dim, MINIMAX_H3_TEXT_DIM), dtype=torch.float64, device=device)
+        n_tok_ridge = 0
+        ridge_subset = train_records[: min(len(train_records), int(args.ridge_samples))]
+        with torch.no_grad():
+            for rec in ridge_subset:
+                states = _extract_student_states(rec)
+                fused = adapter.fuse_layers(states).to(torch.float64)
+                tgt = rec["target"].to(device=device, dtype=torch.float64)
+                m_len = min(int(fused.shape[0]), int(tgt.shape[0]))
+                xf, yf = fused[:m_len], tgt[:m_len]
+                xtx.add_(xf.T @ xf)
+                xty.add_(xf.T @ yf)
+                n_tok_ridge += m_len
+            reg = float(args.ridge_lambda) * torch.eye(in_dim, dtype=torch.float64, device=device)
+            w_sol = torch.linalg.solve(xtx + reg, xty)  # (in_dim, 5120)
+            adapter.adapter.proj_res.weight.data.copy_(w_sol.T.to(torch.float32))
+            nn.init.zeros_(adapter.adapter.w_down.weight)
+        del xtx, xty, reg, w_sol
+        print(f"[MC-ARA v2] Closed-form FP64 Ridge init solved over {n_tok_ridge} tokens ({len(ridge_subset)} prompts) in {time.perf_counter() - t_ridge:.1f}s!")
+
+    def _forward_student(rec: dict[str, Any]) -> torch.Tensor:
+        return adapter(_extract_student_states(rec))  # (S, 5120) fp32
 
     @torch.no_grad()
     def _evaluate() -> dict[str, float]:
         adapter.eval()
         for m in lora_modules.values():
             m.eval()
-        cos_all, rel_all, cos_aud, cos_vis = [], [], [], []
+        cos_all, rel_all, cos_aud, cos_vis, cos_ref = [], [], [], [], []
         for rec in val_records:
             pred = _forward_student(rec)
             tgt = rec["target"].to(device=device, dtype=torch.float32)
@@ -497,17 +623,27 @@ def run_train_phase(args: argparse.Namespace, project_root: Path) -> int:
                 cos_aud.append(float(c[ac].mean().item()))
             if rec["has_vision"]:
                 cos_vis.append(float(c.mean().item()))
+            if ctx_emb is not None and tok_ref is not None:
+                # Fix 21-1: Strictly batch_size=1 unpadded through MiniMaxH3TokenRefiner!
+                r_pred = tok_ref(ctx_emb(pred.unsqueeze(0).to(torch.bfloat16)))[0].float()
+                r_tgt = tok_ref(ctx_emb(tgt.unsqueeze(0).to(torch.bfloat16)))[0].float()
+                cos_ref.append(float(F.cosine_similarity(r_pred, r_tgt, dim=-1).mean().item()))
         return {
             "val_cos": round(float(np.mean(cos_all)), 5),
             "val_rel_l2": round(float(np.mean(rel_all)), 5),
             "val_aud_cos": round(float(np.mean(cos_aud)) if cos_aud else 0.0, 5),
             "val_vis_cos": round(float(np.mean(cos_vis)) if cos_vis else 0.0, 5),
+            "val_refined_cos": round(float(np.mean(cos_ref)) if cos_ref else 0.0, 5),
         }
 
     t_start = time.perf_counter()
     rng = random.Random(args.seed)
-    best_cos = -1.0
+    best_score = -1.0
     best_state: dict[str, Any] = {}
+
+    if is_v2:
+        ep0_m = _evaluate()
+        print(f"[MC-ARA v2] Epoch 0 (Post-Ridge Init): {ep0_m}")
 
     for epoch in range(1, args.epochs + 1):
         adapter.train()
@@ -523,7 +659,26 @@ def run_train_phase(args: argparse.Namespace, project_root: Path) -> int:
             pred = _forward_student(rec)
             tgt = rec["target"].to(device=device, dtype=torch.float32)
             m_len = min(int(pred.shape[0]), int(tgt.shape[0]))
-            loss, c_val, _ = _normalized_mc_ara_loss(pred[:m_len], tgt[:m_len], rec["acoustic_mask"][:m_len])
+            p_m, t_m = pred[:m_len], tgt[:m_len]
+            tw = rec.get("token_weights")
+            tw_m = tw[:m_len] if tw is not None else None
+            loss, c_val, _ = _normalized_mc_ara_loss(
+                p_m,
+                t_m,
+                rec["acoustic_mask"][:m_len],
+                token_weights=tw_m,
+                cka_weight=float(args.cka_weight) if is_v2 else 0.0,
+            )
+            if ctx_emb is not None and tok_ref is not None and args.refiner_weight > 0.0:
+                # Fix 21-1: batch_size=1 unpadded through frozen BF16 context_embedder + token_refiner
+                r_pred = tok_ref(ctx_emb(p_m.unsqueeze(0).to(torch.bfloat16)))[0].float()
+                with torch.no_grad():
+                    r_tgt = tok_ref(ctx_emb(t_m.unsqueeze(0).to(torch.bfloat16)))[0].float()
+                ref_loss, _, _ = _normalized_mc_ara_loss(
+                    r_pred, r_tgt, rec["acoustic_mask"][:m_len], token_weights=tw_m, cka_weight=0.0
+                )
+                loss = loss + float(args.refiner_weight) * ref_loss
+
             (loss / float(grad_accum)).backward()
             ep_loss += float(loss.detach().item())
             ep_cos += c_val
@@ -539,11 +694,12 @@ def run_train_phase(args: argparse.Namespace, project_root: Path) -> int:
         print(
             f"[MC-ARA Train] Epoch {epoch}/{args.epochs} ({elapsed:.1f}s): "
             f"train_loss={ep_loss/len(order):.4f} train_cos={ep_cos/len(order):.4f} "
-            f"val_cos={val_metrics['val_cos']:.5f} val_aud_cos={val_metrics['val_aud_cos']:.5f} "
-            f"val_vis_cos={val_metrics['val_vis_cos']:.5f} val_rel_l2={val_metrics['val_rel_l2']:.4f}"
+            f"val_cos={val_metrics['val_cos']:.5f} val_ref_cos={val_metrics['val_refined_cos']:.5f} "
+            f"val_aud_cos={val_metrics['val_aud_cos']:.5f} val_rel_l2={val_metrics['val_rel_l2']:.4f}"
         )
-        if val_metrics["val_cos"] > best_cos:
-            best_cos = val_metrics["val_cos"]
+        score = (0.5 * val_metrics["val_cos"] + 0.5 * val_metrics["val_refined_cos"]) if val_metrics["val_refined_cos"] > 0 else val_metrics["val_cos"]
+        if score > best_score:
+            best_score = score
             best_state = {
                 "adapter_state_dict": {k: v.detach().cpu().to(torch.float16) for k, v in adapter.state_dict().items()},
                 "lora_state_dict": {
@@ -555,8 +711,10 @@ def run_train_phase(args: argparse.Namespace, project_root: Path) -> int:
                     "student_dir": str(student_dir.relative_to(project_root)),
                     "in_dim": in_dim,
                     "out_dim": MINIMAX_H3_TEXT_DIM,
-                    "hidden_dim": max(in_dim * 2, MINIMAX_H3_TEXT_DIM),
+                    "hidden_dim": adapter_hidden,
                     "layer_indices": list(layer_indices),
+                    "preserve_input_norm": is_v2,
+                    "v2": is_v2,
                     "lora_top_layers": args.lora_top_layers,
                     "lora_rank": args.lora_rank,
                     "n_train": len(train_records),
@@ -569,15 +727,18 @@ def run_train_phase(args: argparse.Namespace, project_root: Path) -> int:
     out_path = validate_path_under_home(project_root / args.output, allow_missing=True)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(best_state, str(out_path))
-    print(f"[MC-ARA Train] Saved best checkpoint (val_cos={best_cos:.5f}) -> {out_path} ({out_path.stat().st_size / (1024**2):.1f} MiB)")
+    print(f"[MC-ARA Train] Saved best checkpoint (score={best_score:.5f}) -> {out_path} ({out_path.stat().st_size / (1024**2):.1f} MiB)")
     return 0
 
 
 def parse_args() -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="PROP-18 MC-ARA-4B/8B Conditioner Distillation")
+    ap = argparse.ArgumentParser(description="PROP-18 / PROP-21 MC-ARA-4B/8B Conditioner Distillation")
     ap.add_argument("--phase", choices=["cache", "train"], required=True)
     ap.add_argument("--student", choices=["4b", "8b"], default="4b")
+    ap.add_argument("--v2", action="store_true", help="Enable PROP-21 MC-ARA v2 (norm-preserving Ridge + token_refiner + CKA)")
+    ap.add_argument("--corpus-json", default="", help="Optional open-domain corpus JSON from generate_mc_ara_v2_corpus.py")
     ap.add_argument("--teacher-checkpoint", default="models/Comfy-Org-MiniMax-H3/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors")
+    ap.add_argument("--dit-refiner-checkpoint", default="models/Comfy-Org-MiniMax-H3/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors")
     ap.add_argument("--cache-dir", default="outputs/mc_ara_cache")
     ap.add_argument("--output", default="outputs/quantized/mc_ara_4b.pt")
     ap.add_argument("--num-text", type=int, default=1100)
@@ -590,6 +751,13 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--lr-lora", type=float, default=1.5e-4)
     ap.add_argument("--lora-top-layers", type=int, default=6)
     ap.add_argument("--lora-rank", type=int, default=16)
+    ap.add_argument("--adapter-hidden-dim", type=int, default=0)
+    ap.add_argument("--dropout", type=float, default=0.10)
+    ap.add_argument("--weight-decay", type=float, default=0.02)
+    ap.add_argument("--refiner-weight", type=float, default=0.50)
+    ap.add_argument("--cka-weight", type=float, default=0.20)
+    ap.add_argument("--ridge-samples", type=int, default=2000)
+    ap.add_argument("--ridge-lambda", type=float, default=10.0)
     ap.add_argument("--gpu", type=int, default=0)
     ap.add_argument("--seed", type=int, default=2026)
     return ap.parse_args()

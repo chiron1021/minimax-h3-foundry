@@ -141,3 +141,20 @@
 2. **Trigger 2（`4-NFE` + `Visual-DWD` 产品化需求）**：R2/R5 证实官方与 `480p` LoRA 蒸馏无法兼顾 `4-NFE` 极速与 `>= 90% Flow5` 动态保留，或产品要求 `16 GB` PC 端彻底消除 `4.85 GiB` `ViT3D` VAE 耗时——此时必须上 `16× H100` 训练 `768p` 全参数 `pi-Flow/rCM` 与感知/GAN `Visual-DWD`。
 3. **Trigger 3（`15s` 长视频多主体一致性）**：业务需要原生 `768p 10–15s`（`240–365f`）流式低延迟生成（`Self-Forcing` / `CausVid`），超出 `5× 4090` 训练激活容量。
 4. **Trigger 4（`Edge-H3` 端侧立项）**：项目正式决定将 MiniMax-H3 能力落地到 `8–12 GB` 手机 NPU / 端侧设备，需要 `32×–64× H100` 执行 `20.1B → 3B` 跨架构蒸馏与 `0-Conv3d` `TAE-H3` 训练（详见 [05. Part B 端侧蓝图边界](./05_videomodel_hexareel_transfer_analysis.md)）。
+
+---
+
+## 5. `v0.6.0` 实测校准：Plan 1 达成边界与 A100 / H100 步数蒸馏与 QAT 算力核定
+
+经过 Round 1–3 在 `5× RTX 4090` 上的完整实测（详见 [round1_silicon_benchmark_report.md](research/round1_silicon_benchmark_report.md)、[round2_silicon_benchmark_report.md](research/round2_silicon_benchmark_report.md) 与 [round3_silicon_benchmark_report.md](research/round3_silicon_benchmark_report.md)），Plan 1 已大幅超越最初预期：
+- **单卡 24 GB RTX 4090**：已实现 **`58.5 s` warm (`61.2 s` amort)** 的真 Sub-60s 完整 `768×1344 124f @ 24fps` 音视频联合生成（`4.11×` 快于 5×4090 PP4 BF16 教师，全纪录 `SNR 26.34 dB`，`AV-Sync 231.2 ms`，`0/8` 坍塌）；`Turbo-8@5` Balanced-Gold 达 **`67.6 s` warm**（`PickScore 20.28`，`AV-Sync 201.2 ms`，`0/8` 坍塌）。
+- **16 GB / 12 GB / 8 GB 消费级 PC 全覆盖**：`12 GB` 档位实测 `9.85 GiB` 峰值显存 + `44.2 GiB` Host RAM（2-slot Ring-Buffer `-10.7 GiB`）且在 30-prompt 规模上与 `24 GB` 画质逐小数位一致；`8 GB` 档位实测 `6.16 GiB` 峰值显存解锁原生 `768×1344` 音视频生成。
+
+同时，实测亦明确划定了 **`5× RTX 4090` 不适合强行承担的训练任务**（在线全分辨率 `768p` 20B DiT 步数蒸馏 `D-DMD/rCM` 与全参数 QAT），并核定对应的 `A100 80GB SXM4` / `H100 80GB SXM5` 集群需求：
+
+| 训练目标（`20.1B` AdaLN-pruned Omni-DiT，先蒸馏后量化） | 推荐最小集群 | 单步耗时 / 有效 Batch | 训练总时长估算 | 说明与风险 |
+|---|---|---|---|---|
+| **① `LoRA` 步数蒸馏（`4步 → 2步` / 强化 `4步` 音画稳定，混合 `480p+768p`）** | `8× A100 80GB` / `8× H100 80GB` | `A100 ~22–32 s/step`；`H100 ~8–12 s/step`（`BS=8–16`） | **`A100`: `1.5–2.5 天`；`H100`: `12–24 小时`** | 需同时驻留 Student + Fake Score + Real Score（冻结教师），`80 GB` 显存 + NVLink 可免除 CPU offload 瓶颈 |
+| **② 生产级全参/高秩 `768p` 2–4步 `D-DMD / rCM` 蒸馏** | `16× H100 80GB SXM`（或 `32× A100`） | `H100 ~6–10 s/step`（`BS=32–64`，FSDP2+CP） | **`H100`: `2–4 天`；`A100`: `4–7 天`** | 达到与官方 Turbo LoRA 同级或更优的 `2–4步` 音画零坍塌泛化 |
+| **③ `W4A8 / NVFP4` QAT-LoRA（在蒸馏后执行，恢复 4-bit 量化损失）** | `8× A100 80GB` / `8× H100 80GB` | `A100 ~10–15 s/step`；`H100 ~4–6 s/step`（`BS=16`） | **`A100`: `8–14 小时`；`H100`: `3–6 小时`** | 严格遵循「**先全精度步数蒸馏 → 再做 QAT/PTQ 量化**」顺序，避免 4-bit 阶跃噪声破坏 ODE 速度场曲率 |
+| **④ 本地 `5× RTX 4090` 高 ROI 训练定位** | `5× RTX 4090 24GB`（PCIe） | `MC-ARA v2`（`3,199` 开放域样本）+ `AS-SVD v2` | **`~15–25 分钟`（`$0` 云费）** | 文本编码器条件蒸馏与免训练闭式 SVD 残差在本地 5×4090 上具备最高投入产出比 |

@@ -1,8 +1,13 @@
-"""PROP-15 Part B: Fused Triton dynamic per-row INT8 quantization & INT32 rescale epilogue.
+"""PROP-15 Part B & PROP-20A/B: Fused Triton INT8 quant/epilogue, AdaLN+RMSNorm, and SwiGLU+B4-ConvRot kernels.
 
-Eliminates 7 eager PyTorch quant launches + 4 separate HBM rescale passes per `4096`-row chunk
-around cuBLASLt `torch._int_mm` (preserving exact `M >= 24, M % 8 == 0` padding contract and
-strict bit-level parity `rel_l2 < 1e-4` with unfused `_cuda_int8_mm_2d`).
+Includes:
+- `triton_dynamic_row_quant_int8` & `triton_int32_rescale_epilogue` (PROP-15 Part B)
+- `triton_rmsnorm_adaln_fwd`, `triton_residual_gate_rmsnorm_adaln_fwd`,
+  `triton_residual_gate_add_inplace` (PROP-20A, Fix 20-1/20-2: explicit non-contiguous table
+  strides for `AdalnTableModulation.chunk(6)` and 2-pass tiled loop over `D=5376`)
+- `triton_fused_b4_quant_int8` & `triton_fused_swiglu_b4_quant_int8` (PROP-20B, Fix 20-3:
+  2-pass pure-register 4-stage radix-4 B4^{⊗4} butterfly + dynamic INT8 quant + exact BF16
+  audio-row preservation)
 """
 
 from __future__ import annotations
@@ -23,6 +28,27 @@ except Exception:
 if HAS_TRITON:
 
     @triton.jit
+    def _b4_256_butterfly(v):
+        """Exact in-register 4-stage radix-4 B4^{⊗4} transform on a length-256 FP32 vector.
+
+        Matches `convrot.py`'s `B_4 = 0.5 * 11^T - J_4` (`y_k = s - a_{3-k}`) across all 4 axes
+        of shape `(4, 4, 4, 4)` via cyclic `(64, 4) -> (4, 64)` transpose.
+        """
+        for _ in tl.static_range(4):
+            e, o = tl.split(tl.reshape(v, (128, 2)))
+            a0, a2 = tl.split(tl.reshape(e, (64, 2)))
+            a1, a3 = tl.split(tl.reshape(o, (64, 2)))
+            s = 0.5 * (a0 + a1 + a2 + a3)
+            y0 = s - a3
+            y1 = s - a2
+            y2 = s - a1
+            y3 = s - a0
+            ye = tl.reshape(tl.join(y0, y2), (128,))
+            yo = tl.reshape(tl.join(y1, y3), (128,))
+            v = tl.reshape(tl.trans(tl.reshape(tl.join(ye, yo), (64, 4))), (256,))
+        return v
+
+    @triton.jit
     def _dynamic_row_quant_int8_kernel(
         X_ptr,
         Q_ptr,
@@ -35,7 +61,6 @@ if HAS_TRITON:
     ):
         row = tl.program_id(0)
         if row >= M_orig:
-            # Zero-pad tail rows (`M_orig <= row < M_pad`) so cuBLASLt `_int_mm` receives clean zeros
             for off_k in range(0, K, BLOCK_K):
                 cols = off_k + tl.arange(0, BLOCK_K)
                 mask = cols < K
@@ -43,7 +68,6 @@ if HAS_TRITON:
             tl.store(S_ptr + row, 1.0)
             return
 
-        # Pass 1: row amax in FP32
         row_max = 0.0
         for off_k in range(0, K, BLOCK_K):
             cols = off_k + tl.arange(0, BLOCK_K)
@@ -56,7 +80,6 @@ if HAS_TRITON:
         inv_scale = 1.0 / scale
         tl.store(S_ptr + row, scale)
 
-        # Pass 2: quantize + clamp + cast(int8)
         for off_k in range(0, K, BLOCK_K):
             cols = off_k + tl.arange(0, BLOCK_K)
             mask = cols < K
@@ -64,6 +87,92 @@ if HAS_TRITON:
             q = tl.extra.cuda.libdevice.rint(x * inv_scale)
             q = tl.minimum(tl.maximum(q, -127.0), 127.0).to(tl.int8)
             tl.store(Q_ptr + row * stride_qm + cols, q, mask=mask)
+
+    @triton.jit
+    def _fused_b4_quant_int8_kernel(
+        X_ptr,
+        Q_ptr,
+        S_ptr,
+        stride_xm,
+        stride_qm,
+        M_orig,
+        K,
+    ):
+        """PROP-20B (Fix 20-3): 2-pass fused B4^{⊗4} ConvRot + dynamic per-row INT8 quant (`K % 256 == 0`)."""
+        row = tl.program_id(0)
+        offs = tl.arange(0, 256)
+        if row >= M_orig:
+            z = tl.zeros([256], dtype=tl.int8)
+            for off_k in range(0, K, 256):
+                tl.store(Q_ptr + row * stride_qm + off_k + offs, z)
+            tl.store(S_ptr + row, 1.0)
+            return
+
+        row_max = 0.0
+        for off_k in range(0, K, 256):
+            x = tl.load(X_ptr + row * stride_xm + off_k + offs).to(tl.float32)
+            y = _b4_256_butterfly(x)
+            row_max = tl.maximum(row_max, tl.max(tl.abs(y), axis=0))
+
+        scale = tl.maximum(row_max, 1e-6) / 127.0
+        inv_scale = 1.0 / scale
+        tl.store(S_ptr + row, scale)
+
+        for off_k in range(0, K, 256):
+            x = tl.load(X_ptr + row * stride_xm + off_k + offs).to(tl.float32)
+            y = _b4_256_butterfly(x)
+            q = tl.extra.cuda.libdevice.rint(y * inv_scale)
+            q = tl.minimum(tl.maximum(q, -127.0), 127.0).to(tl.int8)
+            tl.store(Q_ptr + row * stride_qm + off_k + offs, q)
+
+    @triton.jit
+    def _fused_swiglu_b4_quant_int8_kernel(
+        FC1_ptr,
+        Q_ptr,
+        S_ptr,
+        AudRot_ptr,
+        stride_fm,
+        stride_qm,
+        stride_am,
+        M_orig,
+        K_mid,
+        aud_start,
+        aud_end,
+        SAVE_AUD_ROT: tl.constexpr,
+    ):
+        """PROP-20B (Fix 20-3): 2-pass fused SwiGLU `[val|gate]` + B4^{⊗4} + INT8 quant + BF16 audio preservation."""
+        row = tl.program_id(0)
+        offs = tl.arange(0, 256)
+        if row >= M_orig:
+            z = tl.zeros([256], dtype=tl.int8)
+            for off_k in range(0, K_mid, 256):
+                tl.store(Q_ptr + row * stride_qm + off_k + offs, z)
+            tl.store(S_ptr + row, 1.0)
+            return
+
+        is_aud = SAVE_AUD_ROT and (row >= aud_start) and (row < aud_end)
+        row_max = 0.0
+        for off_k in range(0, K_mid, 256):
+            val = tl.load(FC1_ptr + row * stride_fm + off_k + offs).to(tl.float32)
+            gate = tl.load(FC1_ptr + row * stride_fm + K_mid + off_k + offs).to(tl.float32)
+            mid = val * (gate * tl.sigmoid(gate))
+            y = _b4_256_butterfly(mid)
+            if is_aud:
+                tl.store(AudRot_ptr + (row - aud_start) * stride_am + off_k + offs, y)
+            row_max = tl.maximum(row_max, tl.max(tl.abs(y), axis=0))
+
+        scale = tl.maximum(row_max, 1e-6) / 127.0
+        inv_scale = 1.0 / scale
+        tl.store(S_ptr + row, scale)
+
+        for off_k in range(0, K_mid, 256):
+            val = tl.load(FC1_ptr + row * stride_fm + off_k + offs).to(tl.float32)
+            gate = tl.load(FC1_ptr + row * stride_fm + K_mid + off_k + offs).to(tl.float32)
+            mid = val * (gate * tl.sigmoid(gate))
+            y = _b4_256_butterfly(mid)
+            q = tl.extra.cuda.libdevice.rint(y * inv_scale)
+            q = tl.minimum(tl.maximum(q, -127.0), 127.0).to(tl.int8)
+            tl.store(Q_ptr + row * stride_qm + off_k + offs, q)
 
     @triton.jit
     def _int32_rescale_epilogue_kernel(
@@ -109,6 +218,126 @@ if HAS_TRITON:
         else:
             tl.store(Out_ptr + offs_m[:, None] * stride_om + offs_n[None, :], y, mask=mask)
 
+    @triton.jit
+    def _rmsnorm_adaln_fwd_kernel(
+        X_ptr,
+        W_ptr,
+        Scale_ptr,
+        Shift_ptr,
+        Idx_ptr,
+        Out_ptr,
+        stride_xm,
+        stride_om,
+        stride_scale_k,
+        stride_shift_k,
+        D,
+        eps,
+        HAS_WEIGHT: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """PROP-20A (Fix 20-1): Zero-materialization 2-pass RMSNorm + indexed AdaLN modulation."""
+        row = tl.program_id(0)
+        k_idx = tl.load(Idx_ptr + row).to(tl.int64)
+        sum_sq = 0.0
+        for off_d in range(0, D, BLOCK_D):
+            cols = off_d + tl.arange(0, BLOCK_D)
+            mask = cols < D
+            x = tl.load(X_ptr + row * stride_xm + cols, mask=mask, other=0.0).to(tl.float32)
+            sum_sq += tl.sum(x * x, axis=0)
+        rstd = tl.rsqrt(sum_sq / D + eps)
+
+        scale_base = Scale_ptr + k_idx * stride_scale_k
+        shift_base = Shift_ptr + k_idx * stride_shift_k
+        for off_d in range(0, D, BLOCK_D):
+            cols = off_d + tl.arange(0, BLOCK_D)
+            mask = cols < D
+            x = tl.load(X_ptr + row * stride_xm + cols, mask=mask, other=0.0).to(tl.float32)
+            normed = x * rstd
+            if HAS_WEIGHT:
+                w = tl.load(W_ptr + cols, mask=mask, other=1.0).to(tl.float32)
+                normed = normed * w
+            sc = tl.load(scale_base + cols, mask=mask, other=0.0).to(tl.float32)
+            sh = tl.load(shift_base + cols, mask=mask, other=0.0).to(tl.float32)
+            y = normed * (1.0 + sc) + sh
+            tl.store(Out_ptr + row * stride_om + cols, y, mask=mask)
+
+    @triton.jit
+    def _residual_gate_rmsnorm_adaln_fwd_kernel(
+        Res_ptr,
+        Branch_ptr,
+        Gate_ptr,
+        W_ptr,
+        Scale_ptr,
+        Shift_ptr,
+        Idx_ptr,
+        Out_ptr,
+        stride_rm,
+        stride_bm,
+        stride_om,
+        stride_gate_k,
+        stride_scale_k,
+        stride_shift_k,
+        D,
+        eps,
+        HAS_WEIGHT: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """PROP-20A (Fix 20-1/20-2): Fused in-place `residual += gate[idx] * branch` + `RMSNorm` + `AdaLN`."""
+        row = tl.program_id(0)
+        k_idx = tl.load(Idx_ptr + row).to(tl.int64)
+        gate_base = Gate_ptr + k_idx * stride_gate_k
+
+        sum_sq = 0.0
+        for off_d in range(0, D, BLOCK_D):
+            cols = off_d + tl.arange(0, BLOCK_D)
+            mask = cols < D
+            r = tl.load(Res_ptr + row * stride_rm + cols, mask=mask, other=0.0).to(tl.float32)
+            b = tl.load(Branch_ptr + row * stride_bm + cols, mask=mask, other=0.0).to(tl.float32)
+            g = tl.load(gate_base + cols, mask=mask, other=0.0).to(tl.float32)
+            upd = r + g * b
+            tl.store(Res_ptr + row * stride_rm + cols, upd, mask=mask)
+            sum_sq += tl.sum(upd * upd, axis=0)
+        rstd = tl.rsqrt(sum_sq / D + eps)
+
+        scale_base = Scale_ptr + k_idx * stride_scale_k
+        shift_base = Shift_ptr + k_idx * stride_shift_k
+        for off_d in range(0, D, BLOCK_D):
+            cols = off_d + tl.arange(0, BLOCK_D)
+            mask = cols < D
+            u = tl.load(Res_ptr + row * stride_rm + cols, mask=mask, other=0.0).to(tl.float32)
+            normed = u * rstd
+            if HAS_WEIGHT:
+                w = tl.load(W_ptr + cols, mask=mask, other=1.0).to(tl.float32)
+                normed = normed * w
+            sc = tl.load(scale_base + cols, mask=mask, other=0.0).to(tl.float32)
+            sh = tl.load(shift_base + cols, mask=mask, other=0.0).to(tl.float32)
+            y = normed * (1.0 + sc) + sh
+            tl.store(Out_ptr + row * stride_om + cols, y, mask=mask)
+
+    @triton.jit
+    def _residual_gate_add_inplace_kernel(
+        Res_ptr,
+        Branch_ptr,
+        Gate_ptr,
+        Idx_ptr,
+        stride_rm,
+        stride_bm,
+        stride_gate_k,
+        D,
+        BLOCK_D: tl.constexpr,
+    ):
+        """PROP-20A: Zero-materialization in-place `residual += gate[idx] * branch`."""
+        row = tl.program_id(0)
+        k_idx = tl.load(Idx_ptr + row).to(tl.int64)
+        gate_base = Gate_ptr + k_idx * stride_gate_k
+        for off_d in range(0, D, BLOCK_D):
+            cols = off_d + tl.arange(0, BLOCK_D)
+            mask = cols < D
+            r = tl.load(Res_ptr + row * stride_rm + cols, mask=mask, other=0.0).to(tl.float32)
+            b = tl.load(Branch_ptr + row * stride_bm + cols, mask=mask, other=0.0).to(tl.float32)
+            g = tl.load(gate_base + cols, mask=mask, other=0.0).to(tl.float32)
+            tl.store(Res_ptr + row * stride_rm + cols, r + g * b, mask=mask)
+
 
 def triton_dynamic_row_quant_int8(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused per-row dynamic INT8 quantization with `M >= 24, M % 8 == 0` zero-padding for `torch._int_mm`."""
@@ -132,6 +361,76 @@ def triton_dynamic_row_quant_int8(x_2d: torch.Tensor) -> tuple[torch.Tensor, tor
         num_warps=8 if block_k >= 2048 else 4,
     )
     return q_out, s_out
+
+
+def triton_fused_b4_quant_int8(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """PROP-20B: Fused B4^{⊗4} ConvRot + dynamic per-row INT8 quant (`K % 256 == 0`)."""
+    x_c = x_2d.contiguous()
+    m_orig, k_in = int(x_c.shape[0]), int(x_c.shape[1])
+    if k_in % 256 != 0:
+        raise ValueError(f"triton_fused_b4_quant_int8 requires K % 256 == 0, got K={k_in}")
+    m_pad = m_orig + ((-m_orig) % 8)
+    if m_pad <= 16:
+        m_pad = 24
+    q_out = torch.empty((m_pad, k_in), dtype=torch.int8, device=x_c.device)
+    s_out = torch.empty((m_pad,), dtype=torch.float32, device=x_c.device)
+    _fused_b4_quant_int8_kernel[(m_pad,)](
+        x_c,
+        q_out,
+        s_out,
+        x_c.stride(0),
+        q_out.stride(0),
+        m_orig,
+        k_in,
+        num_warps=4,
+    )
+    return q_out, s_out
+
+
+def triton_fused_swiglu_b4_quant_int8(
+    fc1_out_2d: torch.Tensor,
+    audio_span: tuple[int, int] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """PROP-20B: Fused SwiGLU `[val|gate]` + B4^{⊗4} ConvRot + dynamic INT8 quant (+ exact BF16 audio span)."""
+    x_c = fc1_out_2d.contiguous()
+    m_orig, k_2x = int(x_c.shape[0]), int(x_c.shape[1])
+    k_mid = k_2x // 2
+    if k_2x % 2 != 0 or k_mid % 256 != 0:
+        raise ValueError(f"triton_fused_swiglu_b4_quant_int8 requires even K with K/2 % 256 == 0, got K={k_2x}")
+    m_pad = m_orig + ((-m_orig) % 8)
+    if m_pad <= 16:
+        m_pad = 24
+    q_out = torch.empty((m_pad, k_mid), dtype=torch.int8, device=x_c.device)
+    s_out = torch.empty((m_pad,), dtype=torch.float32, device=x_c.device)
+
+    save_aud = False
+    a0, a1 = 0, 0
+    aud_rot: torch.Tensor | None = None
+    if audio_span is not None:
+        a0 = max(0, int(audio_span[0]))
+        a1 = min(m_orig, int(audio_span[1]))
+        if a1 > a0:
+            save_aud = True
+            aud_rot = torch.empty((a1 - a0, k_mid), dtype=x_c.dtype, device=x_c.device)
+
+    aud_ptr = aud_rot if aud_rot is not None else x_c
+    aud_stride = aud_rot.stride(0) if aud_rot is not None else 0
+    _fused_swiglu_b4_quant_int8_kernel[(m_pad,)](
+        x_c,
+        q_out,
+        s_out,
+        aud_ptr,
+        x_c.stride(0),
+        q_out.stride(0),
+        aud_stride,
+        m_orig,
+        k_mid,
+        a0,
+        a1,
+        SAVE_AUD_ROT=save_aud,
+        num_warps=4,
+    )
+    return q_out, s_out, aud_rot
 
 
 def triton_int32_rescale_epilogue(
@@ -173,3 +472,131 @@ def triton_int32_rescale_epilogue(
         num_warps=4,
     )
     return out_buf
+
+
+def triton_rmsnorm_adaln_fwd(
+    hidden_states: torch.Tensor,
+    norm_weight: torch.Tensor | None,
+    scale_tbl: torch.Tensor,
+    shift_tbl: torch.Tensor,
+    adaln_indices: torch.Tensor,
+    eps: float = 1e-5,
+) -> torch.Tensor:
+    """PROP-20A: Zero-materialization `RMSNorm(x) * (1 + scale[idx]) + shift[idx]`."""
+    orig_shape = hidden_states.shape
+    x_2d = hidden_states.reshape(-1, orig_shape[-1]).contiguous()
+    m_rows, d_dim = int(x_2d.shape[0]), int(x_2d.shape[1])
+    out = torch.empty_like(x_2d)
+
+    # Support non-contiguous `AdalnTableModulation.chunk(6)` views via explicit strides (Fix 20-1)
+    sc = scale_tbl if scale_tbl.stride(-1) == 1 else scale_tbl.contiguous()
+    sh = shift_tbl if shift_tbl.stride(-1) == 1 else shift_tbl.contiguous()
+    idx = adaln_indices.reshape(-1).contiguous()
+    if idx.numel() != m_rows and orig_shape[0] > 1 and idx.numel() == orig_shape[1]:
+        idx = idx.repeat(orig_shape[0])
+    has_w = norm_weight is not None
+    w_ptr = norm_weight.contiguous() if has_w else x_2d
+
+    _rmsnorm_adaln_fwd_kernel[(m_rows,)](
+        x_2d,
+        w_ptr,
+        sc,
+        sh,
+        idx,
+        out,
+        x_2d.stride(0),
+        out.stride(0),
+        sc.stride(0),
+        sh.stride(0),
+        d_dim,
+        float(eps),
+        HAS_WEIGHT=has_w,
+        BLOCK_D=1024,
+        num_warps=4,
+    )
+    return out.view(orig_shape)
+
+
+def triton_residual_gate_rmsnorm_adaln_fwd(
+    residual: torch.Tensor,
+    branch_out: torch.Tensor,
+    gate_tbl: torch.Tensor,
+    norm_weight: torch.Tensor | None,
+    scale_tbl: torch.Tensor,
+    shift_tbl: torch.Tensor,
+    adaln_indices: torch.Tensor,
+    eps: float = 1e-5,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """PROP-20A: In-place `residual += gate[idx] * branch_out`, fused with `RMSNorm + AdaLN` for next sublayer."""
+    orig_shape = residual.shape
+    res_2d = residual.reshape(-1, orig_shape[-1])
+    if not res_2d.is_contiguous():
+        res_2d = res_2d.contiguous()
+    br_2d = branch_out.reshape(-1, orig_shape[-1]).contiguous()
+    m_rows, d_dim = int(res_2d.shape[0]), int(res_2d.shape[1])
+    out = torch.empty_like(res_2d)
+
+    gt = gate_tbl if gate_tbl.stride(-1) == 1 else gate_tbl.contiguous()
+    sc = scale_tbl if scale_tbl.stride(-1) == 1 else scale_tbl.contiguous()
+    sh = shift_tbl if shift_tbl.stride(-1) == 1 else shift_tbl.contiguous()
+    idx = adaln_indices.reshape(-1).contiguous()
+    if idx.numel() != m_rows and orig_shape[0] > 1 and idx.numel() == orig_shape[1]:
+        idx = idx.repeat(orig_shape[0])
+    has_w = norm_weight is not None
+    w_ptr = norm_weight.contiguous() if has_w else res_2d
+
+    _residual_gate_rmsnorm_adaln_fwd_kernel[(m_rows,)](
+        res_2d,
+        br_2d,
+        gt,
+        w_ptr,
+        sc,
+        sh,
+        idx,
+        out,
+        res_2d.stride(0),
+        br_2d.stride(0),
+        out.stride(0),
+        gt.stride(0),
+        sc.stride(0),
+        sh.stride(0),
+        d_dim,
+        float(eps),
+        HAS_WEIGHT=has_w,
+        BLOCK_D=1024,
+        num_warps=4,
+    )
+    return res_2d.view(orig_shape), out.view(orig_shape)
+
+
+def triton_residual_gate_add_inplace(
+    residual: torch.Tensor,
+    branch_out: torch.Tensor,
+    gate_tbl: torch.Tensor,
+    adaln_indices: torch.Tensor,
+) -> torch.Tensor:
+    """PROP-20A: Zero-materialization in-place `residual += gate[idx] * branch_out`."""
+    orig_shape = residual.shape
+    res_2d = residual.reshape(-1, orig_shape[-1])
+    if not res_2d.is_contiguous():
+        res_2d = res_2d.contiguous()
+    br_2d = branch_out.reshape(-1, orig_shape[-1]).contiguous()
+    m_rows, d_dim = int(res_2d.shape[0]), int(res_2d.shape[1])
+    gt = gate_tbl if gate_tbl.stride(-1) == 1 else gate_tbl.contiguous()
+    idx = adaln_indices.reshape(-1).contiguous()
+    if idx.numel() != m_rows and orig_shape[0] > 1 and idx.numel() == orig_shape[1]:
+        idx = idx.repeat(orig_shape[0])
+
+    _residual_gate_add_inplace_kernel[(m_rows,)](
+        res_2d,
+        br_2d,
+        gt,
+        idx,
+        res_2d.stride(0),
+        br_2d.stride(0),
+        gt.stride(0),
+        d_dim,
+        BLOCK_D=1024,
+        num_warps=4,
+    )
+    return res_2d.view(orig_shape)

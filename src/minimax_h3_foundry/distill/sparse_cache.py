@@ -14,16 +14,47 @@ from __future__ import annotations
 import importlib.util
 import math
 import warnings
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-ATTENTION_BACKENDS: tuple[str, ...] = ("sdpa", "flash2", "sageattn2", "veda_modality_aware")
+ATTENTION_BACKENDS: tuple[str, ...] = ("sdpa", "flash2", "sageattn2", "sparge_sage", "veda_modality_aware")
 CACHE_MODES: tuple[str, ...] = ("none", "easycache", "magcache", "taylorseer", "dual_spectrum")
+
+_ACTIVE_SPARGE_KEEP_RATIO: ContextVar[float | None] = ContextVar("_ACTIVE_SPARGE_KEEP_RATIO", default=None)
+_TA_PREFIX_CACHE: dict[tuple[int, int, int, str], tuple[int, bool]] = {}
+
+
+@contextmanager
+def active_sparge_keep_ratio_context(keep_ratio: float | None) -> Iterator[None]:
+    """Scoped per-step override for `SpargeSage-H3` `keep_ratio` (e.g. 0.70 on step 0, 0.45 on steps 1+)."""
+    tok = _ACTIVE_SPARGE_KEEP_RATIO.set(keep_ratio)
+    try:
+        yield
+    finally:
+        _ACTIVE_SPARGE_KEEP_RATIO.reset(tok)
+
+
+def _get_cached_ta_prefix(token_tags: torch.Tensor, device: torch.device) -> tuple[int, bool]:
+    key = (id(token_tags), int(token_tags.data_ptr()), int(token_tags.numel()), str(device))
+    cached = _TA_PREFIX_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if len(_TA_PREFIX_CACHE) >= 8:
+        _TA_PREFIX_CACHE.clear()
+    tags_dev = token_tags.to(device=device, dtype=torch.long)
+    ta_mask = tags_dev != 0
+    ta_len = int(ta_mask.sum().item())
+    is_prefix = (ta_len == 0) or bool(ta_mask[:ta_len].all().item())
+    res = (ta_len, is_prefix)
+    _TA_PREFIX_CACHE[key] = res
+    return res
 
 
 def has_sageattention() -> bool:
@@ -52,6 +83,9 @@ class SparseAndCacheConfig:
     num_inference_steps: int = 20
     allow_unsafe_cache_on_fewstep: bool = False
     video_sparsity: float = 0.75
+    sparge_keep_ratio: float = 0.45
+    sparge_step0_keep_ratio: float = 0.70
+    sparge_local_band_blocks: int = 4
     tile_align_text_audio: int = 64
     tile_align_video: int = 128
     block_size: int = 64
@@ -263,6 +297,35 @@ class VEDAModalityAwareAttention(nn.Module):
         backend = self.config.attention_backend
         if token_tags is None or backend == "sdpa":
             return F.scaled_dot_product_attention(query, key, value, is_causal=False)
+
+        if backend == "sparge_sage":
+            if has_sageattention() and query.is_cuda and query.shape[-1] in (64, 128):
+                try:
+                    from minimax_h3_foundry.distill.sparge_sage_triton import HAS_TRITON, sparge_sage_attn_h3
+
+                    if HAS_TRITON:
+                        ta_len, is_prefix = _get_cached_ta_prefix(token_tags, query.device)
+                        if is_prefix:
+                            eff_keep = _ACTIVE_SPARGE_KEEP_RATIO.get()
+                            if eff_keep is None:
+                                eff_keep = float(self.config.sparge_keep_ratio)
+                            return sparge_sage_attn_h3(
+                                query,
+                                key,
+                                value,
+                                ta_len=ta_len,
+                                keep_ratio=float(eff_keep),
+                                local_band_blocks=int(self.config.sparge_local_band_blocks),
+                            )
+                except Exception as exc:
+                    if not getattr(self, "_warned_sparge_fallback", False):
+                        self._warned_sparge_fallback = True
+                        warnings.warn(
+                            f"SpargeSage-H3 failed ({type(exc).__name__}: {exc}); falling back to SageAttention2/SDPA.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+            backend = "sageattn2"
 
         if backend == "sageattn2":
             if has_sageattention() and query.is_cuda:

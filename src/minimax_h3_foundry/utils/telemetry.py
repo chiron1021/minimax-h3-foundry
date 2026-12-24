@@ -327,4 +327,21 @@ def aggregate_telemetry_records(records: list[TelemetryRecord | dict[str, Any]])
         vals = [float(d[k]) for d in dicts if d.get(k) is not None]
         if vals:
             summary[k] = round(sum(vals) / len(vals), 4)
+
+    # PROP-19 Fix 19-3: Separate Cold-1st vs Warm-steady-state latency when stage_batched is used
+    cold_e2e = [
+        float(d["e2e_latency_s"])
+        for d in dicts
+        if isinstance(d.get("extra"), dict) and d["extra"].get("stage_batched") and d["extra"].get("is_cold_prompt")
+    ]
+    warm_e2e = [
+        float(d["e2e_latency_s"])
+        for d in dicts
+        if isinstance(d.get("extra"), dict) and d["extra"].get("stage_batched") and not d["extra"].get("is_cold_prompt")
+    ]
+    if cold_e2e:
+        summary["cold_e2e_s"] = round(sum(cold_e2e) / len(cold_e2e), 4)
+        summary["batch_amortized_e2e_s"] = summary.get("e2e_latency_s", 0.0)
+    if warm_e2e:
+        summary["warm_steady_e2e_s"] = round(sum(warm_e2e) / len(warm_e2e), 4)
     return summary

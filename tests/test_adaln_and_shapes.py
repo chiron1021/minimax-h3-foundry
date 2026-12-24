@@ -382,7 +382,12 @@ def test_20_nfe_single_pass_no_cfg_contract() -> None:
         data = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
         lora = (data.get("acceleration") or {}).get("lora_checkpoint")
         if lora:
-            assert data["inference"]["num_inference_steps"] in (4, 8)
+            steps = data["inference"]["num_inference_steps"]
+            preset = (data.get("inference") or {}).get("schedule_preset", "default")
+            if preset == "turbo8_6step_tail":
+                assert steps == 6 and "8step" in str(lora).lower()
+            else:
+                assert steps in (4, 8)
         else:
             assert data["inference"]["num_inference_steps"] == 20
         assert data["inference"]["guidance_distilled_no_cfg"] is True

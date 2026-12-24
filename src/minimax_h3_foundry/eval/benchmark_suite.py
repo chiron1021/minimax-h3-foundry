@@ -233,54 +233,27 @@ def _benchmark_shard_worker(gpu_id: int, shard: list[dict[str, Any]]) -> list[di
 
     # Phase 1: Generation only
     staged: list[tuple[dict[str, Any], dict[str, Any], DeployProfileConfig]] = []
-    for task in shard:
-        prompt_item = task["prompt_item"]
-        profile_path = Path(task["profile_path"])
-        run_dir = Path(task["run_dir"])
-        candidate_gpus = list(task["gpus"])
-        dry_run = bool(task["dry_run"])
-        skip_guards = bool(task["skip_guards"])
+    use_stage_batched = bool(shard[0].get("stage_batched", False)) and not bool(shard[0].get("dry_run", False))
+    first_prof = DeployProfileConfig.from_yaml(Path(shard[0]["profile_path"]))
+    first_prof.validate_invariants()
+    is_multi_first = (
+        bool(first_prof.topology.get("dit_usp_gpus"))
+        or bool(first_prof.topology.get("dit_pp_gpus"))
+        or first_prof.topology.get("parallel_mode") in ("ulysses_sequence_parallel", "pipeline_4gpu")
+    )
 
-        profile = DeployProfileConfig.from_yaml(profile_path)
-        profile.validate_invariants()
-        pid = str(prompt_item.get("id", "sample"))
-        prompt_text = str(prompt_item.get("prompt", ""))
-        seed = int(prompt_item.get("seed", 42))
-        num_frames = int(prompt_item.get("num_frames", profile.inference.get("num_frames", 124)))
-
-        is_multi_usp = (
-            bool(profile.topology.get("dit_usp_gpus"))
-            or bool(profile.topology.get("dit_pp_gpus"))
-            or profile.topology.get("parallel_mode") in ("ulysses_sequence_parallel", "pipeline_4gpu")
+    if use_stage_batched and not is_multi_first:
+        srunner = SingleGPURunner(first_prof, device_index=gpu_id, gpu_pool=None)
+        gen_objs = srunner.run_prompts_stage_batched(
+            [t["prompt_item"] for t in shard],
+            output_dir=Path(shard[0]["run_dir"]) / "media",
+            skip_pool_lock=True,
+            skip_mem_guard=False,
+            dry_run=False,
         )
-        if is_multi_usp:
-            mrunner = MultiGPURunner(profile, gpu_pool=None)
-            gen_res = mrunner.run_heterogeneous_prompt(
-                prompt=prompt_text,
-                prompt_id=pid,
-                seed=seed,
-                num_frames=num_frames,
-                output_dir=run_dir / "media",
-                candidate_gpus=candidate_gpus,
-                dry_run=dry_run,
-                skip_guards=skip_guards or dry_run,
-            )
-            del mrunner
-        else:
-            srunner = SingleGPURunner(profile, device_index=gpu_id, gpu_pool=None)
-            gen_obj = srunner.run_prompt(
-                prompt=prompt_text,
-                prompt_id=pid,
-                seed=seed,
-                num_frames=num_frames,
-                output_dir=run_dir / "media",
-                skip_pool_lock=True,
-                skip_mem_guard=False,
-                dry_run=dry_run,
-            )
-            gen_res = gen_obj.to_dict()
-            del srunner, gen_obj
-        staged.append((task, gen_res, profile))
+        for task, gen_obj in zip(shard, gen_objs):
+            staged.append((task, gen_obj.to_dict(), first_prof))
+        del srunner, gen_objs
         gc.collect()
         try:
             import torch
@@ -289,6 +262,63 @@ def _benchmark_shard_worker(gpu_id: int, shard: list[dict[str, Any]]) -> list[di
                 torch.cuda.empty_cache()
         except Exception:
             pass
+    else:
+        for task in shard:
+            prompt_item = task["prompt_item"]
+            profile_path = Path(task["profile_path"])
+            run_dir = Path(task["run_dir"])
+            candidate_gpus = list(task["gpus"])
+            dry_run = bool(task["dry_run"])
+            skip_guards = bool(task["skip_guards"])
+
+            profile = DeployProfileConfig.from_yaml(profile_path)
+            profile.validate_invariants()
+            pid = str(prompt_item.get("id", "sample"))
+            prompt_text = str(prompt_item.get("prompt", ""))
+            seed = int(prompt_item.get("seed", 42))
+            num_frames = int(prompt_item.get("num_frames", profile.inference.get("num_frames", 124)))
+
+            is_multi_usp = (
+                bool(profile.topology.get("dit_usp_gpus"))
+                or bool(profile.topology.get("dit_pp_gpus"))
+                or profile.topology.get("parallel_mode") in ("ulysses_sequence_parallel", "pipeline_4gpu")
+            )
+            if is_multi_usp:
+                mrunner = MultiGPURunner(profile, gpu_pool=None)
+                gen_res = mrunner.run_heterogeneous_prompt(
+                    prompt=prompt_text,
+                    prompt_id=pid,
+                    seed=seed,
+                    num_frames=num_frames,
+                    output_dir=run_dir / "media",
+                    candidate_gpus=candidate_gpus,
+                    dry_run=dry_run,
+                    skip_guards=skip_guards or dry_run,
+                )
+                del mrunner
+            else:
+                srunner = SingleGPURunner(profile, device_index=gpu_id, gpu_pool=None)
+                gen_obj = srunner.run_prompt(
+                    prompt=prompt_text,
+                    prompt_id=pid,
+                    seed=seed,
+                    num_frames=num_frames,
+                    output_dir=run_dir / "media",
+                    skip_pool_lock=True,
+                    skip_mem_guard=False,
+                    dry_run=dry_run,
+                )
+                gen_res = gen_obj.to_dict()
+                del srunner, gen_obj
+            staged.append((task, gen_res, profile))
+            gc.collect()
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
     # Phase 2: Lift consumer VRAM cap and score all generated samples with 1 shared evaluator pair
     first_task, _, first_profile = staged[0]
@@ -391,6 +421,7 @@ class BenchmarkConfig:
     dry_run: bool = False
     skip_guards: bool = False
     use_heavy_visual_backbones: bool = True
+    stage_batched: bool = False
 
 
 class BenchmarkSuite:
@@ -560,6 +591,7 @@ class BenchmarkSuite:
                         "skip_guards": self.cfg.skip_guards,
                         "enable_tier2": self.cfg.enable_tier2,
                         "use_heavy_visual_backbones": self.cfg.use_heavy_visual_backbones,
+                        "stage_batched": self.cfg.stage_batched,
                         "teacher_video_path": (
                             teacher_by_id.get(str(item.get("id", "sample")), {}).get("muxed_mp4_path")
                             or teacher_by_id.get(str(item.get("id", "sample")), {}).get("video_path")
@@ -696,6 +728,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--enable-tier2", action="store_true", help="Enable gated Tier-2 scorers if weights exist locally")
     parser.add_argument("--dry-run", action="store_true", help="Run full resumable pipeline with synthetic AV & telemetry without GPU weights")
     parser.add_argument("--skip-guards", action="store_true", help="Skip live nvidia-smi idle check (16GB mem guard still enforced)")
+    parser.add_argument("--stage-batched", action="store_true", help="PROP-19: Amortize Stage 1/2/3 loads across prompts per GPU shard")
     return parser
 
 
@@ -711,6 +744,7 @@ def main(argv: list[str] | None = None) -> int:
         enable_tier2=args.enable_tier2,
         dry_run=args.dry_run,
         skip_guards=args.skip_guards,
+        stage_batched=args.stage_batched,
     )
     suite = BenchmarkSuite(cfg)
     report = suite.run()

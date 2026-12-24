@@ -395,12 +395,15 @@ class SingleGPURunner:
                 },
                 step_cfg={
                     "num_inference_steps": steps,
+                    "schedule_preset": str(self.profile.inference.get("schedule_preset", "default")),
                     "num_frames": aligned_f,
                     "seed": seed,
                     "video_shift": float(self.profile.inference.get("video_shift", 12.0)),
                     "audio_shift": float(self.profile.inference.get("audio_shift", 3.0)),
                     "block_swap_blocks": int(self.profile.lifecycle.get("stage2_block_swap_blocks", 0)),
                     "attention_backend": self.profile.acceleration.get("attention_backend", "sdpa"),
+                    "sparge_keep_ratio": float(self.profile.acceleration.get("sparge_keep_ratio", 0.45)),
+                    "sparge_step0_keep_ratio": float(self.profile.acceleration.get("sparge_step0_keep_ratio", 0.70)),
                     "cache_mode": self.profile.acceleration.get("cache_mode", "none"),
                 },
             )
@@ -447,6 +450,261 @@ class SingleGPURunner:
             mem_guard=self.mem_guard_info,
             status="ok",
         )
+
+    def run_prompts_stage_batched(
+        self,
+        prompt_items: list[dict[str, Any]],
+        *,
+        output_dir: Path | str | None = None,
+        skip_guards: bool = False,
+        skip_pool_lock: bool = False,
+        skip_mem_guard: bool = False,
+        dry_run: bool = False,
+    ) -> list[SingleGPURunResult]:
+        """PROP-19 BatchStageRunner: Amortize Stage 1 -> Stage 2 -> Stage 3 model loads across a shard of prompts.
+
+        Enforces strict stage isolation (`check_stage_released(strict=True)`) between Phase 1, Phase 2, and Phase 3,
+        preserving exact VRAM ceilings while reporting both Cold-1st and Warm-steady-state latencies.
+        """
+        import time
+
+        if not prompt_items:
+            return []
+        if dry_run or len(prompt_items) == 1:
+            return [
+                self.run_prompt(
+                    prompt=str(it.get("prompt", "")),
+                    prompt_id=str(it.get("id", f"sample_{i:02d}")),
+                    seed=int(it.get("seed", 42)),
+                    num_frames=it.get("num_frames"),
+                    output_dir=output_dir,
+                    skip_guards=skip_guards,
+                    skip_pool_lock=skip_pool_lock,
+                    skip_mem_guard=skip_mem_guard,
+                    dry_run=dry_run,
+                )
+                for i, it in enumerate(prompt_items)
+            ]
+
+        from minimax_h3_foundry.models.lifecycle_pipeline import release_stage_memory
+
+        out_root = validate_path_under_home(
+            Path(output_dir) if output_dir is not None else self.project_root / "outputs" / "deploy" / self.profile.profile_name
+        )
+        out_root.mkdir(parents=True, exist_ok=True)
+
+        self.check_and_apply_guards(
+            require_idle=True,
+            skip_pool_lock=(skip_pool_lock or skip_guards),
+            skip_mem_guard=skip_mem_guard,
+        )
+
+        fps = int(self.profile.inference.get("fps", 24))
+        short_edge = int(self.profile.inference.get("short_edge", 768))
+        max_pixels = int(self.profile.inference.get("max_pixels", 768 * 1344))
+        canvas_mult = int(self.profile.inference.get("canvas_multiple", 32))
+        height, width = resolve_canvas_size(16, 9, canvas_mult, short_edge, max_pixels)
+        steps = int(self.profile.inference.get("num_inference_steps", 20))
+        if str(self.profile.inference.get("schedule_preset", "default")) == "turbo8_6step_tail":
+            steps = 6
+
+        pipe = self._build_m3_pipeline(output_dir=out_root)
+        ir_mode = str(self.profile.inference.get("context_ir_mode", "none"))
+        eff_prompts: list[str] = []
+        for idx, it in enumerate(prompt_items):
+            p_txt = str(it.get("prompt", ""))
+            pid = str(it.get("id", f"sample_{idx:02d}"))
+            if ir_mode != "none":
+                from minimax_h3_foundry.models.context_ir import H3ContextIRCompiler
+
+                p_txt = H3ContextIRCompiler(
+                    mode=ir_mode, cache_path=self.profile.inference.get("context_ir_cache_path")
+                ).compile(p_txt, prompt_id=pid)
+            eff_prompts.append(p_txt)
+
+        n = len(prompt_items)
+        s1_times = [0.0] * n
+        s2_times = [0.0] * n
+        s3_times = [0.0] * n
+        s1_peaks = [0.0] * n
+        s2_peaks = [0.0] * n
+        s3_peaks = [0.0] * n
+
+        def _reset_peak() -> None:
+            if torch is not None and torch.cuda.is_available():
+                torch.cuda.synchronize(self.device_index)
+                torch.cuda.reset_peak_memory_stats(self.device_index)
+
+        def _get_peak_gib() -> float:
+            if torch is not None and torch.cuda.is_available():
+                torch.cuda.synchronize(self.device_index)
+                return float(torch.cuda.max_memory_allocated(self.device_index)) / (1024.0**3)
+            return 0.0
+
+        # Phase 1: Batch Stage-1 encoding (load Qwen3-VL ONCE for entire shard)
+        _reset_peak()
+        t_s1 = time.perf_counter()
+        conds = pipe.encode_conditions_batch(
+            eff_prompts,
+            backend_cfg={
+                **self.profile.model,
+                "stage1_offload_text_encoder": True,
+            },
+        )
+        dt_s1_total = time.perf_counter() - t_s1
+        pk_s1 = _get_peak_gib()
+        # Attribute amortized Stage-1 time per prompt (cold load mostly on prompt 0, tiny forward on rest)
+        for i in range(n):
+            s1_times[i] = dt_s1_total / float(n)
+            s1_peaks[i] = pk_s1
+        gc.collect()
+        if torch is not None and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            check_stage_released(self.device_index, max_allowed_allocated_mib=512.0, strict=True)
+
+        # Phase 2: Batch Stage-2 denoising (load DiT ONCE, unload_after=False across shard!)
+        latents_list = []
+        meta_per_item = []
+        dit_cfg = {
+            **self.profile.model,
+            "qat_lora_merged": bool(self.profile.acceleration.get("qat_lora_merged", False)),
+            "custom_ddmd_lora": bool(self.profile.acceleration.get("custom_ddmd_lora", False)),
+            "lora_checkpoint": self.profile.acceleration.get("lora_checkpoint"),
+            "fuse_lora_into_quantized": bool(self.profile.acceleration.get("fuse_lora_into_quantized", False)),
+        }
+        try:
+            for idx, (it, cond) in enumerate(zip(prompt_items, conds)):
+                req_frames = int(it.get("num_frames") or self.profile.inference.get("num_frames", 124))
+                aligned_f = align_num_frames(req_frames, 17, 5)
+                aud_lat_f = audio_latent_num_frames(
+                    aligned_f,
+                    fps=fps,
+                    latents_per_second=int(self.profile.inference.get("audio_latents_per_second", 40)),
+                )
+                seed = int(it.get("seed", 42))
+                gen = torch.Generator(device="cpu").manual_seed(seed) if torch is not None else None
+                _reset_peak()
+                t0 = time.perf_counter()
+                lat = pipe.denoise_latents(
+                    cond,
+                    num_frames=aligned_f,
+                    height=height,
+                    width=width,
+                    num_inference_steps=steps,
+                    generator=gen,
+                    dit_cfg=dit_cfg,
+                    step_cfg={
+                        "num_inference_steps": steps,
+                        "schedule_preset": str(self.profile.inference.get("schedule_preset", "default")),
+                        "num_frames": aligned_f,
+                        "seed": seed,
+                        "video_shift": float(self.profile.inference.get("video_shift", 12.0)),
+                        "audio_shift": float(self.profile.inference.get("audio_shift", 3.0)),
+                        "block_swap_blocks": int(self.profile.lifecycle.get("stage2_block_swap_blocks", 0)),
+                        "attention_backend": self.profile.acceleration.get("attention_backend", "sdpa"),
+                        "sparge_keep_ratio": float(self.profile.acceleration.get("sparge_keep_ratio", 0.45)),
+                        "sparge_step0_keep_ratio": float(self.profile.acceleration.get("sparge_step0_keep_ratio", 0.70)),
+                        "cache_mode": self.profile.acceleration.get("cache_mode", "none"),
+                    },
+                    unload_after=False,
+                )
+                s2_times[idx] = time.perf_counter() - t0
+                s2_peaks[idx] = _get_peak_gib()
+                latents_list.append(lat)
+                meta_per_item.append((aligned_f, aud_lat_f, seed))
+        finally:
+            if pipe._block_swap_mgr is not None:
+                pipe._block_swap_mgr.detach()
+                pipe._block_swap_mgr = None
+            release_stage_memory(pipe.components, ("transformer",), device=pipe.device)
+            gc.collect()
+            if torch is not None and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+                check_stage_released(self.device_index, max_allowed_allocated_mib=512.0, strict=True)
+
+        # Phase 3: Batch Stage-3 decoding (load VAEs ONCE across shard!)
+        av_outs = []
+        try:
+            for idx, (it, lat) in enumerate(zip(prompt_items, latents_list)):
+                pid = str(it.get("id", f"sample_{idx:02d}"))
+                _reset_peak()
+                t0 = time.perf_counter()
+                av_out = pipe.decode_av(
+                    lat,
+                    output_stem=pid,
+                    vae_cfg={
+                        "output_dir": str(out_root),
+                        "sample_id": pid,
+                        "tiled_video_vae": bool(self.profile.lifecycle.get("stage3_tiled_video_vae", True)),
+                        "audio_vae_dtype": "float32",
+                        "fps": fps,
+                    },
+                    unload_after=False,
+                )
+                s3_times[idx] = time.perf_counter() - t0
+                s3_peaks[idx] = _get_peak_gib()
+                av_outs.append(av_out)
+        finally:
+            release_stage_memory(pipe.components, ("video_vae", "audio_vae"), device=pipe.device)
+            gc.collect()
+            if torch is not None and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        from minimax_h3_foundry.utils.telemetry import read_proc_meminfo_mib, read_proc_vmhwm_mib
+
+        results: list[SingleGPURunResult] = []
+        hwm_mib = read_proc_vmhwm_mib()
+        mem_avail_mib = read_proc_meminfo_mib().get("mem_available_mib", 0.0)
+        for idx, (it, av_out, (aligned_f, aud_lat_f, seed)) in enumerate(zip(prompt_items, av_outs, meta_per_item)):
+            pid = str(it.get("id", f"sample_{idx:02d}"))
+            p_txt = str(it.get("prompt", ""))
+            e2e = s1_times[idx] + s2_times[idx] + s3_times[idx]
+            rec = TelemetryRecord(
+                stage1_vram_peak_mib=round(s1_peaks[idx] * 1024.0, 2),
+                stage2_vram_peak_mib=round(s2_peaks[idx] * 1024.0, 2),
+                stage3_vram_peak_mib=round(s3_peaks[idx] * 1024.0, 2),
+                host_ram_peak_mib=hwm_mib,
+                host_ram_available_min_mib=mem_avail_mib,
+                e2e_latency_s=round(e2e, 4),
+                stage1_latency_s=round(s1_times[idx], 4),
+                stage2_latency_s=round(s2_times[idx], 4),
+                stage3_latency_s=round(s3_times[idx], 4),
+                extra={
+                    "stage_batched": True,
+                    "shard_size": n,
+                    "shard_prompt_index": idx,
+                    "is_cold_prompt": idx == 0,
+                    "stage1_batch_total_s": round(dt_s1_total, 4),
+                },
+            )
+            rec.compute_derived(
+                height=height,
+                width=width,
+                num_frames=aligned_f,
+                fps=fps,
+                num_inference_steps=steps,
+            )
+            v_path = getattr(av_out, "video_path", None)
+            a_path = getattr(av_out, "audio_path", None)
+            m_path = getattr(av_out, "muxed_mp4_path", None)
+            results.append(
+                SingleGPURunResult(
+                    prompt_id=pid,
+                    prompt=p_txt,
+                    seed=seed,
+                    device_index=self.device_index,
+                    profile_name=self.profile.profile_name,
+                    video_path=str(v_path) if v_path is not None else None,
+                    audio_path=str(a_path) if a_path is not None else None,
+                    muxed_mp4_path=str(m_path) if m_path is not None else None,
+                    aligned_num_frames=aligned_f,
+                    audio_latent_frames=aud_lat_f,
+                    telemetry=rec,
+                    mem_guard=self.mem_guard_info,
+                    status="ok",
+                )
+            )
+        return results
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

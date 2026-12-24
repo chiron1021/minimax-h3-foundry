@@ -1,0 +1,29 @@
+{
+  "suite": "prompts_gate2",
+  "version": "1.0",
+  "fps": 24,
+  "default_num_frames": 124,
+  "default_short_edge": 768,
+  "prompts": [
+    {
+      "id": "smoke_01",
+      "task_type": "t2va",
+      "category": "foley_physics",
+      "language": "en",
+      "seed": 42,
+      "num_frames": 124,
+      "prompt": "A heavy glass pitcher pours amber iced tea into a crystal glass filled with ice cubes on a sunlit wooden table. Crisp clinking ice sounds, splashing liquid, and warm afternoon breeze rustling nearby leaves.",
+      "audio_focus": "ice_clink_liquid_pour"
+    },
+    {
+      "id": "smoke_02",
+      "task_type": "t2va",
+      "category": "speech_bilingual",
+      "language": "zh",
+      "seed": 43,
+      "num_frames": 124,
+      "prompt": "一位身穿深色风衣的女主播站在雨夜霓虹闪烁的上海外滩天台，面带微笑对着镜头清晰地用普通话说道：\"欢迎收看今晚的科技观察，这座城市正迎来新的曙光。\" 背景有细雨落伞声与远处黄浦江轮船低沉汽笛声。",
+      "audio_focus": "mandarin_lip_sync_speech"
+    }
+  ]
+}

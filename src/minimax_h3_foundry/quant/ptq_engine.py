@@ -52,15 +52,15 @@ SUPPORTED_QUANT_MODES: tuple[str, ...] = (
 
 _AUDIO_SPLIT_CACHE: dict[
     tuple[int, int, int, str],
-    tuple[bool, bool, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    tuple[bool, bool, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bool, int, int],
 ] = {}
 
 
 def _get_cached_audio_split(
     token_tags: torch.Tensor,
     device: torch.device,
-) -> tuple[bool, bool, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Cache `(has_aud, has_na, na_idx, aud_idx, non_aud_mask, aud_mask)` to eliminate per-layer CUDA syncs."""
+) -> tuple[bool, bool, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bool, int, int]:
+    """Cache `(has_aud, has_na, na_idx, aud_idx, non_aud_mask, aud_mask, is_contig_aud, a0, a1)`."""
     key = (id(token_tags), int(token_tags.data_ptr()), int(token_tags.numel()), str(device))
     cached = _AUDIO_SPLIT_CACHE.get(key)
     if cached is not None:
@@ -72,7 +72,15 @@ def _get_cached_audio_split(
     non_aud_mask = ~aud_mask
     aud_idx = torch.nonzero(aud_mask, as_tuple=False).squeeze(-1)
     na_idx = torch.nonzero(non_aud_mask, as_tuple=False).squeeze(-1)
-    res = (bool(aud_idx.numel() > 0), bool(na_idx.numel() > 0), na_idx, aud_idx, non_aud_mask, aud_mask)
+    has_aud = bool(aud_idx.numel() > 0)
+    has_na = bool(na_idx.numel() > 0)
+    if has_aud:
+        a0 = int(aud_idx[0].item())
+        a1 = int(aud_idx[-1].item()) + 1
+        is_contig_aud = (a1 - a0) == int(aud_idx.numel())
+    else:
+        a0, a1, is_contig_aud = 0, 0, False
+    res = (has_aud, has_na, na_idx, aud_idx, non_aud_mask, aud_mask, is_contig_aud, a0, a1)
     _AUDIO_SPLIT_CACHE[key] = res
     return res
 
@@ -755,18 +763,50 @@ class QuantizedLinear(nn.Module):
         out_buf: torch.Tensor | None = None,
         row_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        m = x_2d.shape[0]
+        m = int(x_2d.shape[0])
+        out = out_buf if out_buf is not None else torch.empty((m, self.out_features), dtype=out_dtype, device=x_2d.device)
+        if m == 0:
+            return out
+
+        from minimax_h3_foundry.quant.triton_int8_epilogue import (
+            HAS_TRITON as _HAS_TRITON_EPILOGUE,
+            triton_dynamic_row_quant_int8,
+            triton_int32_rescale_epilogue,
+        )
+
+        w_t = self.qweight.t()
+        chunk_m = 4096
+
+        if _HAS_TRITON_EPILOGUE and x_2d.is_cuda:
+            ws_f = self.w_scale.to(device=x_2d.device, dtype=torch.float32)
+            if ws_f.ndim == 2 and ws_f.shape[1] == 1:
+                ws_f = ws_f.squeeze(-1)
+            bias_f = self.bias.to(device=x_2d.device, dtype=torch.float32) if self.bias is not None else None
+            for start in range(0, m, chunk_m):
+                end = min(start + chunk_m, m)
+                cm = end - start
+                x_int8, x_scale = triton_dynamic_row_quant_int8(x_2d[start:end])
+                acc_i32 = torch._int_mm(x_int8, w_t)
+                del x_int8
+                if row_indices is not None:
+                    triton_int32_rescale_epilogue(
+                        acc_i32, x_scale, ws_f, bias_f, out, cm, row_indices=row_indices[start:end]
+                    )
+                else:
+                    triton_int32_rescale_epilogue(
+                        acc_i32, x_scale, ws_f, bias_f, out[start:end], cm, row_indices=None
+                    )
+                del acc_i32, x_scale
+            return out
+
         ws = self.w_scale.to(device=x_2d.device, dtype=out_dtype)
         if ws.ndim == 2 and ws.shape[1] == 1:
             ws = ws.squeeze(-1)
         ws_row = ws.unsqueeze(0) if ws.numel() == self.out_features else ws.view(1, 1)
         bias_cast = self.bias.to(device=x_2d.device, dtype=out_dtype) if self.bias is not None else None
-        w_t = self.qweight.t()
 
         # Process in 4096-row chunks so INT32 accumulator stays <= 224 MiB even on 28672-wide FFN
         # while keeping RTX 4090 INT8 Tensor Cores 100% compute-saturated and avoiding duplicate 2 GiB out buffers.
-        chunk_m = 4096
-        out = out_buf if out_buf is not None else torch.empty((m, self.out_features), dtype=out_dtype, device=x_2d.device)
         for start in range(0, m, chunk_m):
             end = min(start + chunk_m, m)
             x_c = x_2d[start:end]
@@ -833,8 +873,18 @@ class QuantizedLinear(nn.Module):
                 return None
             return self._cuda_int8_mm_2d(x_2d, compute_dtype).reshape(*x_rot.shape[:-1], self.out_features).to(x_rot.dtype)
 
-        _has_aud, has_na, na_idx, aud_idx, non_aud_mask, aud_mask = split
+        _has_aud, has_na, na_idx, aud_idx, non_aud_mask, aud_mask, is_contig_aud, a0, a1 = split
         out = x_rot.new_empty((*x_rot.shape[:-1], self.out_features), dtype=compute_dtype)
+
+        # PROP-15 Part B: Zero-copy contiguous slicing when audio forms a single span [a0:a1) (standard MiniMax-H3)
+        if x_rot.ndim == 3 and x_rot.shape[0] == 1 and is_contig_aud:
+            s_tot = int(x_rot.shape[1])
+            if a0 > 0:
+                self._cuda_int8_mm_2d(x_rot[0, :a0], compute_dtype, out_buf=out[0, :a0])
+            if a1 < s_tot:
+                self._cuda_int8_mm_2d(x_rot[0, a1:], compute_dtype, out_buf=out[0, a1:])
+            out[0, a0:a1] = self._cuda_split_int8_audio_mm(x_rot[0, a0:a1], compute_dtype)
+            return out.to(x_rot.dtype)
 
         if has_na:
             if x_rot.ndim == 3 and x_rot.shape[0] == 1:
@@ -955,7 +1005,7 @@ class QuantizedLinear(nn.Module):
                 x_2d, self.qweight, self.w_s_rel, self.w_scale, self.bias, compute_dtype
             ).reshape(*x_rot.shape[:-1], self.out_features)
 
-        _has_aud, has_na, na_idx, aud_idx, non_aud_mask, aud_mask = split
+        _has_aud, has_na, na_idx, aud_idx, non_aud_mask, aud_mask = split[:6]
         out = x_rot.new_empty((*x_rot.shape[:-1], self.out_features), dtype=compute_dtype)
         if has_na:
             if x_rot.ndim == 3 and x_rot.shape[0] == 1:
@@ -1206,7 +1256,7 @@ class QuantizedLinear(nn.Module):
         eff_tags: torch.Tensor,
         compute_dtype: torch.dtype,
     ) -> torch.Tensor:
-        has_aud, _has_na, _na_idx, aud_idx, _non_aud_mask, aud_mask = _get_cached_audio_split(
+        has_aud, _has_na, _na_idx, aud_idx, _non_aud_mask, aud_mask, is_contig_aud, a0, a1 = _get_cached_audio_split(
             eff_tags, x_rot_basis.device
         )
         if not has_aud:
@@ -1215,6 +1265,11 @@ class QuantizedLinear(nn.Module):
         v = self.as_svd_v.to(device=out.device, dtype=compute_dtype)
         if x_rot_basis.ndim == 3 and eff_tags.numel() == x_rot_basis.shape[1]:
             if x_rot_basis.shape[0] == 1 and not torch.is_grad_enabled():
+                if is_contig_aud:
+                    x_aud = x_rot_basis[0, a0:a1].to(compute_dtype)
+                    delta_aud = F.linear(F.linear(x_aud, v), u)
+                    out[0, a0:a1] = (out[0, a0:a1].to(compute_dtype) + delta_aud).to(out.dtype)
+                    return out
                 x_aud = x_rot_basis[0].index_select(0, aud_idx).to(compute_dtype)
                 delta_aud = F.linear(F.linear(x_aud, v), u)
                 cur = out[0].index_select(0, aud_idx).to(compute_dtype)

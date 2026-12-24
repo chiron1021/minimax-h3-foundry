@@ -1,0 +1,58 @@
+{
+  "suite": "prompts_calib_disjoint",
+  "version": "1.0",
+  "description": "100% disjoint bilingual audio-visual calibration prompts for PROP-12/16 AS-SVD-Turbo (zero overlap with prompts_smoke, prompts_core_30, or prompts_ref2va_12).",
+  "fps": 24,
+  "default_num_frames": 124,
+  "default_short_edge": 768,
+  "prompts": [
+    {
+      "id": "calib_01",
+      "task_type": "t2va",
+      "category": "foley_physics",
+      "language": "en",
+      "seed": 5001,
+      "prompt": "Macro shot of fresh coffee beans grinding inside a brass hand mill on a marble kitchen counter, crisp crunching gears, rattling beans, and gentle morning birdsong through an open window."
+    },
+    {
+      "id": "calib_02",
+      "task_type": "t2va",
+      "category": "speech_zh",
+      "language": "zh",
+      "seed": 5002,
+      "prompt": "温暖的木质茶室里，一位年轻茶艺师一边冲泡乌龙茶一边微笑着对镜头说道：“茶香已经慢慢散开了，请趁热品尝。”伴随清脆水流注入紫砂壶的声响与窗外细雨声。"
+    },
+    {
+      "id": "calib_03",
+      "task_type": "t2va",
+      "category": "music_acoustic",
+      "language": "en",
+      "seed": 5003,
+      "prompt": "Close-up of a violinist playing a lively folk melody on a sunlit cobblestone plaza, resonant bow strokes, bright violin strings singing in open air, and faint distant footsteps."
+    },
+    {
+      "id": "calib_04",
+      "task_type": "t2va",
+      "category": "foley_impact",
+      "language": "zh",
+      "seed": 5004,
+      "prompt": "雨后的江南古巷石板路上，一只木桶从屋檐下接满雨水，晶莹水滴清脆敲打水面激起涟漪，伴随低沉远雷、竹叶沙沙风声与轻缓木屐脚步声。"
+    },
+    {
+      "id": "calib_05",
+      "task_type": "t2va",
+      "category": "speech_en",
+      "language": "en",
+      "seed": 5005,
+      "prompt": "Handheld documentary shot of a baker dusting flour over sourdough dough in a cozy bakery, smiling and saying clearly, 'Hear that crust crackle right out of the stone oven,' with warm hearth fire and tray clatter."
+    },
+    {
+      "id": "calib_06",
+      "task_type": "t2va",
+      "category": "music_zh",
+      "language": "zh",
+      "seed": 5006,
+      "prompt": "黄昏湖畔凉亭中，一位乐手轻拨琵琶弦奏出清越旋律，湖面波光粼粼拍打木桩，微风吹动垂柳沙沙作响，远处传来悠扬船桨划水声。"
+    }
+  ]
+}

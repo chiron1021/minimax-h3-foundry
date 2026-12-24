@@ -33,7 +33,8 @@ from minimax_h3_foundry.utils.env_guard import enforce_home_env, validate_path_u
 
 
 def parse_args() -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Calibrate PROP-12 AS-SVD-Turbo residuals for W6A8.")
+    ap = argparse.ArgumentParser(description="Calibrate PROP-12/PROP-16 AS-SVD-Turbo residuals for W6A8 or INT8.")
+    ap.add_argument("--quant-mode", choices=["w6a8", "int8_convrot"], default="w6a8")
     ap.add_argument(
         "--bf16-checkpoint",
         default="models/Comfy-Org-MiniMax-H3/diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors",
@@ -50,13 +51,14 @@ def parse_args() -> argparse.Namespace:
         "--text-encoder-checkpoint",
         default="models/Comfy-Org-MiniMax-H3/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
     )
-    ap.add_argument("--manifest", default="configs/eval/prompts_smoke.json")
-    ap.add_argument("--exclude-ids", default="smoke_01", help="Comma-separated prompt IDs held out from calibration.")
-    ap.add_argument("--max-prompts", type=int, default=4)
+    ap.add_argument("--manifest", default="configs/eval/prompts_calib_disjoint.json")
+    ap.add_argument("--exclude-ids", default="", help="Optional comma-separated prompt IDs held out from calibration.")
+    ap.add_argument("--max-prompts", type=int, default=6)
     ap.add_argument("--steps", type=int, default=4)
     ap.add_argument("--num-frames", type=int, default=56, help="Compact 17*3+5=56 frames for fast audio activation capture.")
     ap.add_argument("--short-edge", type=int, default=512)
     ap.add_argument("--max-audio-rows", type=int, default=1024)
+    ap.add_argument("--block-swap", type=int, default=-1, help="-1 = auto (10 for int8_convrot, 0 for w6a8)")
     ap.add_argument("--rank", type=int, default=16)
     ap.add_argument("--qkv-rank", type=int, default=32)
     ap.add_argument("--gpu", type=int, default=0)
@@ -79,18 +81,39 @@ def main() -> int:
     calib_prompts = [p for p in manifest["prompts"] if str(p.get("id")) not in exclude][: args.max_prompts]
     if not calib_prompts:
         raise ValueError("No calibration prompts left after applying --exclude-ids.")
-    print(f"[AS-SVD-Turbo] Calibrating on {len(calib_prompts)} disjoint prompts: {[p['id'] for p in calib_prompts]}")
 
-    # 1. Capture audio-token input activations along real Turbo-4 trajectory (using W6A8 + Turbo LoRA on 1 GPU)
+    # PROP-16: Strict disjointness assertion against all evaluation manifests (IDs + exact prompt text)
+    eval_ids: set[str] = set()
+    eval_texts: set[str] = set()
+    for eval_rel in ("configs/eval/prompts_smoke.json", "configs/eval/prompts_core_30.json", "configs/eval/prompts_ref2va_12.json"):
+        ep = project_root / eval_rel
+        if ep.exists() and ep.resolve() != (project_root / args.manifest).resolve():
+            ed = json.loads(ep.read_text(encoding="utf-8"))
+            for item in ed.get("prompts", []):
+                eval_ids.add(str(item.get("id", "")))
+                eval_texts.add(str(item.get("prompt", "")).strip())
+    for p in calib_prompts:
+        if str(p.get("id", "")) in eval_ids or str(p.get("prompt", "")).strip() in eval_texts:
+            raise ValueError(f"Calibration prompt leakage detected for id={p.get('id')!r} against eval manifests!")
+
+    swap_blocks = int(args.block_swap)
+    if swap_blocks < 0:
+        swap_blocks = 10 if args.quant_mode == "int8_convrot" else 0
+    print(
+        f"[AS-SVD-Turbo] quant_mode={args.quant_mode} block_swap={swap_blocks} "
+        f"on {len(calib_prompts)} strictly disjoint prompts: {[p['id'] for p in calib_prompts]}"
+    )
+
+    # 1. Capture audio-token input activations along real Turbo-4/8 trajectory on 1 GPU
     pipe = LifecyclePipeline(
         LifecycleConfig(
             num_inference_steps=args.steps,
             short_edge=args.short_edge,
             max_pixels=args.short_edge * 864,
-            stage2_block_swap_blocks=0,
+            stage2_block_swap_blocks=swap_blocks,
             attention_backend="sageattn2",
             cache_mode="none",
-            quant_mode="w6a8",
+            quant_mode=args.quant_mode,
             lora_checkpoint=str(project_root / args.lora_checkpoint),
             keep_fused_qkv=True,
             hoist_token_refiner=True,
@@ -101,7 +124,7 @@ def main() -> int:
         model_paths={
             "dit_checkpoint": str(project_root / args.w6a8_checkpoint),
             "text_encoder_checkpoint": str(project_root / args.text_encoder_checkpoint),
-            "quant_mode": "w6a8",
+            "quant_mode": args.quant_mode,
         },
         project_root=project_root,
     )
@@ -154,6 +177,7 @@ def main() -> int:
                 width=864,
                 num_inference_steps=args.steps,
                 generator=gen,
+                unload_after=False,  # Fix 16-3: keep hooked DiT resident across all 6 calibration prompts!
             )
     finally:
         for h in handles:
@@ -219,6 +243,7 @@ def main() -> int:
     payload = {
         "as_svd_residuals": residuals,
         "meta": {
+            "quant_mode": args.quant_mode,
             "calib_prompt_ids": [p["id"] for p in calib_prompts],
             "excluded_ids": sorted(exclude),
             "rank": args.rank,

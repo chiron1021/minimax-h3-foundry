@@ -109,6 +109,7 @@ class ConditioningAdapter(nn.Module):
         hidden_dim: int | None = None,
         *,
         norm_eps: float = 1e-5,
+        use_out_norm: bool = False,
     ) -> None:
         super().__init__()
         self.in_dim = int(in_dim)
@@ -122,7 +123,8 @@ class ConditioningAdapter(nn.Module):
         self.w_gate = nn.Linear(self.in_dim, self.hidden_dim, bias=False)
         self.w_up = nn.Linear(self.in_dim, self.hidden_dim, bias=False)
         self.w_down = nn.Linear(self.hidden_dim, self.out_dim, bias=False)
-        self.out_norm = nn.RMSNorm(self.out_dim, eps=norm_eps)
+        # Fix 18-3: Qwen3-VL hidden_states[50] is pre-norm (std ~ 2.2-4.8); default Identity preserves target norm
+        self.out_norm: nn.Module = nn.RMSNorm(self.out_dim, eps=norm_eps) if use_out_norm else nn.Identity()
 
         nn.init.normal_(self.w_down.weight, mean=0.0, std=0.01)
 
@@ -142,6 +144,122 @@ class ConditioningAdapter(nn.Module):
         swiglu = F.silu(self.w_gate(normed)) * self.w_up(normed)
         residual = self.proj_res(hidden_states)
         return self.out_norm(residual + self.w_down(swiglu))
+
+
+class MultiLayerGatedAdapter(nn.Module):
+    """PROP-18: Multi-layer gated student hidden-state fusion + pre-norm ConditioningAdapter (`d_s -> 5120`).
+
+    Combines `len(layer_indices)` intermediate Qwen3-VL-4B/8B layers (default `(24, 28, 32, 34)` for 36-layer
+    students) via learned softmax gates initialized peaked on the deepest layer, then projects via
+    `ConditioningAdapter(..., use_out_norm=False)` to match 32B `hidden_states[50]` scale & geometry.
+    """
+
+    def __init__(
+        self,
+        in_dim: int,
+        out_dim: int = MINIMAX_H3_TEXT_DIM,
+        hidden_dim: int | None = None,
+        layer_indices: tuple[int, ...] = (24, 28, 32, 34),
+        *,
+        norm_eps: float = 1e-5,
+    ) -> None:
+        super().__init__()
+        self.layer_indices = tuple(int(i) for i in layer_indices)
+        self.in_dim = int(in_dim)
+        self.out_dim = int(out_dim)
+        init_logits = torch.zeros(len(self.layer_indices), dtype=torch.float32)
+        init_logits[-1] = 2.0  # start biased toward deepest layer
+        self.layer_logits = nn.Parameter(init_logits)
+        self.layer_norms = nn.ModuleList([nn.RMSNorm(self.in_dim, eps=norm_eps) for _ in self.layer_indices])
+        self.layer_scales = nn.Parameter(torch.ones(len(self.layer_indices), dtype=torch.float32))
+        self.adapter = ConditioningAdapter(
+            in_dim=self.in_dim,
+            out_dim=self.out_dim,
+            hidden_dim=hidden_dim,
+            norm_eps=norm_eps,
+            use_out_norm=False,
+        )
+
+    def forward(self, layer_states: list[torch.Tensor] | tuple[torch.Tensor, ...] | torch.Tensor) -> torch.Tensor:
+        if isinstance(layer_states, torch.Tensor):
+            return self.adapter(layer_states)
+        weights = torch.softmax(self.layer_logits, dim=0)
+        fused = None
+        for idx, h in enumerate(layer_states):
+            term = (weights[idx] * self.layer_scales[idx]).to(h.dtype) * self.layer_norms[idx](h)
+            fused = term if fused is None else (fused + term)
+        assert fused is not None
+        return self.adapter(fused)
+
+
+class _Int8StudentLinear(nn.Module):
+    """Compact per-row symmetric INT8 linear layer for `MC-ARA-4B/8B` Stage-1 student trunks (`4.1 GiB` for 4B)."""
+
+    def __init__(self, linear: nn.Linear) -> None:
+        super().__init__()
+        self.in_features = int(linear.in_features)
+        self.out_features = int(linear.out_features)
+        w_f = linear.weight.detach().float()
+        s = w_f.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 127.0
+        q = torch.clamp(torch.round(w_f / s), -127, 127).to(torch.int8).contiguous()
+        self.register_buffer("qweight", q)
+        self.register_buffer("w_scale", s.squeeze(-1).to(torch.float16).contiguous())
+        if linear.bias is not None:
+            self.bias = nn.Parameter(linear.bias.detach().to(torch.bfloat16).contiguous(), requires_grad=False)
+        else:
+            self.register_parameter("bias", None)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = (self.qweight.to(x.dtype) * self.w_scale.to(x.dtype).unsqueeze(-1))
+        b = self.bias.to(x.dtype) if self.bias is not None else None
+        return F.linear(x, w, b)
+
+
+def _apply_mc_ara_checkpoint_to_student(
+    model: nn.Module,
+    mc_ara_ckpt_path: str | Path,
+    *,
+    quantize_int8_trunk: bool = False,
+) -> MultiLayerGatedAdapter:
+    """Merge top-layer LoRA deltas from `mc_ara_ckpt_path` into student Qwen3-VL, optionally INT8-quantize trunk, and return adapter."""
+    payload = torch.load(str(mc_ara_ckpt_path), map_location="cpu", weights_only=False)
+    meta = payload["meta"]
+    lora_sd = payload.get("lora_state_dict", {})
+
+    # 1. Merge LoRA deltas directly into student nn.Linear weights in FP32
+    name_to_mod = dict(model.named_modules())
+    for mod_name, entry in lora_sd.items():
+        mod = name_to_mod.get(mod_name)
+        if isinstance(mod, nn.Linear):
+            la = entry["lora_a"].float()
+            lb = entry["lora_b"].float()
+            sc = float(entry["scale"])
+            with torch.no_grad():
+                mod.weight.data = (mod.weight.data.float() + sc * (lb @ la)).to(mod.weight.dtype)
+
+    # 2. Optional per-row INT8 quantization of language_model transformer blocks (4B -> ~4.1 GiB VRAM!)
+    if quantize_int8_trunk:
+        lang_layers = getattr(getattr(getattr(model, "model", None), "language_model", None), "layers", None)
+        if lang_layers is not None:
+            def _quantize_sub(parent: nn.Module) -> None:
+                for cname, child in list(parent.named_children()):
+                    if isinstance(child, nn.Linear) and child.in_features >= 256 and child.out_features >= 256:
+                        setattr(parent, cname, _Int8StudentLinear(child))
+                    else:
+                        _quantize_sub(child)
+
+            for blk in lang_layers:
+                _quantize_sub(blk)
+
+    adapter = MultiLayerGatedAdapter(
+        in_dim=int(meta["in_dim"]),
+        out_dim=int(meta.get("out_dim", MINIMAX_H3_TEXT_DIM)),
+        hidden_dim=int(meta["hidden_dim"]),
+        layer_indices=tuple(int(i) for i in meta["layer_indices"]),
+    )
+    adapter.load_state_dict(payload["adapter_state_dict"], strict=True)
+    adapter.eval()
+    return adapter
 
 
 def _centered_linear_cka(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -524,6 +642,8 @@ class Qwen3VLAdapterLoader:
         torch_dtype: torch.dtype = torch.bfloat16,
         keep_embed_on_cpu: bool = False,
         low_vram_mode: bool = False,
+        mc_ara_checkpoint: str | Path | None = None,
+        mc_ara_int8_trunk: bool = False,
     ) -> tuple[nn.Module, Any, Any]:
         from transformers import Qwen2TokenizerFast, Qwen3VLForConditionalGeneration, Qwen3VLProcessor
 
@@ -553,8 +673,14 @@ class Qwen3VLAdapterLoader:
             )
         elif ckpt_p is not None and ckpt_p.is_dir():
             model = Qwen3VLForConditionalGeneration.from_pretrained(
-                str(ckpt_p), torch_dtype=torch_dtype, local_files_only=True
-            ).to(device)
+                str(ckpt_p), torch_dtype=torch_dtype, local_files_only=True, use_kernels=False
+            )
+            if mc_ara_checkpoint is not None:
+                mc_p = self._check_path(mc_ara_checkpoint)
+                self.adapter = _apply_mc_ara_checkpoint_to_student(
+                    model, mc_p, quantize_int8_trunk=bool(mc_ara_int8_trunk)
+                )
+            model = model.to(device)
             model.eval()
         else:
             raise FileNotFoundError(f"Invalid text_encoder checkpoint_path: {checkpoint_path}")
@@ -630,7 +756,12 @@ class Qwen3VLAdapterLoader:
                 output_hidden_states=True,
                 **vis_kwargs,
             )
-            prompt_embeds = outputs.hidden_states[extract_layer].to(dtype=torch_dtype)
+            if isinstance(self.adapter, MultiLayerGatedAdapter):
+                self.adapter.to(device=device, dtype=torch.float32)
+                states = [outputs.hidden_states[li].to(dtype=torch.float32) for li in self.adapter.layer_indices]
+                prompt_embeds = self.adapter(states).to(dtype=torch_dtype)
+            else:
+                prompt_embeds = outputs.hidden_states[extract_layer].to(dtype=torch_dtype)
 
         if prompt_embeds.shape[-1] != MINIMAX_H3_TEXT_DIM:
             if self.adapter is None:
@@ -725,6 +856,8 @@ class Qwen3VLAdapterLoader:
         target_layer: int = MINIMAX_H3_TEXT_ENCODER_LAYER,
         keep_embed_on_cpu: bool = False,
         low_vram_mode: bool = False,
+        mc_ara_checkpoint: str | Path | None = None,
+        mc_ara_int8_trunk: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Load Qwen3-VL (Diffusers dir OR Comfy-Org quantized file) and extract `hidden_states[50]`."""
         model, tokenizer, processor = self._load_model_tokenizer_processor(
@@ -736,6 +869,8 @@ class Qwen3VLAdapterLoader:
             torch_dtype=torch_dtype,
             keep_embed_on_cpu=keep_embed_on_cpu,
             low_vram_mode=low_vram_mode,
+            mc_ara_checkpoint=mc_ara_checkpoint,
+            mc_ara_int8_trunk=mc_ara_int8_trunk,
         )
         return self._encode_with_loaded(
             model,
@@ -747,6 +882,65 @@ class Qwen3VLAdapterLoader:
             torch_dtype=torch_dtype,
             target_layer=target_layer,
         )
+
+    def load_model_and_encode_batch(
+        self,
+        prompts: list[str],
+        *,
+        checkpoint_path: str | Path | None = None,
+        config_path: str | Path | None = None,
+        tokenizer_dir: str | Path | None = None,
+        processor_dir: str | Path | None = None,
+        keyframes_list: list[list[Any] | None] | None = None,
+        device: str | torch.device = "cpu",
+        torch_dtype: torch.dtype = torch.bfloat16,
+        target_layer: int = MINIMAX_H3_TEXT_ENCODER_LAYER,
+        keep_embed_on_cpu: bool = False,
+        low_vram_mode: bool = False,
+        mc_ara_checkpoint: str | Path | None = None,
+        mc_ara_int8_trunk: bool = False,
+    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        """PROP-19: Load Qwen3-VL ONCE and encode an entire shard of prompts back-to-back."""
+        model, tokenizer, processor = self._load_model_tokenizer_processor(
+            checkpoint_path=checkpoint_path,
+            config_path=config_path,
+            tokenizer_dir=tokenizer_dir,
+            processor_dir=processor_dir,
+            device=device,
+            torch_dtype=torch_dtype,
+            keep_embed_on_cpu=keep_embed_on_cpu,
+            low_vram_mode=low_vram_mode,
+            mc_ara_checkpoint=mc_ara_checkpoint,
+            mc_ara_int8_trunk=mc_ara_int8_trunk,
+        )
+        results: list[tuple[torch.Tensor, torch.Tensor]] = []
+        try:
+            for idx, prompt in enumerate(prompts):
+                kfs = keyframes_list[idx] if (keyframes_list and idx < len(keyframes_list)) else None
+                results.append(
+                    self._encode_with_loaded(
+                        model,
+                        tokenizer,
+                        processor,
+                        prompt,
+                        keyframes=kfs,
+                        device=device,
+                        torch_dtype=torch_dtype,
+                        target_layer=target_layer,
+                    )
+                )
+        finally:
+            try:
+                model.to("cpu")
+            except Exception:
+                pass
+            del model, tokenizer, processor
+            import gc
+
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        return results
 
     def build_mc_ara_adapter(
         self,

@@ -155,6 +155,23 @@ def compute_diffusers_compatible_sigmas(num_inference_steps: int, shift: float) 
     return sigmas, timesteps
 
 
+def compute_turbo8_6step_tail_sigmas(
+    video_shift: float = 12.0,
+    audio_shift: float = 3.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """PROP-16: Exact 6-NFE sub-schedule slicing Turbo-8 knots `[0, 2, 4, 5, 6, 7, 8]`.
+
+    Preserves the exact high-SNR audio refinement tail `[4, 5, 6, 7, 8]` of 8-step Turbo LoRA
+    while merging early coarse video-noise pairs (`[0->2, 2->4]`).
+    """
+    sig_v8, _ = compute_shifted_sigmas(8, video_shift)
+    sig_a8, _ = compute_shifted_sigmas(8, audio_shift)
+    idx = [0, 2, 4, 5, 6, 7, 8]
+    vid_sigmas = sig_v8[idx].contiguous()
+    aud_sigmas = sig_a8[idx].contiguous()
+    return vid_sigmas, 1.0 - vid_sigmas[:-1], aud_sigmas, 1.0 - aud_sigmas[:-1]
+
+
 def _spatial_position_grid(dim: int, patch: int, sqrt_area: float) -> torch.Tensor:
     ratio = dim / sqrt_area
     left = (1.0 - ratio) / 2.0
@@ -595,6 +612,87 @@ def _install_contiguous_fused_qkv_sdpa_processors(transformer: nn.Module) -> int
     return count
 
 
+def _patch_low_vram_transformer_forward(transformer: nn.Module) -> None:
+    """PROP-18 Fix 18-1: Free 765 MiB FP32 `video_embeds` immediately after scatter & slice before `proj_out`."""
+    import types
+
+    if getattr(transformer, "_foundry_low_vram_fwd_patched", False):
+        return
+    if not all(
+        hasattr(transformer, a)
+        for a in ("rope", "proj_in", "audio_proj_in", "context_embedder", "token_refiner", "time_proj", "time_embedder", "transformer_blocks", "norm_out", "proj_out", "audio_proj_out")
+    ):
+        return
+
+    def _low_vram_forward(
+        self_t: Any,
+        hidden_states: torch.Tensor,
+        audio_hidden_states: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        timestep: torch.Tensor,
+        timestep_indices: torch.Tensor,
+        token_tags: torch.Tensor,
+        position_ids: torch.Tensor,
+        video_indices: torch.Tensor,
+        audio_indices: torch.Tensor,
+        text_indices: torch.Tensor,
+        attention_kwargs: dict[str, Any] | None = None,
+        return_dict: bool = True,
+    ) -> Any:
+        from diffusers.models.modeling_utils import get_parameter_dtype
+        from diffusers.models.transformers.transformer_minimax_h3 import (
+            MINIMAX_H3_MODALITY_NUM,
+            MiniMaxH3TransformerOutput,
+        )
+
+        sequence_length = position_ids.shape[0]
+        rotary_emb = self_t.rope(position_ids)
+
+        text_embeds = self_t.context_embedder(encoder_hidden_states.to(get_parameter_dtype(self_t.context_embedder)))
+        text_embeds = self_t.token_refiner(text_embeds)
+        packed = text_embeds.new_zeros((text_embeds.shape[0], sequence_length, text_embeds.shape[-1]))
+        if torch.is_grad_enabled():
+            packed = packed.index_copy(1, text_indices, text_embeds)
+        else:
+            packed.index_copy_(1, text_indices, text_embeds)
+        del text_embeds
+
+        video_embeds = self_t.proj_in(hidden_states.to(get_parameter_dtype(self_t.proj_in)))
+        if torch.is_grad_enabled():
+            packed = packed.index_copy(1, video_indices, video_embeds.to(packed.dtype))
+        else:
+            packed.index_copy_(1, video_indices, video_embeds.to(packed.dtype))
+        del video_embeds
+
+        audio_embeds = self_t.audio_proj_in(audio_hidden_states.to(get_parameter_dtype(self_t.audio_proj_in)))
+        if torch.is_grad_enabled():
+            packed = packed.index_copy(1, audio_indices, audio_embeds.to(packed.dtype))
+        else:
+            packed.index_copy_(1, audio_indices, audio_embeds.to(packed.dtype))
+        del audio_embeds
+
+        temb = self_t.time_proj(timestep)
+        temb = self_t.time_embedder(temb.to(get_parameter_dtype(self_t.time_embedder)))
+        adaln_indices = timestep_indices * MINIMAX_H3_MODALITY_NUM + token_tags
+
+        for block in self_t.transformer_blocks:
+            packed = block(packed, temb, adaln_indices, rotary_emb)
+
+        packed = self_t.norm_out(packed, temb, timestep_indices)
+        vid_out_dt = get_parameter_dtype(self_t.proj_out)
+        aud_out_dt = get_parameter_dtype(self_t.audio_proj_out)
+        video_output = self_t.proj_out(packed.index_select(1, video_indices).to(vid_out_dt))
+        audio_output = self_t.audio_proj_out(packed.index_select(1, audio_indices).to(aud_out_dt))
+        del packed
+
+        if not return_dict:
+            return (video_output, audio_output)
+        return MiniMaxH3TransformerOutput(sample=video_output, audio_sample=audio_output)
+
+    transformer.forward = types.MethodType(_low_vram_forward, transformer)  # type: ignore[method-assign]
+    transformer._foundry_low_vram_fwd_patched = True  # type: ignore[attr-defined]
+
+
 class _HoistedTextEmbedBypass(nn.Module):
     """PROP-09 Mechanism A (Fix 9A-1): Returns precomputed `token_refiner(context_embedder(x))` with `bf16` dtype anchor."""
 
@@ -752,24 +850,64 @@ def _quantize_video_vae_decoder_int8(video_vae: nn.Module) -> int:
     return count
 
 
-def _write_video_mp4(frames_tchw_01: torch.Tensor, video_path: Path, fps: int = 24) -> None:
-    """Serialize `(1, 3, T, H, W)` or `(T, H, W, 3)` tensor in `[0, 1]` to `.mp4`."""
+def _write_video_mp4(
+    frames_tchw_01: torch.Tensor | np.ndarray,
+    video_path: Path,
+    fps: int = 24,
+    *,
+    use_nvenc: bool = True,
+    gpu_index: int = 0,
+) -> None:
+    """Serialize `uint8 (T, H, W, 3)` or float `(1, 3, T, H, W)` in `[0, 1]` to `.mp4` (NVENC + x264 fallback)."""
     video_path.parent.mkdir(parents=True, exist_ok=True)
-    arr = frames_tchw_01.detach().cpu().float()
-    if arr.ndim == 5:
-        arr = arr[0].permute(1, 2, 3, 0)  # (T, H, W, 3)
-    elif arr.ndim == 4 and arr.shape[0] in (1, 3):
-        arr = arr.permute(1, 2, 3, 0)
-    frames_u8 = (arr.clamp(0.0, 1.0) * 255.0).round().to(torch.uint8).numpy()
+    if isinstance(frames_tchw_01, np.ndarray):
+        frames_u8 = frames_tchw_01 if frames_tchw_01.dtype == np.uint8 else np.clip(frames_tchw_01 * 255.0, 0, 255).round().astype(np.uint8)
+    elif frames_tchw_01.dtype == torch.uint8:
+        arr_u8 = frames_tchw_01.detach().cpu()
+        if arr_u8.ndim == 5:
+            arr_u8 = arr_u8[0].permute(1, 2, 3, 0)
+        elif arr_u8.ndim == 4 and arr_u8.shape[0] in (1, 3) and arr_u8.shape[-1] not in (1, 3):
+            arr_u8 = arr_u8.permute(1, 2, 3, 0)
+        frames_u8 = arr_u8.contiguous().numpy()
+    else:
+        arr = frames_tchw_01.detach().cpu().float()
+        if arr.ndim == 5:
+            arr = arr[0].permute(1, 2, 3, 0)  # (T, H, W, 3)
+        elif arr.ndim == 4 and arr.shape[0] in (1, 3):
+            arr = arr.permute(1, 2, 3, 0)
+        frames_u8 = (arr.clamp(0.0, 1.0) * 255.0).round().to(torch.uint8).contiguous().numpy()
+
+    h, w = int(frames_u8.shape[1]), int(frames_u8.shape[2])
+
+    # PROP-17: Hardware NVENC (0.64s vs 6.61s CPU libx264!) strictly when H >= 160 and W >= 160
+    if use_nvenc and h >= 160 and w >= 160 and torch.cuda.is_available():
+        try:
+            import av
+
+            with av.open(str(video_path), mode="w") as container:
+                stream = container.add_stream("h264_nvenc", rate=fps)
+                stream.height, stream.width = h, w
+                stream.pix_fmt = "yuv420p"
+                stream.options = {"preset": "p4", "cq": "19", "gpu": str(int(gpu_index))}
+                for frame_np in frames_u8:
+                    frame = av.VideoFrame.from_ndarray(frame_np, format="rgb24")
+                    for packet in stream.encode(frame):
+                        container.mux(packet)
+                for packet in stream.encode():
+                    container.mux(packet)
+            if video_path.exists() and video_path.stat().st_size > 0:
+                return
+        except Exception:
+            pass
 
     try:
         import av
 
         with av.open(str(video_path), mode="w") as container:
             stream = container.add_stream("libx264", rate=fps)
-            stream.height, stream.width = int(frames_u8.shape[1]), int(frames_u8.shape[2])
+            stream.height, stream.width = h, w
             stream.pix_fmt = "yuv420p"
-            stream.options = {"preset": "fast", "crf": "18"}
+            stream.options = {"preset": "veryfast", "crf": "18", "threads": "16"}
             for frame_np in frames_u8:
                 frame = av.VideoFrame.from_ndarray(frame_np, format="rgb24")
                 for packet in stream.encode(frame):
@@ -916,6 +1054,10 @@ class LifecycleConfig:
     audio_vae_dtype: str = "float32"
     time_embed_dtype: str = "float32"
     attention_backend: str = "sdpa"
+    sparge_keep_ratio: float = 0.45
+    sparge_step0_keep_ratio: float = 0.70
+    sparge_local_band_blocks: int = 4
+    schedule_preset: str = "default"
     cache_mode: str = "none"
     quant_mode: str = "bf16"
     lora_checkpoint: Path | str | None = None
@@ -926,6 +1068,9 @@ class LifecycleConfig:
     chunked_ffn_rows: int = 8192
     vae_tile_batch_size: int = 0
     vae_int8_decoder: bool = False
+    compile_video_vae_decoder: bool = False
+    decoder_only_vae_checkpoint: Path | str | None = None
+    use_nvenc: bool = True
     audio_velocity_gain_schedule: tuple[float, ...] = ()
     allow_synthetic_fallback: bool = False
     output_dir: Path | None = None
@@ -1074,6 +1219,25 @@ class BlockSwapManager:
 
         self._offloaded_indices = offloaded
         return offloaded
+
+    def reset_state(self) -> None:
+        """Synchronize in-flight streams/events and restore CPU shadows between prompts when `unload_after=False`."""
+        if self._prev_done_event is not None and torch.cuda.is_available():
+            try:
+                self._prev_done_event.synchronize()
+            except Exception:
+                pass
+            self._prev_done_event = None
+        if self._copy_stream is not None and torch.cuda.is_available():
+            try:
+                self._copy_stream.synchronize()
+            except Exception:
+                pass
+        if self._blocks_ref is not None:
+            for idx in self._offloaded_indices:
+                if idx < len(self._blocks_ref):
+                    self._restore_cpu_shadow(idx, self._blocks_ref[idx])
+        self._prefetched_idx = None
 
     def detach(self) -> None:
         if self._copy_stream is not None and torch.cuda.is_available():
@@ -1224,6 +1388,14 @@ class LifecyclePipeline:
         if lifecycle_config is not None:
             cfg = lifecycle_config
             cfg.attention_backend = str(acc.get("attention_backend", cfg.attention_backend))
+            if acc.get("sparge_keep_ratio") is not None:
+                cfg.sparge_keep_ratio = float(acc["sparge_keep_ratio"])
+            if acc.get("sparge_step0_keep_ratio") is not None:
+                cfg.sparge_step0_keep_ratio = float(acc["sparge_step0_keep_ratio"])
+            if acc.get("sparge_local_band_blocks") is not None:
+                cfg.sparge_local_band_blocks = int(acc["sparge_local_band_blocks"])
+            if inf.get("schedule_preset") is not None:
+                cfg.schedule_preset = str(inf["schedule_preset"])
             cfg.cache_mode = str(acc.get("cache_mode", cfg.cache_mode))
             cfg.quant_mode = str(mod.get("quant_mode", cfg.quant_mode))
             if acc.get("lora_checkpoint") is not None:
@@ -1238,6 +1410,12 @@ class LifecyclePipeline:
                 cfg.vae_tile_batch_size = int(lc["vae_tile_batch_size"])
             if lc.get("vae_int8_decoder") is not None:
                 cfg.vae_int8_decoder = bool(lc["vae_int8_decoder"])
+            if lc.get("compile_video_vae_decoder") is not None:
+                cfg.compile_video_vae_decoder = bool(lc["compile_video_vae_decoder"])
+            if lc.get("decoder_only_vae_checkpoint") is not None or mod.get("decoder_only_vae_checkpoint") is not None:
+                cfg.decoder_only_vae_checkpoint = lc.get("decoder_only_vae_checkpoint") or mod.get("decoder_only_vae_checkpoint")
+            if lc.get("use_nvenc") is not None:
+                cfg.use_nvenc = bool(lc["use_nvenc"])
             if acc.get("audio_velocity_gain_schedule") is not None:
                 cfg.audio_velocity_gain_schedule = tuple(float(g) for g in acc["audio_velocity_gain_schedule"])
             if out_p is not None:
@@ -1260,6 +1438,10 @@ class LifecyclePipeline:
                 audio_vae_dtype=str(lc.get("audio_vae_dtype", "float32")),
                 time_embed_dtype=str(lc.get("time_embed_dtype", "float32")),
                 attention_backend=str(acc.get("attention_backend", "sdpa")),
+                sparge_keep_ratio=float(acc.get("sparge_keep_ratio", 0.45)),
+                sparge_step0_keep_ratio=float(acc.get("sparge_step0_keep_ratio", 0.70)),
+                sparge_local_band_blocks=int(acc.get("sparge_local_band_blocks", 4)),
+                schedule_preset=str(inf.get("schedule_preset", "default")),
                 cache_mode=str(acc.get("cache_mode", "none")),
                 quant_mode=str(mod.get("quant_mode", "bf16")),
                 lora_checkpoint=acc.get("lora_checkpoint"),
@@ -1270,6 +1452,9 @@ class LifecyclePipeline:
                 chunked_ffn_rows=int(lc.get("chunked_ffn_rows", 8192)),
                 vae_tile_batch_size=int(lc.get("vae_tile_batch_size", 0)),
                 vae_int8_decoder=bool(lc.get("vae_int8_decoder", False)),
+                compile_video_vae_decoder=bool(lc.get("compile_video_vae_decoder", False)),
+                decoder_only_vae_checkpoint=lc.get("decoder_only_vae_checkpoint") or mod.get("decoder_only_vae_checkpoint"),
+                use_nvenc=bool(lc.get("use_nvenc", True)),
                 audio_velocity_gain_schedule=tuple(float(g) for g in acc.get("audio_velocity_gain_schedule") or ()),
                 allow_synthetic_fallback=allow_synthetic_fallback,
                 output_dir=out_p,
@@ -1429,49 +1614,100 @@ class LifecyclePipeline:
             self._block_swap_mgr = BlockSwapManager(num_resident_blocks=resident, execution_device=self.device)
             self._block_swap_mgr.attach(model)
 
+        _patch_low_vram_transformer_forward(model)
         return model
 
-    def _load_vaes_from_cfg(self, vae_cfg: dict[str, Any] | None) -> tuple[nn.Module, nn.Module]:
-        from diffusers.models.autoencoders import AutoencoderKLMiniMaxH3, AutoencoderKLMiniMaxH3Audio
+    def _load_video_vae_only(self, vae_cfg: dict[str, Any] | None) -> nn.Module:
+        from diffusers.models.autoencoders import AutoencoderKLMiniMaxH3
 
         cfg_src = dict(self.model_paths)
         if vae_cfg:
             cfg_src.update(vae_cfg)
 
         v_dir = self._resolve_model_path(cfg_src.get("video_vae_dir") or "models/MiniMax-H3/vae")
-        a_dir = self._resolve_model_path(cfg_src.get("audio_vae_dir") or "models/MiniMax-H3/audio_vae")
         if v_dir is None or not v_dir.exists():
             raise FileNotFoundError(f"Video VAE directory not found: {v_dir}")
-        if a_dir is None or not a_dir.exists():
-            raise FileNotFoundError(f"Audio VAE directory not found: {a_dir}")
 
-        video_vae = AutoencoderKLMiniMaxH3.from_pretrained(
-            str(v_dir), torch_dtype=torch.float16, local_files_only=True
+        # PROP-17: Fast-load 4.52 GiB FP16 decoder-only safetensors when available (-5.8s Stage-3 load!)
+        dec_ckpt = self._resolve_model_path(
+            cfg_src.get("decoder_only_vae_checkpoint") or self.config.decoder_only_vae_checkpoint
         )
+        if dec_ckpt is None:
+            default_dec = self.project_root / "outputs/quantized/video_vae_decoder_fp16.safetensors"
+            if default_dec.exists():
+                dec_ckpt = default_dec
+
+        if dec_ckpt is not None and dec_ckpt.exists():
+            from safetensors.torch import load_file
+
+            vae_cfg_dict = AutoencoderKLMiniMaxH3.load_config(str(v_dir), local_files_only=True)
+            try:
+                from accelerate import init_empty_weights
+
+                with init_empty_weights(include_buffers=False):
+                    video_vae = AutoencoderKLMiniMaxH3.from_config(vae_cfg_dict)
+            except Exception:
+                video_vae = AutoencoderKLMiniMaxH3.from_config(vae_cfg_dict)
+            sd = load_file(str(dec_ckpt), device="cpu")
+            video_vae.load_state_dict(sd, strict=False, assign=True)
+            del sd
+        else:
+            video_vae = AutoencoderKLMiniMaxH3.from_pretrained(
+                str(v_dir), torch_dtype=torch.float16, local_files_only=True
+            )
+
         if self.config.vae_int8_decoder:
             _quantize_video_vae_decoder_int8(video_vae)
-        # PROP-13 Part A Step 1: Never load unused 0.672 GiB FP32 encoder/quant_conv onto GPU during Stage-3 decode!
+
+        # Never load unused 0.672 GiB encoder/quant_conv onto GPU during Stage-3 decode!
         if self.device.type == "cuda" and hasattr(video_vae, "decoder") and hasattr(video_vae, "post_quant_conv"):
             video_vae.decoder.to(self.device)
             video_vae.post_quant_conv.to(self.device)
             if hasattr(video_vae, "encoder") and video_vae.encoder is not None:
-                video_vae.encoder.to("cpu")
+                try:
+                    if not any(p.is_meta for p in video_vae.encoder.parameters()):
+                        video_vae.encoder.to("cpu")
+                except Exception:
+                    pass
             if hasattr(video_vae, "quant_conv") and video_vae.quant_conv is not None:
-                video_vae.quant_conv.to("cpu")
+                try:
+                    if not any(p.is_meta for p in video_vae.quant_conv.parameters()):
+                        video_vae.quant_conv.to("cpu")
+                except Exception:
+                    pass
         else:
-            video_vae = video_vae.to(self.device)
+            video_vae.decoder.to(self.device)
+            video_vae.post_quant_conv.to(self.device)
 
-        # PROP-13 Part A Step 1: Batch spatial tiles cleanly (14 on 24GB divides 28; 5 on 16GB divides 15!)
         tile_bsz = self.config.vae_tile_batch_size
         if tile_bsz <= 0:
-            tile_bsz = 5 if self.config.vram_cap_mib < 19000 else 14
+            if self.config.vram_cap_mib <= 9000:
+                tile_bsz = 2
+            elif self.config.vram_cap_mib < 19000:
+                tile_bsz = 5
+            else:
+                tile_bsz = 14
         if tile_bsz > 1:
             _patch_batched_tiled_video_vae(video_vae, tile_batch_size=tile_bsz)
+        if self.config.compile_video_vae_decoder and self.device.type == "cuda" and hasattr(video_vae, "decoder"):
+            video_vae.decoder = torch.compile(video_vae.decoder, mode="default")
+        return video_vae
 
-        audio_vae = AutoencoderKLMiniMaxH3Audio.from_pretrained(
+    def _load_audio_vae_only(self, vae_cfg: dict[str, Any] | None) -> nn.Module:
+        from diffusers.models.autoencoders import AutoencoderKLMiniMaxH3Audio
+
+        cfg_src = dict(self.model_paths)
+        if vae_cfg:
+            cfg_src.update(vae_cfg)
+        a_dir = self._resolve_model_path(cfg_src.get("audio_vae_dir") or "models/MiniMax-H3/audio_vae")
+        if a_dir is None or not a_dir.exists():
+            raise FileNotFoundError(f"Audio VAE directory not found: {a_dir}")
+        return AutoencoderKLMiniMaxH3Audio.from_pretrained(
             str(a_dir), torch_dtype=torch.float32, local_files_only=True
         ).to(device=self.device, dtype=torch.float32)
-        return video_vae, audio_vae
+
+    def _load_vaes_from_cfg(self, vae_cfg: dict[str, Any] | None) -> tuple[nn.Module, nn.Module]:
+        return self._load_video_vae_only(vae_cfg), self._load_audio_vae_only(vae_cfg)
 
     def encode_conditions(
         self,
@@ -1525,6 +1761,8 @@ class LifecyclePipeline:
                     cfg_src.get("low_vram_mode")
                     or self.config.vram_cap_mib < 19000
                 )
+                mc_ara_ckpt = self._resolve_model_path(cfg_src.get("mc_ara_checkpoint"))
+                mc_ara_int8 = bool(cfg_src.get("mc_ara_int8_trunk", False))
                 prompt_embeds, text_tags = te_loader.load_model_and_encode(
                     prompt,
                     checkpoint_path=ckpt,
@@ -1536,6 +1774,8 @@ class LifecyclePipeline:
                     torch_dtype=torch.bfloat16,
                     keep_embed_on_cpu=keep_emb_cpu,
                     low_vram_mode=stage1_low_vram,
+                    mc_ara_checkpoint=mc_ara_ckpt,
+                    mc_ara_int8_trunk=mc_ara_int8,
                 )
                 bundle = ConditioningBundle(
                     prompt_embeds=prompt_embeds,
@@ -1567,6 +1807,79 @@ class LifecyclePipeline:
             self.lifecycle_log.append({"stage": 1, **cleanup})
         return bundle
 
+    def encode_conditions_batch(
+        self,
+        prompts: list[str],
+        *,
+        images_list: list[list[Any] | None] | None = None,
+        backend_cfg: dict[str, Any] | None = None,
+    ) -> list[ConditioningBundle]:
+        """PROP-19 Stage-1 Batch Encoder: loads Qwen3-VL ONCE, encodes all prompts, then strictly unloads."""
+        if not prompts:
+            return []
+        if "text_encoder_fn" in self.components or self.config.allow_synthetic_fallback:
+            return [
+                self.encode_conditions(
+                    p,
+                    images=(images_list[i] if images_list and i < len(images_list) else None),
+                    backend_cfg=backend_cfg,
+                )
+                for i, p in enumerate(prompts)
+            ]
+
+        cfg_src = dict(self.model_paths)
+        if backend_cfg:
+            cfg_src.update(backend_cfg)
+        ckpt = self._resolve_model_path(cfg_src.get("text_encoder_checkpoint"))
+        cfg_dir = self._resolve_model_path(cfg_src.get("text_encoder_config_dir") or "models/MiniMax-H3/text_encoder")
+        tok_dir = self._resolve_model_path(cfg_src.get("tokenizer_dir") or "models/MiniMax-H3/tokenizer")
+        proc_dir = self._resolve_model_path(cfg_src.get("processor_dir") or "models/MiniMax-H3/processor")
+        if ckpt is None or not ckpt.exists():
+            raise RuntimeError(f"Stage 1 batch failed: text_encoder_checkpoint not found ({ckpt}).")
+
+        from minimax_h3_foundry.models.text_encoder_adapter import Qwen3VLAdapterLoader
+
+        te_loader = Qwen3VLAdapterLoader()
+        keep_emb_cpu = bool(
+            cfg_src.get("keep_embed_on_cpu")
+            or cfg_src.get("low_vram_mode")
+            or self.config.vram_cap_mib < 19000
+            or self.config.stage2_block_swap_blocks > 0
+        )
+        stage1_low_vram = bool(cfg_src.get("low_vram_mode") or self.config.vram_cap_mib < 19000)
+        mc_ara_ckpt = self._resolve_model_path(cfg_src.get("mc_ara_checkpoint"))
+        mc_ara_int8 = bool(cfg_src.get("mc_ara_int8_trunk", False))
+        encoded = te_loader.load_model_and_encode_batch(
+            prompts,
+            checkpoint_path=ckpt,
+            config_path=cfg_dir,
+            tokenizer_dir=tok_dir,
+            processor_dir=proc_dir,
+            keyframes_list=images_list,
+            device=self.device,
+            torch_dtype=torch.bfloat16,
+            keep_embed_on_cpu=keep_emb_cpu,
+            low_vram_mode=stage1_low_vram,
+            mc_ara_checkpoint=mc_ara_ckpt,
+            mc_ara_int8_trunk=mc_ara_int8,
+        )
+        bundles: list[ConditioningBundle] = []
+        for idx, (prompt_embeds, text_tags) in enumerate(encoded):
+            imgs = images_list[idx] if (images_list and idx < len(images_list)) else None
+            bundles.append(
+                ConditioningBundle(
+                    prompt_embeds=prompt_embeds,
+                    text_token_tags=text_tags,
+                    keyframe_anchors=("first",) * len(imgs) if imgs else (),
+                    metadata={"synthetic_fallback": False, "prompt_tokens": int(text_tags.numel())},
+                )
+            )
+        cleanup = release_stage_memory(
+            self.components, ("text_encoder", "text_encoder_fn", "processor", "tokenizer"), device=self.device
+        )
+        self.lifecycle_log.append({"stage": 1, "batch_size": len(prompts), **cleanup})
+        return bundles
+
     def denoise_latents(
         self,
         cond_bundle: ConditioningBundle,
@@ -1581,6 +1894,7 @@ class LifecyclePipeline:
         negative_prompt: str | None = None,
         guidance_scale: float = 1.0,
         do_classifier_free_guidance: bool = False,
+        unload_after: bool = True,
     ) -> LatentPair:
         """Stage 2: Single-pass guidance-distilled denoising with 3-axis RoPE and dual shifts."""
         validate_single_pass_no_cfg(
@@ -1588,7 +1902,19 @@ class LifecyclePipeline:
             guidance_scale=guidance_scale,
             do_classifier_free_guidance=do_classifier_free_guidance,
         )
+        schedule_preset = str((step_cfg or {}).get("schedule_preset") or self.config.schedule_preset)
         steps = int(num_inference_steps or (step_cfg or {}).get("num_inference_steps") or self.config.num_inference_steps)
+        if schedule_preset == "turbo8_6step_tail":
+            steps = 6
+            lora_str = str(self.config.lora_checkpoint or "")
+            if "4step" in lora_str.lower():
+                import warnings
+
+                warnings.warn(
+                    f"schedule_preset='turbo8_6step_tail' is intended for the 8-step Turbo LoRA, got {lora_str!r}.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
         attn_backend = str((step_cfg or {}).get("attention_backend") or self.config.attention_backend)
         cache_mode = str((step_cfg or {}).get("cache_mode") or self.config.cache_mode)
         allow_unsafe_cache = bool((step_cfg or {}).get("allow_unsafe_cache_on_fewstep", False))
@@ -1596,17 +1922,26 @@ class LifecyclePipeline:
         # Validate SparseAndCacheConfig upfront (enforces <=4-step vs cache ValueError guard!)
         cache_mgr = None
         sparse_cfg = None
-        if attn_backend in ("veda_modality_aware", "sageattn2") or cache_mode != "none":
+        if attn_backend in ("veda_modality_aware", "sageattn2", "sparge_sage") or cache_mode != "none":
             from minimax_h3_foundry.distill.sparse_cache import (
                 DualSpectrumCacheManager,
                 SparseAndCacheConfig,
             )
 
             sparse_cfg = SparseAndCacheConfig(
-                attention_backend=attn_backend if attn_backend in ("sdpa", "flash2", "sageattn2", "veda_modality_aware") else "sdpa",
+                attention_backend=attn_backend
+                if attn_backend in ("sdpa", "flash2", "sageattn2", "sparge_sage", "veda_modality_aware")
+                else "sdpa",
                 cache_mode=cache_mode,
                 num_inference_steps=steps,
                 allow_unsafe_cache_on_fewstep=allow_unsafe_cache,
+                sparge_keep_ratio=float((step_cfg or {}).get("sparge_keep_ratio", self.config.sparge_keep_ratio)),
+                sparge_step0_keep_ratio=float(
+                    (step_cfg or {}).get("sparge_step0_keep_ratio", self.config.sparge_step0_keep_ratio)
+                ),
+                sparge_local_band_blocks=int(
+                    (step_cfg or {}).get("sparge_local_band_blocks", self.config.sparge_local_band_blocks)
+                ),
             )
             if cache_mode != "none":
                 cache_mgr = DualSpectrumCacheManager(sparse_cfg)
@@ -1634,8 +1969,13 @@ class LifecyclePipeline:
         latent_h = height // spatial_ratio
         latent_w = width // spatial_ratio
 
-        vid_sigmas, vid_timesteps = compute_shifted_sigmas(steps, self.config.video_shift)
-        aud_sigmas, aud_timesteps = compute_shifted_sigmas(steps, self.config.audio_shift)
+        if schedule_preset == "turbo8_6step_tail":
+            vid_sigmas, vid_timesteps, aud_sigmas, aud_timesteps = compute_turbo8_6step_tail_sigmas(
+                self.config.video_shift, self.config.audio_shift
+            )
+        else:
+            vid_sigmas, vid_timesteps = compute_shifted_sigmas(steps, self.config.video_shift)
+            aud_sigmas, aud_timesteps = compute_shifted_sigmas(steps, self.config.audio_shift)
 
         transformer = self.components.get("transformer")
         if transformer is None:
@@ -1715,7 +2055,7 @@ class LifecyclePipeline:
                 device=self.device,
             )
 
-            if sparse_cfg is not None and sparse_cfg.attention_backend in ("veda_modality_aware", "sageattn2"):
+            if sparse_cfg is not None and sparse_cfg.attention_backend in ("veda_modality_aware", "sageattn2", "sparge_sage"):
                 _install_veda_attention_processors(transformer, sparse_cfg, layout["token_tags"])
             else:
                 _install_contiguous_fused_qkv_sdpa_processors(transformer)
@@ -1910,6 +2250,10 @@ class LifecyclePipeline:
 
                     orig_context_embedder = transformer.context_embedder
                     orig_token_refiner = transformer.token_refiner
+                    # Fix 19-1: Move hoisted modules back to GPU before prompt #2+ when unload_after=False!
+                    if self.device.type == "cuda":
+                        orig_context_embedder.to(self.device)
+                        orig_token_refiner.to(self.device)
                     ce_dt = get_parameter_dtype(orig_context_embedder)
                     refined_text = orig_token_refiner(orig_context_embedder(prompt_embeds.to(dtype=ce_dt)))
                     if self.device.type == "cuda":
@@ -1992,19 +2336,32 @@ class LifecyclePipeline:
                                     snap_handles.append(blk.register_forward_pre_hook(_make_vid_snap_hook(), with_kwargs=True))
 
                             try:
-                                v_pred, a_pred = transformer(
-                                    hidden_states=vid_rows,
-                                    audio_hidden_states=aud_rows,
-                                    encoder_hidden_states=prompt_embeds,
-                                    timestep=unique_t,
-                                    timestep_indices=t_idx,
-                                    token_tags=layout["token_tags"],
-                                    position_ids=layout["position_ids"],
-                                    video_indices=v_idx,
-                                    audio_indices=a_idx,
-                                    text_indices=t_idx_rows,
-                                    return_dict=False,
-                                )
+                                from contextlib import nullcontext
+
+                                if sparse_cfg is not None and sparse_cfg.attention_backend == "sparge_sage":
+                                    from minimax_h3_foundry.distill.sparse_cache import active_sparge_keep_ratio_context
+
+                                    step_keep = (
+                                        sparse_cfg.sparge_step0_keep_ratio if i == 0 else sparse_cfg.sparge_keep_ratio
+                                    )
+                                    sparge_ctx: Any = active_sparge_keep_ratio_context(step_keep)
+                                else:
+                                    sparge_ctx = nullcontext()
+
+                                with sparge_ctx:
+                                    v_pred, a_pred = transformer(
+                                        hidden_states=vid_rows,
+                                        audio_hidden_states=aud_rows,
+                                        encoder_hidden_states=prompt_embeds,
+                                        timestep=unique_t,
+                                        timestep_indices=t_idx,
+                                        token_tags=layout["token_tags"],
+                                        position_ids=layout["position_ids"],
+                                        video_indices=v_idx,
+                                        audio_indices=a_idx,
+                                        text_indices=t_idx_rows,
+                                        return_dict=False,
+                                    )
                             finally:
                                 for h in snap_handles:
                                     h.remove()
@@ -2049,12 +2406,18 @@ class LifecyclePipeline:
                 .contiguous()
             )
 
-        if self._block_swap_mgr is not None:
-            self._block_swap_mgr.detach()
-            self._block_swap_mgr = None
+        if unload_after:
+            if self._block_swap_mgr is not None:
+                self._block_swap_mgr.detach()
+                self._block_swap_mgr = None
 
-        cleanup = release_stage_memory(self.components, ("transformer",), device=self.device)
-        self.lifecycle_log.append({"stage": 2, "nfe_executed": nfe_executed, **cleanup})
+            cleanup = release_stage_memory(self.components, ("transformer",), device=self.device)
+            self.lifecycle_log.append({"stage": 2, "nfe_executed": nfe_executed, **cleanup})
+        else:
+            if self._block_swap_mgr is not None:
+                self._block_swap_mgr.reset_state()
+            if self.device.type == "cuda" and torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
         return LatentPair(
             video_latents=video_latents.cpu(),
@@ -2067,6 +2430,7 @@ class LifecyclePipeline:
             metadata={
                 "steps": steps,
                 "nfe_executed": nfe_executed,
+                "schedule_preset": schedule_preset,
                 "guidance_distilled_no_cfg": True,
                 "video_shift": self.config.video_shift,
                 "audio_shift": self.config.audio_shift,
@@ -2083,13 +2447,22 @@ class LifecyclePipeline:
         *,
         vae_cfg: dict[str, Any] | None = None,
         output_stem: str | None = None,
+        unload_after: bool = True,
     ) -> AVOutput:
-        """Stage 3: Latent/pixel normalization + Tiled Visual VAE + strict FP32 Audio VAE + media write."""
+        """Stage 3: Latent/pixel normalization + Tiled Visual VAE + strict FP32 Audio VAE + media write.
+
+        When `vram_cap_mib <= 9000` (8 GB consumer PC), executes strictly sequentially:
+        Stage 3a (video_vae decode + GPU in-place FP16 -> uint8 D2H -> evict video_vae)
+        followed by Stage 3b (audio_vae FP32 decode -> evict audio_vae).
+        """
+        sequential_low_vram = self.config.vram_cap_mib <= 9000 and self.device.type == "cuda"
         video_vae = self.components.get("video_vae")
         audio_vae = self.components.get("audio_vae")
 
-        if video_vae is None or audio_vae is None:
-            if vae_cfg or (self.model_paths.get("video_vae_dir") and self.model_paths.get("audio_vae_dir")):
+        has_cfg_vaes = bool(vae_cfg or (self.model_paths.get("video_vae_dir") and self.model_paths.get("audio_vae_dir")))
+
+        if not sequential_low_vram and (video_vae is None or audio_vae is None):
+            if has_cfg_vaes:
                 try:
                     lv, la = self._load_vaes_from_cfg(vae_cfg)
                     if video_vae is None:
@@ -2108,15 +2481,27 @@ class LifecyclePipeline:
                 )
 
         video_tensor: torch.Tensor | None = None
+        video_u8_cpu: torch.Tensor | None = None
         audio_tensor: torch.Tensor | None = None
+
+        # Stage 3a: Video VAE
+        if sequential_low_vram and video_vae is None and has_cfg_vaes:
+            try:
+                video_vae = self._load_video_vae_only(vae_cfg)
+                self.components["video_vae"] = video_vae
+            except FileNotFoundError:
+                if not self.config.allow_synthetic_fallback:
+                    raise
 
         if video_vae is not None:
             if self.config.stage3_tiled_video_vae and hasattr(video_vae, "enable_tiling"):
                 video_vae.enable_tiling()
             v_dtype = latent_pair.video_latents.dtype
             if isinstance(video_vae, nn.Module):
+                pqc = getattr(video_vae, "post_quant_conv", None)
+                dec_mod = pqc if pqc is not None else getattr(video_vae, "decoder", video_vae)
                 try:
-                    v_dtype = next(video_vae.parameters()).dtype
+                    v_dtype = next(dec_mod.parameters()).dtype
                 except StopIteration:
                     pass
             with torch.no_grad():
@@ -2126,12 +2511,39 @@ class LifecyclePipeline:
                     l_mean = torch.tensor(v_cfg.latents_mean, device=self.device, dtype=v_lat.dtype).view(1, -1, 1, 1, 1)
                     l_std = torch.tensor(v_cfg.latents_std, device=self.device, dtype=v_lat.dtype).view(1, -1, 1, 1, 1)
                     v_lat = v_lat * l_std + l_mean
-                dec = video_vae.decode(v_lat, return_dict=False)[0].float()
-                if v_cfg is not None:
-                    px_mean = torch.tensor((0.485, 0.456, 0.406), device=dec.device).view(1, -1, 1, 1, 1)
-                    px_std = torch.tensor((0.229, 0.224, 0.225), device=dec.device).view(1, -1, 1, 1, 1)
-                    dec = (dec * px_std + px_mean).clamp(0.0, 1.0)
-                video_tensor = dec.cpu()
+                dec = video_vae.decode(v_lat, return_dict=False)[0]
+                del v_lat
+                if self.device.type == "cuda" and output_stem and self.config.output_dir is not None and dec.ndim == 5:
+                    # PROP-17: In-place FP16 denorm -> uint8 on GPU (-3.9 GiB VRAM, 4x faster D2H!)
+                    if v_cfg is not None:
+                        px_mean = torch.tensor((0.485, 0.456, 0.406), device=dec.device, dtype=dec.dtype).view(1, -1, 1, 1, 1)
+                        px_std = torch.tensor((0.229, 0.224, 0.225), device=dec.device, dtype=dec.dtype).view(1, -1, 1, 1, 1)
+                        dec.mul_(px_std).add_(px_mean)
+                    dec.clamp_(0.0, 1.0).mul_(255.0).round_()
+                    video_u8_cpu = dec[0].permute(1, 2, 3, 0).to(torch.uint8).cpu()
+                    del dec
+                else:
+                    dec_f = dec.float()
+                    del dec
+                    if v_cfg is not None:
+                        px_mean = torch.tensor((0.485, 0.456, 0.406), device=dec_f.device).view(1, -1, 1, 1, 1)
+                        px_std = torch.tensor((0.229, 0.224, 0.225), device=dec_f.device).view(1, -1, 1, 1, 1)
+                        dec_f = (dec_f * px_std + px_mean).clamp(0.0, 1.0)
+                    video_tensor = dec_f.cpu()
+                    del dec_f
+
+        if sequential_low_vram:
+            release_stage_memory(self.components, ("video_vae",), device=self.device)
+            video_vae = None
+
+        # Stage 3b: Strict FP32 Audio VAE
+        if sequential_low_vram and audio_vae is None and has_cfg_vaes:
+            try:
+                audio_vae = self._load_audio_vae_only(vae_cfg)
+                self.components["audio_vae"] = audio_vae
+            except FileNotFoundError:
+                if not self.config.allow_synthetic_fallback:
+                    raise
 
         if audio_vae is not None:
             if isinstance(audio_vae, nn.Module):
@@ -2145,16 +2557,25 @@ class LifecyclePipeline:
                     a_lat = a_lat * a_std + a_mean
                 aud = audio_vae.decode(a_lat, return_dict=False)[0]
                 audio_tensor = aud.float().permute(1, 0, 2).cpu()
+                del a_lat, aud
 
         video_path = None
         audio_path = None
         muxed_path = None
+        gpu_idx = int(self.device.index or 0) if self.device.type == "cuda" else 0
         if output_stem and self.config.output_dir is not None:
             out_dir = validate_path_under_home(self.config.output_dir, allow_missing=True)
             out_dir.mkdir(parents=True, exist_ok=True)
-            if video_tensor is not None:
+            vid_payload = video_u8_cpu if video_u8_cpu is not None else video_tensor
+            if vid_payload is not None:
                 video_path = out_dir / f"{output_stem}.mp4"
-                _write_video_mp4(video_tensor, video_path, fps=int(self.config.fps))
+                _write_video_mp4(
+                    vid_payload,
+                    video_path,
+                    fps=int(self.config.fps),
+                    use_nvenc=bool(self.config.use_nvenc),
+                    gpu_index=gpu_idx,
+                )
             if audio_tensor is not None:
                 audio_path = out_dir / f"{output_stem}.wav"
                 _write_audio_wav(audio_tensor, audio_path, sampling_rate=32000)
@@ -2162,14 +2583,17 @@ class LifecyclePipeline:
                 muxed_path = out_dir / f"{output_stem}_av.mp4"
                 _mux_av_mp4(video_path, audio_path, muxed_path)
 
-        cleanup = release_stage_memory(self.components, ("video_vae", "audio_vae"), device=self.device)
-        self.lifecycle_log.append({"stage": 3, **cleanup})
+        if unload_after or sequential_low_vram:
+            cleanup = release_stage_memory(self.components, ("video_vae", "audio_vae"), device=self.device)
+            self.lifecycle_log.append({"stage": 3, **cleanup})
+        elif self.device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
         return AVOutput(
             video_path=video_path,
             audio_path=audio_path,
             muxed_mp4_path=muxed_path,
-            video_tensor=video_tensor,
+            video_tensor=video_tensor if video_tensor is not None else video_u8_cpu,
             audio_tensor=audio_tensor,
             sampling_rate=32000,
             metadata={

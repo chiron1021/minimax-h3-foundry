@@ -409,3 +409,60 @@ def test_as_svd_audio_only_residual_zero_diff_on_text_video() -> None:
     actual_delta = y_as[:, aud, :] - y_base[:, aud, :]
     assert actual_delta.abs().max().item() > 1e-2
     assert torch.allclose(actual_delta, expected_delta, atol=1e-4)
+
+
+def test_convrot_basis_lora_fusion_int8_and_w6a8_exact() -> None:
+    """Fusing Turbo LoRA into QuantizedLinear ConvRot weights matches unfused output with zero runtime adapters."""
+    import copy
+    import torch.nn.functional as F
+    from minimax_h3_foundry.quant.ptq_engine import (
+        QuantConfig,
+        QuantizedLinear,
+        pack_w6a8_split_int8,
+        unpack_w6a8_split_int8,
+    )
+
+    torch.manual_seed(77)
+    lin = nn.Linear(128, 96, bias=True)
+    x = torch.randn(2, 16, 128)
+    lora_a = torch.randn(16, 128) * 0.05
+    lora_b = torch.randn(96, 16) * 0.05
+    scale = 1.5
+
+    # 1. int8_convrot fusion (with rotation + smooth scales)
+    cfg = QuantConfig(mode="int8_convrot", rotation_block_size=32, convrot_kind="sylvester")
+    q_unfused = QuantizedLinear.from_linear(lin, cfg)
+    q_fused = QuantizedLinear.from_linear(lin, cfg)
+    q_unfused.add_lora_adapter(lora_a, lora_b, scale)
+    assert q_fused.fuse_lora_adapter(lora_a, lora_b, scale) is True
+    assert len(q_fused._lora_adapters) == 0
+
+    y_unfused = q_unfused(x)
+    y_fused = q_fused(x)
+    cos_i8 = F.cosine_similarity(y_unfused.flatten(), y_fused.flatten(), dim=0).item()
+    assert cos_i8 >= 0.9995
+
+    # 2. Comfy-Org w6a8_int8 split pack roundtrip & ConvRot-basis fusion
+    q_raw = torch.randint(-32, 32, (96, 128), dtype=torch.int16)
+    packed = pack_w6a8_split_int8(q_raw)
+    assert packed.shape == (96, 96) and packed.dtype == torch.int8
+    assert torch.equal(unpack_w6a8_split_int8(packed, 128), q_raw)
+
+    q_w6_unfused = QuantizedLinear(128, 96, bias=False, cfg=QuantConfig(mode="w6a8", rotation_block_size=32))
+    q_w6_unfused._comfy_raw_format = "w6a8_int8"
+    q_w6_unfused._use_rotation = True
+    q_w6_unfused.smooth_scales = torch.ones(128, dtype=torch.float32)
+    q_w6_unfused.qweight = packed.clone()
+    q_w6_unfused.w_scale = torch.full((96, 1), 0.02, dtype=torch.float32)
+    q_w6_unfused.w_s_rel = torch.ones((96, 4), dtype=torch.float32)
+
+    q_w6_fused = copy.deepcopy(q_w6_unfused)
+    q_w6_unfused.add_lora_adapter(lora_a, lora_b, scale)
+    assert q_w6_fused.fuse_lora_adapter(lora_a, lora_b, scale) is True
+    assert len(q_w6_fused._lora_adapters) == 0
+
+    y_w6_u = q_w6_unfused(x)
+    y_w6_f = q_w6_fused(x)
+    cos_w6 = F.cosine_similarity(y_w6_u.flatten(), y_w6_f.flatten(), dim=0).item()
+    assert cos_w6 >= 0.998
+

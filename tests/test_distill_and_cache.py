@@ -212,9 +212,14 @@ def test_veda_chunked_execution_avoids_4d_mask_and_lifecycle_fires_dual_spectrum
         forecast_calls.append(str(dtype))
         return orig_forecast(self_mgr, device, dtype)
 
-    def spy_record(self_mgr: DualSpectrumCacheManager, hidden_states: torch.Tensor, tok_tags: torch.Tensor) -> tuple[float, float]:
+    def spy_record(
+        self_mgr: DualSpectrumCacheManager,
+        hidden_states: torch.Tensor,
+        tok_tags: torch.Tensor,
+        **kwargs: object,
+    ) -> tuple[float, float]:
         recorded_calls.append(int(tok_tags.numel()))
-        return orig_record(self_mgr, hidden_states, tok_tags)
+        return orig_record(self_mgr, hidden_states, tok_tags, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(DualSpectrumCacheManager, "decide_step_action", spy_decide)
     monkeypatch.setattr(DualSpectrumCacheManager, "run_audio_micro_pass_layer", spy_micro)
@@ -545,3 +550,66 @@ def test_tri_role_shared_base_ddmd_toggling_and_train_step() -> None:
     assert metrics["student_loss"] >= 0.0
     assert metrics["critic_loss"] >= 0.0
     assert metrics["rcm_loss"] >= 0.0
+
+
+def test_sageattn2_unavailable_falls_back_to_dense_sdpa_not_sparse_veda(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When sageattention is not installed, `sageattn2` must fall back to dense SDPA (never 75%-sparse VEDA)."""
+    from minimax_h3_foundry.distill import sparse_cache as sc_mod
+
+    monkeypatch.setattr(sc_mod, "has_sageattention", lambda: False)
+    torch.manual_seed(23)
+    bsz, heads, seq_len, head_dim = 1, 2, 260, 16
+    tags = torch.zeros((seq_len,), dtype=torch.long)
+    tags[:8] = 1
+    tags[8:16] = 2
+
+    q = torch.randn(bsz, heads, seq_len, head_dim)
+    k = torch.randn(bsz, heads, seq_len, head_dim)
+    v = torch.randn(bsz, heads, seq_len, head_dim)
+
+    cfg = SparseAndCacheConfig(
+        attention_backend="sageattn2",
+        cache_mode="none",
+        num_inference_steps=20,
+        video_sparsity=0.75,
+    )
+    attn = VEDAModalityAwareAttention(cfg)
+    out = attn(q, k, v, token_tags=tags)
+    ref = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+    assert torch.allclose(out, ref, atol=1e-6)
+
+
+def test_easycache_prevents_runaway_consecutive_skips_and_protects_final_steps() -> None:
+    """EasyCache must use 0th-order hold, cap consecutive skips, and protect final refinement steps."""
+    cfg = SparseAndCacheConfig(
+        attention_backend="sdpa",
+        cache_mode="easycache",
+        num_inference_steps=20,
+        video_cache_thresh=0.08,
+        max_consecutive_skips=1,
+        protect_final_steps=2,
+    )
+    mgr = DualSpectrumCacheManager(cfg)
+    tags = torch.tensor([0, 0, 0, 2], dtype=torch.long)
+    s0 = torch.tensor([[[10.0, 0.0], [10.0, 0.0], [10.0, 0.0], [1.0, 0.0]]])
+    s1 = torch.tensor([[[10.3, 0.0], [10.3, 0.0], [10.3, 0.0], [1.0, 0.0]]])  # rel delta ~ 0.03 < 0.08
+    mgr.record_step_state(s0, tags, action="full_compute")
+    mgr.record_step_state(s1, tags, action="full_compute")
+
+    # Step 2 can skip once, using 0th-order hold (equals s1, NOT extrapolated 10.6!)
+    assert mgr.decide_step_action(2) == "full_skip"
+    fc = mgr.forecast_hidden_states("cpu", torch.float32)
+    assert torch.allclose(fc, s1)
+
+    # After recording the skipped step, step 3 MUST force full_compute (no runaway consecutive skips!)
+    mgr.record_step_state(fc, tags, action="full_skip")
+    assert mgr.decide_step_action(3) == "full_compute"
+
+    # Even right after a stable full_compute, final 2 steps (18, 19) MUST run full_compute
+    mgr.record_step_state(s1 * 1.01, tags, action="full_compute")
+    assert mgr.decide_step_action(18) == "full_compute"
+    assert mgr.decide_step_action(19) == "full_compute"
+
+

@@ -57,6 +57,8 @@ class SparseAndCacheConfig:
     block_size: int = 64
     video_cache_thresh: float = 0.08
     audio_cache_thresh: float = 0.04
+    max_consecutive_skips: int = 1
+    protect_final_steps: int = 2
     recompute_kv_layerwise: bool = True
     cache_kv_across_layers: bool = False
 
@@ -262,29 +264,52 @@ class VEDAModalityAwareAttention(nn.Module):
         if token_tags is None or backend == "sdpa":
             return F.scaled_dot_product_attention(query, key, value, is_causal=False)
 
-        if backend == "sageattn2" and has_sageattention() and query.is_cuda:
-            try:
-                from sageattention import sageattn
+        if backend == "sageattn2":
+            if has_sageattention() and query.is_cuda:
+                try:
+                    from sageattention import sageattn
 
-                tags_dev = token_tags.to(device=query.device, dtype=torch.long)
-                ta_mask = tags_dev != 0
-                vid_mask = tags_dev == 0
-                if bool(ta_mask.any()) and bool(vid_mask.any()):
-                    # Protect 1.25% Audio/Text rows in dense BF16/FP32 SDPA while running Video via SageAttn2
-                    out = query.new_empty(query.shape)
-                    out[:, :, ta_mask] = F.scaled_dot_product_attention(
-                        query[:, :, ta_mask].float(),
-                        key.float(),
-                        value.float(),
-                        is_causal=False,
-                    ).to(query.dtype)
-                    out[:, :, vid_mask] = sageattn(
-                        query[:, :, vid_mask], key, value, tensor_layout="HND", is_causal=False
-                    )
-                    return out
-                return sageattn(query, key, value, tensor_layout="HND", is_causal=False)
-            except Exception:
-                pass
+                    tags_dev = token_tags.to(device=query.device, dtype=torch.long)
+                    ta_mask = tags_dev != 0
+                    vid_mask = tags_dev == 0
+                    if bool(ta_mask.any()) and bool(vid_mask.any()):
+                        # Fast zero-copy path when [Text | Audio] is a contiguous prefix (standard MiniMax-H3 layout)
+                        ta_len = int(ta_mask.sum().item())
+                        is_contiguous_prefix = bool(ta_mask[:ta_len].all().item())
+                        out = query.new_empty(query.shape)
+                        if is_contiguous_prefix:
+                            out[:, :, :ta_len] = F.scaled_dot_product_attention(
+                                query[:, :, :ta_len],
+                                key,
+                                value,
+                                is_causal=False,
+                            )
+                            # sageattn mutates k in-place when smooth_k=True; safe after dense TA SDPA finishes
+                            out[:, :, ta_len:] = sageattn(
+                                query[:, :, ta_len:], key, value, tensor_layout="HND", is_causal=False
+                            )
+                        else:
+                            out[:, :, ta_mask] = F.scaled_dot_product_attention(
+                                query[:, :, ta_mask],
+                                key,
+                                value,
+                                is_causal=False,
+                            )
+                            out[:, :, vid_mask] = sageattn(
+                                query[:, :, vid_mask], key, value, tensor_layout="HND", is_causal=False
+                            )
+                        return out
+                    return sageattn(query, key, value, tensor_layout="HND", is_causal=False)
+                except Exception as exc:
+                    if not getattr(self, "_warned_sageattn_fallback", False):
+                        self._warned_sageattn_fallback = True
+                        warnings.warn(
+                            f"SageAttention2 failed ({type(exc).__name__}: {exc}); falling back to dense SDPA.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+            # Dense FlashAttention/SDPA fallback when sageattention is unavailable; NEVER silently drop to sparse VEDA.
+            return F.scaled_dot_product_attention(query, key, value, is_causal=False)
 
         bsz, heads, seq_len, head_dim = query.shape
         q_seq = query.permute(0, 2, 1, 3).reshape(bsz, seq_len, heads * head_dim)
@@ -327,9 +352,14 @@ class VEDAModalityAwareAttention(nn.Module):
         ta_valid_len = int(valid_kv[:ta_end].sum().item()) if ta_end > 0 else 0
         if ta_valid_len > 0:
             q_ta = qp[:, :, :ta_valid_len]
-            out_packed[:, :, :ta_valid_len] = F.scaled_dot_product_attention(
-                q_ta.float(), k_valid_all.float(), v_valid_all.float(), is_causal=False
-            ).to(qp.dtype)
+            if qp.is_cuda and qp.dtype in (torch.bfloat16, torch.float16):
+                out_packed[:, :, :ta_valid_len] = F.scaled_dot_product_attention(
+                    q_ta, k_valid_all, v_valid_all, is_causal=False
+                )
+            else:
+                out_packed[:, :, :ta_valid_len] = F.scaled_dot_product_attention(
+                    q_ta.float(), k_valid_all.float(), v_valid_all.float(), is_causal=False
+                ).to(qp.dtype)
 
         # Zone A + Zone B2: Compiled FlexAttention BlockMask over Video queries (zero q_chunk loop / zero 4D mask!)
         n_vid = vid_slice.stop - vid_slice.start
@@ -423,9 +453,13 @@ class VEDAModalityAwareAttention(nn.Module):
                     vid_out = flex_fn(q_vp, k_flex, v_flex, block_mask=block_mask, score_mod=_score_mod)
 
             out_packed[:, :, vid_slice] = vid_out[:, :, :n_vid]
+            del vid_out, q_vp, k_vp, v_vp, k_flex, v_flex, block_mask, blk_keep, kv_num, kv_idx, keep_cols, valid_flex
 
+        del qp, kp, vp, k_valid_all, v_valid_all, k_lay, v_lay, q_seq, k_seq, v_seq
         out_seq = out_packed.permute(0, 2, 1, 3).reshape(bsz, s_pad, heads * head_dim)
+        del out_packed
         unpacked = unpack_modality_tile_aligned(out_seq, q_lay)
+        del out_seq
         return unpacked.view(bsz, seq_len, heads, head_dim).permute(0, 2, 1, 3).contiguous()
 
 
@@ -445,17 +479,74 @@ class DualSpectrumCacheManager:
         self.history_residuals: list[torch.Tensor] = []
         self.last_vid_delta: float = float("inf")
         self.last_aud_delta: float = float("inf")
+        self.accum_vid_delta: float = 0.0
+        self.accum_aud_delta: float = 0.0
+        self.consecutive_skips: int = 0
+        self.steps_full_compute: int = 0
+        self.steps_full_skip: int = 0
+        self.steps_audio_micro_pass: int = 0
 
     def reset(self) -> None:
         self.history_states.clear()
         self.history_residuals.clear()
         self.last_vid_delta = float("inf")
         self.last_aud_delta = float("inf")
+        self.accum_vid_delta = 0.0
+        self.accum_aud_delta = 0.0
+        self.consecutive_skips = 0
+        self.steps_full_compute = 0
+        self.steps_full_skip = 0
+        self.steps_audio_micro_pass = 0
 
-    def record_step_state(self, hidden_states: torch.Tensor, token_tags: torch.Tensor) -> tuple[float, float]:
-        """Compute independent `delta_vid` (`shift=12.0`) and `delta_aud` (`shift=3.0`) monitors."""
+    def record_step_state(
+        self,
+        hidden_states: torch.Tensor,
+        token_tags: torch.Tensor,
+        *,
+        action: str = "full_compute",
+    ) -> tuple[float, float]:
+        """Compute independent `delta_vid` (`shift=12.0`) and `delta_aud` (`shift=3.0`) monitors.
+
+        Only true compute steps advance the velocity history; skipped steps accumulate drift budget
+        instead of feeding synthetic extrapolated outputs back into `history_states`.
+        """
         cur = hidden_states.detach().to("cpu", dtype=torch.float32)
         tags = token_tags.detach().to("cpu")
+
+        if action == "full_skip":
+            self.steps_full_skip += 1
+            self.consecutive_skips += 1
+            if math.isfinite(self.last_vid_delta):
+                self.accum_vid_delta += max(self.last_vid_delta, 0.0)
+            if math.isfinite(self.last_aud_delta):
+                self.accum_aud_delta += max(self.last_aud_delta, 0.0)
+            return self.last_vid_delta, self.last_aud_delta
+
+        if action == "audio_micro_pass":
+            self.steps_audio_micro_pass += 1
+            self.consecutive_skips += 1
+            if math.isfinite(self.last_vid_delta):
+                self.accum_vid_delta += max(self.last_vid_delta, 0.0)
+            if self.history_states:
+                prev = self.history_states[-1]
+                aud_mask = tags == 2
+                if bool(aud_mask.any()):
+                    aud_diff = cur[:, aud_mask] - prev[:, aud_mask]
+                    self.last_aud_delta = float(
+                        (aud_diff.norm() / prev[:, aud_mask].norm().clamp(min=1e-6)).item()
+                    )
+                    self.accum_aud_delta = 0.0
+                    # Refresh cached audio slice in latest state with true micro-pass audio velocity
+                    updated_latest = prev.clone()
+                    updated_latest[:, aud_mask] = cur[:, aud_mask]
+                    self.history_states[-1] = updated_latest
+            return self.last_vid_delta, self.last_aud_delta
+
+        self.steps_full_compute += 1
+        self.consecutive_skips = 0
+        self.accum_vid_delta = 0.0
+        self.accum_aud_delta = 0.0
+
         if not self.history_states:
             self.history_states.append(cur)
             self.last_vid_delta = float("inf")
@@ -491,8 +582,31 @@ class DualSpectrumCacheManager:
         if self.config.cache_mode == "none" or step_idx < 2 or len(self.history_states) < 2:
             return "full_compute"
 
-        vid_stable = self.last_vid_delta < self.config.video_cache_thresh
-        aud_stable = self.last_aud_delta < self.config.audio_cache_thresh
+        # Protect final refinement steps on standard schedules (>=10 steps) so fine details & color never clip
+        if (
+            self.config.num_inference_steps >= 10
+            and self.config.protect_final_steps > 0
+            and step_idx >= self.config.num_inference_steps - self.config.protect_final_steps
+        ):
+            return "full_compute"
+
+        max_skips = (
+            max(2, self.config.max_consecutive_skips)
+            if self.config.cache_mode in ("taylorseer", "dual_spectrum")
+            else max(1, self.config.max_consecutive_skips)
+        )
+        # Enforce accumulated drift budget and consecutive-skip cap whenever trajectory delta is non-zero
+        if self.last_vid_delta > 1e-6 and self.consecutive_skips >= max_skips:
+            return "full_compute"
+
+        vid_stable = (
+            self.last_vid_delta < self.config.video_cache_thresh
+            and (self.accum_vid_delta + self.last_vid_delta) < self.config.video_cache_thresh * 1.5
+        )
+        aud_stable = (
+            self.last_aud_delta < self.config.audio_cache_thresh
+            and (self.accum_aud_delta + self.last_aud_delta) < self.config.audio_cache_thresh * 1.5
+        )
 
         if self.config.cache_mode == "dual_spectrum":
             if vid_stable and aud_stable:
@@ -505,17 +619,28 @@ class DualSpectrumCacheManager:
         return "full_skip" if vid_stable else "full_compute"
 
     def forecast_hidden_states(self, device: torch.device | str, dtype: torch.dtype) -> torch.Tensor:
-        """Forecast next hidden states from bounded `K<=3` history (`TaylorSeer`/`Spectrum`)."""
+        """Forecast next hidden states from bounded `K<=3` history (`EasyCache`=0th-order, `TaylorSeer`=damped)."""
         if not self.history_states:
             raise RuntimeError("No cached hidden states available for forecast.")
         latest = self.history_states[-1].to(device=device, dtype=torch.float32)
+        if self.config.cache_mode in ("easycache", "magcache"):
+            # Standard velocity reuse (0th-order hold) prevents linear-extrapolation highlight clipping
+            return latest.to(dtype=dtype)
+
         if len(self.history_residuals) >= 2 and self.config.cache_mode in ("taylorseer", "dual_spectrum"):
             d1 = self.history_residuals[-1].to(device=device, dtype=torch.float32)
             d0 = self.history_residuals[-2].to(device=device, dtype=torch.float32)
-            # 2nd-order finite-diff Taylor extrapolation
-            pred = latest + d1 + 0.5 * (d1 - d0)
+            # Damped 2nd-order finite-diff Taylor extrapolation (decays cleanly across consecutive skips)
+            damp = 0.5 ** max(self.consecutive_skips, 0)
+            delta = damp * (d1 + 0.5 * (d1 - d0))
+            max_norm = 0.25 * latest.norm().clamp(min=1e-6)
+            d_norm = delta.norm()
+            if float(d_norm.item()) > float(max_norm.item()):
+                delta = delta * (max_norm / d_norm.clamp(min=1e-6))
+            pred = latest + delta
         elif self.history_residuals:
-            pred = latest + self.history_residuals[-1].to(device=device, dtype=torch.float32)
+            damp = 0.5 ** max(self.consecutive_skips, 0)
+            pred = latest + damp * self.history_residuals[-1].to(device=device, dtype=torch.float32)
         else:
             pred = latest
         return pred.to(dtype=dtype)

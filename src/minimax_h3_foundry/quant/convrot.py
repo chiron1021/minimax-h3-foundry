@@ -123,16 +123,29 @@ def comfy_b4_kronecker_matrix(
     return _cached_b4_kronecker_cpu(int(n)).to(device=device, dtype=dtype)
 
 
+_B4_DEVICE_CACHE: dict[tuple[int, str, torch.dtype], torch.Tensor] = {}
+
+
+def _get_cached_b4_matrix(n: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    key = (int(n), str(device), dtype)
+    mat = _B4_DEVICE_CACHE.get(key)
+    if mat is None:
+        mat = _cached_b4_kronecker_cpu(int(n)).to(device=device, dtype=dtype).contiguous()
+        _B4_DEVICE_CACHE[key] = mat
+    return mat
+
+
 def b4_kronecker_block(
     x: torch.Tensor,
     block_size: int = 256,
     *,
     pad_if_needed: bool = False,
 ) -> torch.Tensor:
-    """Fast `O(N log_4 N)` Comfy-Org `B_4^{\\otimes k}` block transform along the last axis.
+    """Fast Comfy-Org `B_4^{\\otimes k}` block transform along the last axis.
 
     Matches `x @ K_n` (and `x @ K_n^T` since `B_4` is symmetric involutory) for
-    `block_size in {4, 16, 64, 256, 1024, ...}`.
+    `block_size in {4, 16, 64, 256, 1024, ...}`. Uses a single cached Tensor-Core
+    GEMM on CUDA for `block_size <= 1024` to avoid multi-GB FP32 intermediate spikes.
     """
     if not _is_power_of_four(block_size):
         raise ValueError(f"block_size must be a power of 4 >= 4 for b4_kronecker, got {block_size}.")
@@ -146,6 +159,11 @@ def b4_kronecker_block(
         x = torch.nn.functional.pad(x, (0, pad_len))
 
     cur_dim = x.shape[-1]
+    if x.is_cuda and block_size <= 1024 and orig_dtype in (torch.bfloat16, torch.float16, torch.float32):
+        mat = _get_cached_b4_matrix(block_size, x.device, orig_dtype)
+        out = torch.matmul(x.reshape(-1, block_size), mat).reshape(*x.shape[:-1], cur_dim)
+        return out[..., :last_dim] if pad_len > 0 else out
+
     num_blocks = cur_dim // block_size
     y = x.to(torch.float32).reshape(*x.shape[:-1], num_blocks, block_size)
 

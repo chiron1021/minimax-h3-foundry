@@ -22,7 +22,7 @@ model:
 
 lifecycle:
   stage1_offload_text_encoder: true
-  stage2_block_swap_blocks: 16
+  stage2_block_swap_blocks: 20
   stage3_tiled_video_vae: true
   audio_vae_dtype: float32
   time_embed_dtype: float32

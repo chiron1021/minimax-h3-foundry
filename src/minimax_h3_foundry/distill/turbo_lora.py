@@ -114,11 +114,17 @@ class TurboLoraLoader:
         eff_scale: float,
         applied_deltas: dict[str, torch.Tensor],
         quant_mods: list[Any],
+        *,
+        fuse_into_quantized: bool = False,
+        fuse_compute_device: torch.device | str | None = None,
     ) -> bool:
         from minimax_h3_foundry.quant.ptq_engine import QuantizedLinear
 
         if isinstance(mod, QuantizedLinear):
             if a.shape[1] == mod.in_features and b.shape[0] == mod.out_features:
+                if fuse_into_quantized and hasattr(mod, "fuse_lora_adapter"):
+                    if mod.fuse_lora_adapter(a, b, eff_scale, compute_device=fuse_compute_device):
+                        return True
                 mod.add_lora_adapter(a, b, eff_scale)
                 quant_mods.append(mod)
                 return True
@@ -142,8 +148,14 @@ class TurboLoraLoader:
         qkv_layout: str = "stacked",
         num_heads: int = 56,
         head_dim: int = 128,
+        fuse_into_quantized: bool = False,
+        fuse_compute_device: torch.device | str | None = None,
     ) -> dict[str, Any]:
-        """Merge remapped `(lora_A, lora_B)` deltas into Diffusers/QuantizedLinear weights (reversible)."""
+        """Merge remapped `(lora_A, lora_B)` deltas into Diffusers/QuantizedLinear weights.
+
+        When `fuse_into_quantized=True`, fuses LoRA deltas directly into `QuantizedLinear` ConvRot
+        weights (re-quantizing in-place for zero runtime LoRA latency and zero extra adapter memory).
+        """
         from minimax_h3_foundry.models.checkpoint_io import split_qkv_weight
 
         pairs = self._extract_lora_pairs(lora_sd)
@@ -168,7 +180,15 @@ class TurboLoraLoader:
                     target_key = f"{attn_prefix}.{suffix}"
                     mod = named_modules.get(target_key)
                     if mod is not None and self._apply_one_target(
-                        target_key, mod, a, b_part, eff_scale, self._applied_deltas, self._quantized_lora_modules
+                        target_key,
+                        mod,
+                        a,
+                        b_part,
+                        eff_scale,
+                        self._applied_deltas,
+                        self._quantized_lora_modules,
+                        fuse_into_quantized=fuse_into_quantized,
+                        fuse_compute_device=fuse_compute_device,
                     ):
                         merged_layers += 1
                 continue
@@ -179,11 +199,24 @@ class TurboLoraLoader:
 
             mod = named_modules.get(base)
             if mod is not None and self._apply_one_target(
-                base, mod, a, b, eff_scale, self._applied_deltas, self._quantized_lora_modules
+                base,
+                mod,
+                a,
+                b,
+                eff_scale,
+                self._applied_deltas,
+                self._quantized_lora_modules,
+                fuse_into_quantized=fuse_into_quantized,
+                fuse_compute_device=fuse_compute_device,
             ):
                 merged_layers += 1
 
-        return {"merged_layers": merged_layers, "scale": float(scale)}
+        if fuse_into_quantized and fuse_compute_device is not None and torch.cuda.is_available():
+            dev_obj = torch.device(fuse_compute_device)
+            if dev_obj.type == "cuda":
+                torch.cuda.empty_cache()
+
+        return {"merged_layers": merged_layers, "scale": float(scale), "fused_quantized": bool(fuse_into_quantized)}
 
     @torch.no_grad()
     def unmerge_lora_weights(self, model: nn.Module) -> int:

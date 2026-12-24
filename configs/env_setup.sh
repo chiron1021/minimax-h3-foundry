@@ -36,6 +36,7 @@ export GH_CONFIG_DIR="/home/chikaitian/.config/gh"
 export HF_ENDPOINT="https://hf-mirror.com"
 export PIP_INDEX_URL="https://pypi.tuna.tsinghua.edu.cn/simple"
 export PIP_TRUSTED_HOST="pypi.tuna.tsinghua.edu.cn"
+export PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF:-expandable_segments:True}"
 
 # 4. Ensure required directories exist
 mkdir -p \

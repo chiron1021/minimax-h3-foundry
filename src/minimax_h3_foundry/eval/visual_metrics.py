@@ -232,11 +232,30 @@ def compute_psnr_ssim_numpy(frames_a: np.ndarray, frames_b: np.ndarray) -> tuple
     if n == 0:
         return 0.0, 0.0
     idxs = sample_frame_indices(n, min(n, 17))
-    a = frames_a[idxs].astype(np.float64)
-    b = frames_b[idxs].astype(np.float64)
-    if a.max() <= 1.0 and b.max() <= 1.0:
-        a = a * 255.0
-        b = b * 255.0
+    a_raw = frames_a[idxs]
+    b_raw = frames_b[idxs]
+    if a_raw.shape[1:3] != b_raw.shape[1:3]:
+        from PIL import Image
+
+        th, tw = int(a_raw.shape[1]), int(a_raw.shape[2])
+        b_scale = 255.0 if float(b_raw.max()) <= 1.0 else 1.0
+        b_resized = [
+            np.asarray(
+                Image.fromarray(np.clip(fb * b_scale, 0, 255).astype(np.uint8)).resize(
+                    (tw, th), Image.Resampling.BILINEAR
+                ),
+                dtype=np.float64,
+            )
+            for fb in b_raw
+        ]
+        b = np.stack(b_resized, axis=0)
+        a = a_raw.astype(np.float64) * (255.0 if float(a_raw.max()) <= 1.0 else 1.0)
+    else:
+        a = a_raw.astype(np.float64)
+        b = b_raw.astype(np.float64)
+        if a.max() <= 1.0 and b.max() <= 1.0:
+            a = a * 255.0
+            b = b * 255.0
 
     mse = np.mean((a - b) ** 2, axis=(1, 2, 3))
     psnr_vals = np.where(mse < 1e-10, 100.0, 10.0 * np.log10((255.0 ** 2) / np.maximum(mse, 1e-10)))
@@ -705,7 +724,13 @@ class VisualMetricsEvaluator:
             try:
                 owl_pils = [Image.fromarray(frames[i]) for i in sample_frame_indices(len(frames), 4)]
                 queries = [prompt[:120]]
-                inp = self._owl_proc(text=[queries for _ in owl_pils], images=owl_pils, return_tensors="pt").to(dev)
+                inp = self._owl_proc(
+                    text=[queries for _ in owl_pils],
+                    images=owl_pils,
+                    return_tensors="pt",
+                    truncation=True,
+                    max_length=16,
+                ).to(dev)
                 with torch.inference_mode():
                     out = self._owl_mod(**inp)
                 target_sizes = torch.tensor([(im.height, im.width) for im in owl_pils], device=dev)

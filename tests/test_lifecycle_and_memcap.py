@@ -816,3 +816,22 @@ def test_pp4_block_splits_local_parity_with_adaln_and_benchmark_dry_run(
     ).run()
     assert rep["n_completed"] == 2
     assert all(s["status"] == "dry_run" for s in rep["samples"])
+
+
+def test_missing_lora_checkpoint_raises_loud_file_not_found(tmp_path: Path) -> None:
+    """Configured but missing `lora_checkpoint` MUST raise FileNotFoundError instead of silently skipping."""
+    pipe = LifecyclePipeline(
+        LifecycleConfig(
+            lora_checkpoint=str(tmp_path / "does_not_exist_turbo_8step.safetensors"),
+            allow_synthetic_fallback=True,
+        ),
+        device="cpu",
+    )
+    with pytest.raises(FileNotFoundError, match="lora_checkpoint"):
+        pipe._load_transformer_from_cfg(
+            {
+                "dit_checkpoint": str(PROJECT_ROOT / "models/Comfy-Org-MiniMax-H3/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors"),
+                "lora_checkpoint": str(tmp_path / "does_not_exist_turbo_8step.safetensors"),
+            }
+        )
+

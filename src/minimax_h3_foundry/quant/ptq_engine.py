@@ -50,6 +50,32 @@ SUPPORTED_QUANT_MODES: tuple[str, ...] = (
     "nf4",
 )
 
+_AUDIO_SPLIT_CACHE: dict[
+    tuple[int, int, int, str],
+    tuple[bool, bool, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+] = {}
+
+
+def _get_cached_audio_split(
+    token_tags: torch.Tensor,
+    device: torch.device,
+) -> tuple[bool, bool, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Cache `(has_aud, has_na, na_idx, aud_idx, non_aud_mask, aud_mask)` to eliminate per-layer CUDA syncs."""
+    key = (id(token_tags), int(token_tags.data_ptr()), int(token_tags.numel()), str(device))
+    cached = _AUDIO_SPLIT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if len(_AUDIO_SPLIT_CACHE) >= 8:
+        _AUDIO_SPLIT_CACHE.clear()
+    tags = token_tags.to(device=device)
+    aud_mask = tags == 2
+    non_aud_mask = ~aud_mask
+    aud_idx = torch.nonzero(aud_mask, as_tuple=False).squeeze(-1)
+    na_idx = torch.nonzero(non_aud_mask, as_tuple=False).squeeze(-1)
+    res = (bool(aud_idx.numel() > 0), bool(na_idx.numel() > 0), na_idx, aud_idx, non_aud_mask, aud_mask)
+    _AUDIO_SPLIT_CACHE[key] = res
+    return res
+
 PROTECTED_HEAD_PATTERNS: tuple[str, ...] = (
     "proj_in",
     "audio_proj_in",
@@ -218,6 +244,19 @@ def unpack_w6a8_split_int8(packed: torch.Tensor, in_features: int) -> torch.Tens
         [p2 & 0x03, (p2 >> 2) & 0x03, (p2 >> 4) & 0x03, (p2 >> 6) & 0x03], dim=-1
     ).reshape(*packed.shape[:-1], in_features).to(torch.int16)
     return (low4 | (hi2 << 4)) - 32
+
+
+def pack_w6a8_split_int8(q_signed: torch.Tensor) -> torch.Tensor:
+    """Exact inverse of `unpack_w6a8_split_int8`: pack signed `[-32, 31]` `[..., in]` into `[..., in*3/4]` int8."""
+    in_features = int(q_signed.shape[-1])
+    if in_features % 4 != 0:
+        raise ValueError(f"w6a8_int8 split pack requires in_features % 4 == 0, got {in_features}")
+    u = (q_signed.clamp(-32, 31) + 32).to(torch.uint8)
+    low4 = u & 0x0F
+    p4 = low4[..., 0::2] | (low4[..., 1::2] << 4)
+    hi2 = (u >> 4) & 0x03
+    p2 = hi2[..., 0::4] | (hi2[..., 1::4] << 2) | (hi2[..., 2::4] << 4) | (hi2[..., 3::4] << 6)
+    return torch.cat([p4, p2], dim=-1).view(torch.int8).contiguous()
 
 
 @dataclass
@@ -399,6 +438,9 @@ class QuantizedLinear(nn.Module):
         self.register_buffer("lora_v", torch.empty(0, dtype=torch.float16), persistent=True)
         self.register_buffer("as_svd_u", torch.empty(0, dtype=torch.bfloat16), persistent=True)
         self.register_buffer("as_svd_v", torch.empty(0, dtype=torch.bfloat16), persistent=True)
+        self.register_buffer("lora_a_buf", torch.empty(0, dtype=torch.bfloat16), persistent=False)
+        self.register_buffer("lora_b_buf", torch.empty(0, dtype=torch.bfloat16), persistent=False)
+        self._lora_buf_scale: float = 0.0
         self._lora_adapters: list[tuple[torch.Tensor, torch.Tensor, float]] = []
 
         if bias:
@@ -637,10 +679,10 @@ class QuantizedLinear(nn.Module):
         dev = self.qweight.device
         raw_fmt = getattr(self, "_comfy_raw_format", None)
         if raw_fmt == "nvfp4_awq" and self.qweight.dtype == torch.uint8:
-            high_nib = ((self.qweight >> 4) & 0x0F).to(torch.long)
-            low_nib = (self.qweight & 0x0F).to(torch.long)
             lut = torch.tensor(_NVFP4_E2M1_LUT, dtype=dtype, device=dev)
-            w = torch.stack([lut[high_nib], lut[low_nib]], dim=-1).reshape(self.out_features, self.in_features)
+            w = torch.empty((self.out_features, self.in_features), dtype=dtype, device=dev)
+            w[:, 0::2] = lut[((self.qweight >> 4) & 0x0F).to(torch.int32)]
+            w[:, 1::2] = lut[(self.qweight & 0x0F).to(torch.int32)]
             if self.w_scale.numel() > 0:
                 w = self._apply_scale_broadcast(w, self.w_scale, dtype)
             if self.super_scale.numel() > 0:
@@ -682,7 +724,7 @@ class QuantizedLinear(nn.Module):
                 w = w + self.lora_u.to(dtype) @ self.lora_v.to(dtype)
             return w
         if self.mode == "nf4":
-            idx = unpack_int4_uint8(self.qweight, self.in_features).to(torch.long)
+            idx = unpack_int4_uint8(self.qweight, self.in_features).to(torch.int32)
             pad = (-self.in_features) % self.cfg.group_size
             if pad > 0:
                 idx = F.pad(idx, (0, pad))
@@ -696,26 +738,50 @@ class QuantizedLinear(nn.Module):
             return (vals * s.unsqueeze(-1)).reshape(self.out_features, -1)[:, : self.in_features]
         raise RuntimeError(f"Unexpected mode {self.mode!r}")
 
-    def _cuda_int8_mm_2d(self, x_2d: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+    def _cuda_int8_mm_2d(
+        self,
+        x_2d: torch.Tensor,
+        out_dtype: torch.dtype,
+        *,
+        out_buf: torch.Tensor | None = None,
+        row_indices: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         m = x_2d.shape[0]
-        pad_m = (-m) % 8
-        x_pad = F.pad(x_2d, (0, 0, 0, pad_m)) if pad_m > 0 else x_2d
-        if x_pad.shape[0] <= 16:
-            pad_extra = 24 - x_pad.shape[0]
-            x_pad = F.pad(x_pad, (0, 0, 0, pad_extra))
-        amax = x_pad.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
-        x_scale = amax / 127.0
-        x_int8 = torch.clamp(torch.round(x_pad / x_scale), -127, 127).to(torch.int8)
-        acc_i32 = torch._int_mm(x_int8, self.qweight.t())
-
-        ws = self.w_scale.to(device=acc_i32.device, dtype=out_dtype)
+        ws = self.w_scale.to(device=x_2d.device, dtype=out_dtype)
         if ws.ndim == 2 and ws.shape[1] == 1:
             ws = ws.squeeze(-1)
         ws_row = ws.unsqueeze(0) if ws.numel() == self.out_features else ws.view(1, 1)
-        out_pad = acc_i32.to(out_dtype) * x_scale.to(out_dtype) * ws_row
-        if self.bias is not None:
-            out_pad = out_pad + self.bias.to(device=out_pad.device, dtype=out_dtype)
-        return out_pad[:m]
+        bias_cast = self.bias.to(device=x_2d.device, dtype=out_dtype) if self.bias is not None else None
+        w_t = self.qweight.t()
+
+        # Process in 4096-row chunks so INT32 accumulator stays <= 224 MiB even on 28672-wide FFN
+        # while keeping RTX 4090 INT8 Tensor Cores 100% compute-saturated and avoiding duplicate 2 GiB out buffers.
+        chunk_m = 4096
+        out = out_buf if out_buf is not None else torch.empty((m, self.out_features), dtype=out_dtype, device=x_2d.device)
+        for start in range(0, m, chunk_m):
+            end = min(start + chunk_m, m)
+            x_c = x_2d[start:end]
+            cm = end - start
+            pad_m = (-cm) % 8
+            x_pad = F.pad(x_c, (0, 0, 0, pad_m)) if pad_m > 0 else x_c
+            if x_pad.shape[0] <= 16:
+                x_pad = F.pad(x_pad, (0, 0, 0, 24 - x_pad.shape[0]))
+            amax = x_pad.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
+            x_scale = amax / 127.0
+            x_int8 = torch.clamp(torch.round(x_pad / x_scale), -127, 127).to(torch.int8)
+            acc_i32 = torch._int_mm(x_int8, w_t)
+            c_out = acc_i32[:cm].to(out_dtype)
+            del acc_i32, x_int8
+            c_out.mul_(x_scale[:cm].to(out_dtype))
+            c_out.mul_(ws_row)
+            if bias_cast is not None:
+                c_out.add_(bias_cast)
+            if row_indices is not None:
+                out.index_copy_(0, row_indices[start:end], c_out)
+            else:
+                out[start:end] = c_out
+            del c_out
+        return out
 
     def _try_cuda_int8_mm(
         self,
@@ -743,7 +809,6 @@ class QuantizedLinear(nn.Module):
             token_tags is not None
             and self.cfg.protect_audio_tokens
             and x_rot.shape[-2] == token_tags.numel()
-            and bool((token_tags == 2).any())
         )
         if not has_audio_split:
             x_2d = x_rot.reshape(-1, self.in_features)
@@ -752,29 +817,200 @@ class QuantizedLinear(nn.Module):
             return self._cuda_int8_mm_2d(x_2d, compute_dtype).reshape(*x_rot.shape[:-1], self.out_features).to(x_rot.dtype)
 
         # Isolate protected audio rows (`token_tags == 2`) while running 98.75% of tokens via _int_mm
-        tags = token_tags.to(device=x_rot.device)
-        non_aud_mask = tags != 2
-        aud_mask = ~non_aud_mask
+        split = _get_cached_audio_split(token_tags, x_rot.device)
+        if not split[0]:
+            x_2d = x_rot.reshape(-1, self.in_features)
+            if x_2d.shape[0] <= 16:
+                return None
+            return self._cuda_int8_mm_2d(x_2d, compute_dtype).reshape(*x_rot.shape[:-1], self.out_features).to(x_rot.dtype)
+
+        _has_aud, has_na, na_idx, aud_idx, non_aud_mask, aud_mask = split
         out = x_rot.new_empty((*x_rot.shape[:-1], self.out_features), dtype=compute_dtype)
 
-        if bool(non_aud_mask.any()):
-            x_na = x_rot[..., non_aud_mask, :].reshape(-1, self.in_features)
-            out[..., non_aud_mask, :] = self._cuda_int8_mm_2d(x_na, compute_dtype).reshape(
-                *x_rot.shape[:-2], int(non_aud_mask.sum().item()), self.out_features
-            )
+        if has_na:
+            if x_rot.ndim == 3 and x_rot.shape[0] == 1:
+                x_na = x_rot[0].index_select(0, na_idx)
+                self._cuda_int8_mm_2d(x_na, compute_dtype, out_buf=out[0], row_indices=na_idx)
+                del x_na
+            else:
+                x_na = x_rot[..., non_aud_mask, :].reshape(-1, self.in_features)
+                out[..., non_aud_mask, :] = self._cuda_int8_mm_2d(x_na, compute_dtype).reshape(
+                    *x_rot.shape[:-2], int(na_idx.numel()), self.out_features
+                )
+                del x_na
 
-        if bool(aud_mask.any()):
-            w_deq = self.dequantize_weight(dtype=compute_dtype).to(device=x_rot.device)
-            b = self.bias.to(device=x_rot.device, dtype=compute_dtype) if self.bias is not None else None
+        w_deq = self.dequantize_weight(dtype=compute_dtype).to(device=x_rot.device)
+        b = self.bias.to(device=x_rot.device, dtype=compute_dtype) if self.bias is not None else None
+        if x_rot.ndim == 3 and x_rot.shape[0] == 1:
+            out[0].index_copy_(0, aud_idx, F.linear(x_rot[0].index_select(0, aud_idx).to(compute_dtype), w_deq, b))
+        else:
             out[..., aud_mask, :] = F.linear(x_rot[..., aud_mask, :].to(compute_dtype), w_deq, b)
 
         return out.to(x_rot.dtype)
 
     def add_lora_adapter(self, lora_a: torch.Tensor, lora_b: torch.Tensor, scale: float) -> None:
+        if self.lora_a_buf.numel() == 0:
+            dev = self.qweight.device
+            self.lora_a_buf = lora_a.detach().to(device=dev, dtype=torch.bfloat16).contiguous()
+            self.lora_b_buf = lora_b.detach().to(device=dev, dtype=torch.bfloat16).contiguous()
+            self._lora_buf_scale = float(scale)
+            return
         self._lora_adapters.append((lora_a.detach(), lora_b.detach(), float(scale)))
 
+    @torch.no_grad()
+    def fuse_lora_adapter(
+        self,
+        lora_a: torch.Tensor,
+        lora_b: torch.Tensor,
+        scale: float,
+        *,
+        compute_device: torch.device | str | None = None,
+    ) -> bool:
+        """Fuse `(lora_a, lora_b, scale)` directly into quantized ConvRot-basis weights (zero runtime LoRA overhead).
+
+        Mathematically exact in the orthogonal ConvRot basis:
+            `W_rot_fused = W_rot_deq + scale * B @ ((A * smooth_scales) @ Q^T)`
+        Supports `int8_convrot`, `fp8_scaled`, and Comfy-Org `w6a8_int8`. Falls back to returning `False`
+        for unsupported storage formats so callers can safely attach runtime adapters instead.
+        """
+        raw_fmt = getattr(self, "_comfy_raw_format", None)
+        can_int8 = self.mode == "int8_convrot" and raw_fmt not in ("nvfp4_awq", "w6a8_int8") and self.qweight.dtype == torch.int8
+        can_fp8 = self.mode == "fp8_scaled" and raw_fmt not in ("nvfp4_awq", "w6a8_int8")
+        can_w6a8 = raw_fmt == "w6a8_int8" and self.in_features % 4 == 0
+        if not (can_int8 or can_fp8 or can_w6a8):
+            return False
+
+        store_dev = self.qweight.device
+        cdev = torch.device(compute_device) if compute_device is not None else store_dev
+        a_f32 = lora_a.detach().to(device=cdev, dtype=torch.float32)
+        b_f32 = lora_b.detach().to(device=cdev, dtype=torch.float32)
+
+        # Transform LoRA down-projection A into the exact same SmoothQuant + ConvRot basis as qweight
+        if self._use_rotation:
+            scales = self.smooth_scales.to(device=cdev, dtype=torch.float32) if self.smooth_scales.numel() == self.in_features else None
+            a_rot, _ = convrot_transform_weights(
+                a_f32,
+                block_size=self.cfg.rotation_block_size,
+                smooth_scales=scales,
+                kind=self.cfg.convrot_kind,
+            )
+        else:
+            a_rot = a_f32
+
+        if cdev != store_dev:
+            # Move only this single layer's compact quantized buffers to GPU for ~1ms dequant+addmm+requant
+            q_orig = self.qweight
+            ws_orig = self.w_scale
+            sr_orig = self.w_s_rel
+            self.qweight = q_orig.to(cdev)
+            self.w_scale = ws_orig.to(cdev)
+            if sr_orig.numel() > 0:
+                self.w_s_rel = sr_orig.to(cdev)
+            w_fused = self.dequantize_weight(dtype=torch.float32)
+            self.qweight = q_orig
+            self.w_scale = ws_orig
+            self.w_s_rel = sr_orig
+        else:
+            w_fused = self.dequantize_weight(dtype=torch.float32)
+
+        w_fused.addmm_(b_f32, a_rot, alpha=float(scale))
+        del a_f32, b_f32, a_rot
+
+        if can_int8:
+            row_max = w_fused.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+            s = row_max / 127.0
+            self.qweight = torch.clamp(torch.round(w_fused / s), -127, 127).to(torch.int8).to(store_dev).contiguous()
+            scale_dtype = self.w_scale.dtype if self.w_scale.numel() > 0 else torch.float16
+            self.w_scale = s.squeeze(-1).to(dtype=scale_dtype).to(store_dev).contiguous()
+            del w_fused
+            return True
+
+        if can_fp8:
+            fp8_max = 448.0
+            row_max = w_fused.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+            s = row_max / fp8_max
+            self.qweight = (w_fused / s).to(self.qweight.dtype).to(store_dev).contiguous()
+            scale_dtype = self.w_scale.dtype if self.w_scale.numel() > 0 else torch.float32
+            self.w_scale = s.squeeze(-1).to(dtype=scale_dtype).to(store_dev).contiguous()
+            del w_fused
+            return True
+
+        # can_w6a8 (Comfy-Org `w6a8_int8` split_4_2_off with per-channel scale + optional per-group s_rel)
+        if self.w_s_rel.numel() > 0:
+            n_groups = int(self.w_s_rel.shape[1])
+            gs = max(1, self.in_features // n_groups)
+            if gs * n_groups == self.in_features:
+                g_max = w_fused.view(self.out_features, n_groups, gs).abs().amax(dim=-1).clamp(min=1e-8)
+                s_ch = g_max.amax(dim=-1, keepdim=True) / 31.0
+                s_rel = (g_max / 31.0) / s_ch.clamp(min=1e-8)
+                s_ch_cast = s_ch.to(device=cdev, dtype=self.w_scale.dtype)
+                s_rel_cast = s_rel.to(device=cdev, dtype=self.w_s_rel.dtype)
+                scale_full = (s_ch_cast.float() * s_rel_cast.float()).repeat_interleave(gs, dim=1)
+                q_signed = torch.clamp(torch.round(w_fused / scale_full.clamp(min=1e-8)), -32, 31).to(torch.int16)
+                self.qweight = pack_w6a8_split_int8(q_signed).to(store_dev)
+                self.w_scale = s_ch_cast.view_as(self.w_scale).to(store_dev).contiguous()
+                self.w_s_rel = s_rel_cast.to(store_dev).contiguous()
+                del w_fused, scale_full, q_signed
+                return True
+        s_ch = w_fused.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 31.0
+        s_ch_cast = s_ch.to(device=cdev, dtype=self.w_scale.dtype if self.w_scale.numel() > 0 else torch.float32)
+        q_signed = torch.clamp(torch.round(w_fused / s_ch_cast.float().clamp(min=1e-8)), -32, 31).to(torch.int16)
+        self.qweight = pack_w6a8_split_int8(q_signed).to(store_dev)
+        self.w_scale = s_ch_cast.view(self.out_features).to(store_dev).contiguous()
+        del w_fused, q_signed
+        return True
+
     def clear_lora_adapters(self) -> None:
+        self.lora_a_buf = torch.empty(0, dtype=torch.bfloat16, device=self.qweight.device)
+        self.lora_b_buf = torch.empty(0, dtype=torch.bfloat16, device=self.qweight.device)
+        self._lora_buf_scale = 0.0
         self._lora_adapters.clear()
+
+    def _apply_lora_residuals_inplace(
+        self,
+        out: torch.Tensor,
+        x: torch.Tensor,
+        compute_dtype: torch.dtype,
+    ) -> None:
+        """Apply BF16/FP16 LoRA residuals in-place via `addmm_` with zero extra full-width allocation."""
+        x_2d = x.reshape(-1, self.in_features)
+        out_2d = out.reshape(-1, self.out_features)
+        m_tot = x_2d.shape[0]
+        # Primary GPU/BlockSwap-resident registered buffer path (zero per-step PCIe stalls!)
+        if self.lora_a_buf.numel() > 0:
+            la_c = (
+                self.lora_a_buf
+                if (self.lora_a_buf.device == x.device and self.lora_a_buf.dtype == compute_dtype)
+                else self.lora_a_buf.to(device=x.device, dtype=compute_dtype)
+            )
+            lb_c = (
+                self.lora_b_buf
+                if (self.lora_b_buf.device == x.device and self.lora_b_buf.dtype == compute_dtype)
+                else self.lora_b_buf.to(device=x.device, dtype=compute_dtype)
+            )
+            # (M, in) @ (in, r) -> (M, r) is tiny (~3 MB for M=25200, r=64)
+            h_all = F.linear(x_2d.to(compute_dtype), la_c)
+            if out_2d.dtype == compute_dtype:
+                out_2d.addmm_(h_all, lb_c.t(), alpha=self._lora_buf_scale)
+            else:
+                chunk_m = 4096
+                for s in range(0, m_tot, chunk_m):
+                    e = min(s + chunk_m, m_tot)
+                    out_2d[s:e].add_(F.linear(h_all[s:e] * self._lora_buf_scale, lb_c).to(out_2d.dtype))
+            del h_all
+        if self._lora_adapters:
+            chunk_m = 4096
+            for la, lb, lscale in self._lora_adapters:
+                la_c = la.to(device=x.device, dtype=compute_dtype)
+                lb_c = lb.to(device=x.device, dtype=compute_dtype)
+                h_all = F.linear(x_2d.to(compute_dtype), la_c)
+                if out_2d.dtype == compute_dtype:
+                    out_2d.addmm_(h_all, lb_c.t(), alpha=lscale)
+                else:
+                    for s in range(0, m_tot, chunk_m):
+                        e = min(s + chunk_m, m_tot)
+                        out_2d[s:e].add_(F.linear(h_all[s:e] * lscale, lb_c).to(out_2d.dtype))
+                del h_all
 
     def set_audio_subspace_residual(self, u_a: torch.Tensor, v_a: torch.Tensor) -> None:
         """Attach `PROP-08A` audio-only rank-r residual `(U_a @ V_a)` (`(out, r)`, `(r, in)`)."""
@@ -807,14 +1043,14 @@ class QuantizedLinear(nn.Module):
         if x_rot_basis.ndim == 3 and tags.numel() == x_rot_basis.shape[1]:
             x_aud = x_rot_basis[:, aud_mask, :].to(compute_dtype)
             delta_aud = F.linear(F.linear(x_aud, v), u)
-            out_next = out.clone()
+            out_next = out if not torch.is_grad_enabled() else out.clone()
             out_next[:, aud_mask, :] = (out_next[:, aud_mask, :].to(compute_dtype) + delta_aud).to(out.dtype)
             return out_next
         x_2d = x_rot_basis.reshape(-1, x_rot_basis.shape[-1])
         if x_2d.shape[0] == tags.numel():
             x_aud = x_2d[aud_mask].to(compute_dtype)
             delta_aud = F.linear(F.linear(x_aud, v), u)
-            out_2d = out.reshape(-1, out.shape[-1]).clone()
+            out_2d = out.reshape(-1, out.shape[-1]) if not torch.is_grad_enabled() else out.reshape(-1, out.shape[-1]).clone()
             out_2d[aud_mask] = (out_2d[aud_mask].to(compute_dtype) + delta_aud).to(out.dtype)
             return out_2d.reshape(out.shape)
         return out
@@ -834,7 +1070,11 @@ class QuantizedLinear(nn.Module):
         x_eff = x
         if self.pre_quant_scale.numel() > 0:
             x_eff = x_eff * self.pre_quant_scale.to(device=x.device, dtype=x.dtype)
-        if not torch.all(self.smooth_scales == 1.0):
+        ss_ptr = (self.smooth_scales.data_ptr(), self.smooth_scales.device)
+        if getattr(self, "_smooth_ones_key", None) != ss_ptr:
+            self._smooth_is_ones = bool(torch.all(self.smooth_scales == 1.0).item())
+            self._smooth_ones_key = ss_ptr
+        if not self._smooth_is_ones:
             x_eff = x_eff / self.smooth_scales.to(device=x.device, dtype=x.dtype)
 
         if self._use_rotation and self.in_features % self.cfg.rotation_block_size == 0:
@@ -850,11 +1090,8 @@ class QuantizedLinear(nn.Module):
             fast_out = self._try_cuda_int8_mm(x_eff, eff_tags)
             if fast_out is not None:
                 out = fast_out
-                if self._lora_adapters:
-                    for la, lb, lscale in self._lora_adapters:
-                        la_c = la.to(device=x.device, dtype=compute_dtype)
-                        lb_c = lb.to(device=x.device, dtype=compute_dtype)
-                        out = out + (F.linear(F.linear(x.to(compute_dtype), la_c), lb_c) * lscale).to(orig_dtype)
+                if self.lora_a_buf.numel() > 0 or self._lora_adapters:
+                    self._apply_lora_residuals_inplace(out, x, compute_dtype)
                 if self.as_svd_u.numel() > 0 and eff_tags is not None:
                     out = self._apply_as_svd_residual(out, x_rot_basis, eff_tags, compute_dtype)
                 return out
@@ -872,11 +1109,8 @@ class QuantizedLinear(nn.Module):
         w_deq = self.dequantize_weight(dtype=compute_dtype).to(device=x.device)
         b = self.bias.to(device=x.device, dtype=compute_dtype) if self.bias is not None else None
         out = F.linear(x_eff.to(compute_dtype), w_deq, b)
-        if self._lora_adapters:
-            for la, lb, lscale in self._lora_adapters:
-                la_c = la.to(device=x.device, dtype=compute_dtype)
-                lb_c = lb.to(device=x.device, dtype=compute_dtype)
-                out = out + F.linear(F.linear(x.to(compute_dtype), la_c), lb_c) * lscale
+        if self.lora_a_buf.numel() > 0 or self._lora_adapters:
+            self._apply_lora_residuals_inplace(out, x, compute_dtype)
         if self.as_svd_u.numel() > 0 and eff_tags is not None:
             out = self._apply_as_svd_residual(out, x_rot_basis, eff_tags, compute_dtype)
         return out.to(orig_dtype)

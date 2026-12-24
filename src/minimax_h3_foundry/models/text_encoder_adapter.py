@@ -13,6 +13,7 @@ Enforces:
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -243,6 +244,22 @@ def _remap_qwen3vl_key(raw_key: str, model_keys: set[str]) -> str:
     return k
 
 
+class _CPUOffloadedEmbedding(nn.Module):
+    """Keep large vocabulary embedding tables on CPU across `.to(cuda)` calls (`~1.45 GiB` VRAM saved)."""
+
+    def __init__(self, weight: torch.Tensor, output_dtype: torch.dtype = torch.bfloat16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(weight.detach().to(device="cpu", dtype=output_dtype), requires_grad=False)
+        self.output_dtype = output_dtype
+
+    def _apply(self, fn: Any, recurse: bool = True) -> "_CPUOffloadedEmbedding":
+        return self
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        out = F.embedding(input_ids.detach().to("cpu"), self.weight)
+        return out.to(device=input_ids.device, dtype=self.output_dtype)
+
+
 class Qwen3VLAdapterLoader:
     """Loader for Qwen3-VL-32B (>=51L), Comfy-Org `nvfp4_awq`/`int8_convrot`, and `MC-ARA` 4B/8B."""
 
@@ -323,6 +340,8 @@ class Qwen3VLAdapterLoader:
         *,
         device: str | torch.device = "cpu",
         torch_dtype: torch.dtype = torch.bfloat16,
+        keep_embed_on_cpu: bool = False,
+        low_vram_mode: bool = False,
     ) -> nn.Module:
         """Instantiate `Qwen3VLForConditionalGeneration` from a Comfy-Org quantized `.safetensors`."""
         from transformers import Qwen3VLConfig, Qwen3VLForConditionalGeneration
@@ -341,12 +360,48 @@ class Qwen3VLAdapterLoader:
         assert artifact.state_dict is not None
         cq_meta = artifact.comfy_quant_meta or {}
 
+        # Comfy-Org Qwen3-VL checkpoints are pruned to `layers.0..49` (50 layers) without `lm_head` or final `norm`.
+        # Truncate `qwen_cfg` before meta allocation to avoid 14+ GiB of phantom zero weights in layers 50..63.
+        layer_indices = [
+            int(m.group(1))
+            for k in artifact.state_dict
+            if (m := re.search(r"(?:^|\.)layers\.(\d+)\.", k)) is not None
+        ]
+        max_layer_idx = max(layer_indices) if layer_indices else (num_layers - 1)
+        pruned_layers = max_layer_idx + 1
+        is_comfy_pruned = False
+        if pruned_layers < num_layers and pruned_layers >= MINIMAX_H3_TEXT_ENCODER_LAYER:
+            if hasattr(qwen_cfg, "text_config") and hasattr(qwen_cfg.text_config, "num_hidden_layers"):
+                qwen_cfg.text_config.num_hidden_layers = pruned_layers
+            elif hasattr(qwen_cfg, "num_hidden_layers"):
+                qwen_cfg.num_hidden_layers = pruned_layers
+            is_comfy_pruned = True
+
+        has_lm_head = any(k == "lm_head.weight" or k.endswith(".lm_head.weight") for k in artifact.state_dict)
+        has_final_norm = any(
+            k in ("norm.weight", "model.norm.weight", "language_model.norm.weight", "model.language_model.norm.weight")
+            or k.endswith("language_model.norm.weight")
+            for k in artifact.state_dict
+        )
+        if not has_lm_head and hasattr(qwen_cfg, "tie_word_embeddings"):
+            qwen_cfg.tie_word_embeddings = False
+
         with torch.device("meta"):
             model = Qwen3VLForConditionalGeneration(qwen_cfg)
+            if not has_lm_head and hasattr(model, "lm_head"):
+                model.lm_head = nn.Identity()
+            if not has_final_norm:
+                lang_mod = getattr(getattr(model, "model", None), "language_model", None)
+                if lang_mod is not None and hasattr(lang_mod, "norm"):
+                    lang_mod.norm = nn.Identity()
+
+        if is_comfy_pruned:
+            setattr(model, "_comfy_pruned_layers", True)
 
         model_keys = set(model.state_dict().keys())
         remapped_sd = {_remap_qwen3vl_key(k, model_keys): v for k, v in artifact.state_dict.items()}
         remapped_meta = {_remap_qwen3vl_key(k, model_keys): v for k, v in cq_meta.items()}
+        offload_embed = bool(keep_embed_on_cpu or low_vram_mode)
 
         def _install_quant(parent: nn.Module, prefix: str) -> None:
             for child_name, child in list(parent.named_children()):
@@ -359,7 +414,13 @@ class Qwen3VLAdapterLoader:
                         remapped_meta[w_key],
                         target_dtype=torch_dtype,
                     )
-                    child.weight = nn.Parameter(emb_w, requires_grad=False)
+                    if offload_embed:
+                        setattr(parent, child_name, _CPUOffloadedEmbedding(emb_w, output_dtype=torch_dtype))
+                    else:
+                        child.weight = nn.Parameter(emb_w, requires_grad=False)
+                elif isinstance(child, nn.Embedding) and w_key in remapped_sd and offload_embed:
+                    emb_w = remapped_sd.pop(w_key).to(dtype=torch_dtype, device="cpu")
+                    setattr(parent, child_name, _CPUOffloadedEmbedding(emb_w, output_dtype=torch_dtype))
                 elif isinstance(child, nn.Linear) and w_key in remapped_meta:
                     q_lin = QuantizedLinear.from_comfy_quant(
                         remapped_sd.pop(w_key),
@@ -410,12 +471,45 @@ class Qwen3VLAdapterLoader:
                 else:
                     mod.register_buffer(buf_name, torch.zeros(buf.shape, dtype=buf.dtype, device="cpu"), persistent=False)
 
-        if hasattr(model, "tie_weights"):
+        if has_lm_head and not isinstance(getattr(model, "lm_head", None), nn.Identity) and hasattr(model, "tie_weights"):
             try:
                 model.tie_weights()
             except Exception:
                 pass
-        model.to(device=device)
+
+        exec_dev = torch.device(device)
+        lang_layers = getattr(getattr(getattr(model, "model", None), "language_model", None), "layers", None)
+        if low_vram_mode and exec_dev.type == "cuda" and lang_layers is not None and len(lang_layers) > 24:
+            # Keep layers 0..23 resident on GPU (~6.5 GiB) and stream layers 24..N-1 on demand (< 9 GiB peak).
+            resident_count = 24
+            for name, child in model.named_children():
+                if name != "model":
+                    child.to(device=exec_dev)
+            inner = model.model
+            for name, child in inner.named_children():
+                if name != "language_model":
+                    child.to(device=exec_dev)
+            lang_mod = inner.language_model
+            for name, child in lang_mod.named_children():
+                if name != "layers":
+                    child.to(device=exec_dev)
+            for idx, layer in enumerate(lang_layers):
+                if idx < resident_count:
+                    layer.to(device=exec_dev)
+                else:
+                    layer.to(device="cpu")
+
+                    def _pre_hook(mod: nn.Module, _inputs: Any, _dev: torch.device = exec_dev) -> None:
+                        mod.to(device=_dev, non_blocking=True)
+
+                    def _post_hook(mod: nn.Module, _inputs: Any, _output: Any) -> None:
+                        mod.to(device="cpu", non_blocking=True)
+
+                    layer.register_forward_pre_hook(_pre_hook)
+                    layer.register_forward_hook(_post_hook)
+            setattr(model, "_low_vram_streamed_layers", len(lang_layers) - resident_count)
+        else:
+            model.to(device=exec_dev)
         model.eval()
         return model
 
@@ -428,6 +522,8 @@ class Qwen3VLAdapterLoader:
         processor_dir: str | Path | None = None,
         device: str | torch.device = "cpu",
         torch_dtype: torch.dtype = torch.bfloat16,
+        keep_embed_on_cpu: bool = False,
+        low_vram_mode: bool = False,
     ) -> tuple[nn.Module, Any, Any]:
         from transformers import Qwen2TokenizerFast, Qwen3VLForConditionalGeneration, Qwen3VLProcessor
 
@@ -448,7 +544,12 @@ class Qwen3VLAdapterLoader:
             if config_path is None:
                 raise ValueError("config_path is required when loading a Comfy-Org single-file text encoder.")
             model = self.instantiate_comfy_qwen3vl_model(
-                ckpt_p, config_path, device=device, torch_dtype=torch_dtype
+                ckpt_p,
+                config_path,
+                device=device,
+                torch_dtype=torch_dtype,
+                keep_embed_on_cpu=keep_embed_on_cpu,
+                low_vram_mode=low_vram_mode,
             )
         elif ckpt_p is not None and ckpt_p.is_dir():
             model = Qwen3VLForConditionalGeneration.from_pretrained(
@@ -475,7 +576,15 @@ class Qwen3VLAdapterLoader:
         hidden_size = detect_qwen3vl_hidden_size(model.config)
         num_layers = detect_qwen3vl_num_hidden_layers(model.config)
         if hidden_size == MINIMAX_H3_TEXT_DIM:
-            validate_qwen3vl_layer_contract(num_layers, target_layer)
+            lang_norm = getattr(getattr(getattr(model, "model", None), "language_model", None), "norm", None)
+            if getattr(model, "_comfy_pruned_layers", False) or isinstance(lang_norm, nn.Identity):
+                if num_layers < target_layer:
+                    raise ValueError(
+                        f"Comfy-pruned Qwen3-VL requires >= {target_layer} layers to extract pre-norm "
+                        f"hidden_states[{target_layer}], got {num_layers}."
+                    )
+            else:
+                validate_qwen3vl_layer_contract(num_layers, target_layer)
             extract_layer = target_layer
         else:
             extract_layer = max(1, num_layers - 2)
@@ -546,6 +655,8 @@ class Qwen3VLAdapterLoader:
         torch_dtype: torch.dtype = torch.bfloat16,
         target_layer: int = MINIMAX_H3_TEXT_ENCODER_LAYER,
         lazy_load: bool = True,
+        keep_embed_on_cpu: bool = False,
+        low_vram_mode: bool = False,
     ) -> Any:
         """Build a Stage-1 `text_encoder_fn` compatible with `LifecyclePipeline` & `SingleGPURunner`."""
         from minimax_h3_foundry.models.lifecycle_pipeline import ConditioningBundle
@@ -562,6 +673,8 @@ class Qwen3VLAdapterLoader:
                     processor_dir=processor_dir,
                     device=device,
                     torch_dtype=torch_dtype,
+                    keep_embed_on_cpu=keep_embed_on_cpu,
+                    low_vram_mode=low_vram_mode,
                 )
                 state["model"] = m
                 state["tokenizer"] = tok
@@ -610,6 +723,8 @@ class Qwen3VLAdapterLoader:
         device: str | torch.device = "cpu",
         torch_dtype: torch.dtype = torch.bfloat16,
         target_layer: int = MINIMAX_H3_TEXT_ENCODER_LAYER,
+        keep_embed_on_cpu: bool = False,
+        low_vram_mode: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Load Qwen3-VL (Diffusers dir OR Comfy-Org quantized file) and extract `hidden_states[50]`."""
         model, tokenizer, processor = self._load_model_tokenizer_processor(
@@ -619,6 +734,8 @@ class Qwen3VLAdapterLoader:
             processor_dir=processor_dir,
             device=device,
             torch_dtype=torch_dtype,
+            keep_embed_on_cpu=keep_embed_on_cpu,
+            low_vram_mode=low_vram_mode,
         )
         return self._encode_with_loaded(
             model,

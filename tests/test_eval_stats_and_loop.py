@@ -465,3 +465,61 @@ def test_apply_config_patch_trap1_guard_and_r1a_queue_contracts() -> None:
     # Applying PROP-01-R1-W4A8-G128 over w6a8 base must succeed because dit_checkpoint is updated
     applied_p01 = apply_config_patch(base_16gb, p01.config_patch)
     assert applied_p01["model"]["dit_checkpoint"] == p01.config_patch["model.dit_checkpoint"]
+
+
+def test_owlv2_long_prompt_passes_truncation_max_length_16() -> None:
+    """OWLv2 text encoder enforces max_position_embeddings=16; verify evaluator passes truncation=True, max_length=16."""
+    import numpy as np
+    from minimax_h3_foundry.eval.visual_metrics import VisualEvalConfig, VisualMetricsEvaluator
+
+    seen_kwargs: list[dict[str, object]] = []
+
+    class _DummyBatch(dict):
+        def to(self, _dev: object) -> "_DummyBatch":
+            return self
+
+    class _SpyOwlProc:
+        def __call__(self, **kwargs: object) -> _DummyBatch:
+            seen_kwargs.append(dict(kwargs))
+            return _DummyBatch({"input_ids": None})
+
+        def post_process_grounded_object_detection(self, **kwargs: object) -> list[dict[str, list[float]]]:
+            n = len(kwargs["text_labels"])  # type: ignore[arg-type]
+            return [{"scores": [0.42]} for _ in range(n)]
+
+    class _SpyOwlMod:
+        def __call__(self, **_kwargs: object) -> dict[str, object]:
+            return {}
+
+    ev = VisualMetricsEvaluator(VisualEvalConfig(use_heavy_backbones=False))
+    ev._initialized = True
+    ev._owl_proc = _SpyOwlProc()
+    ev._owl_mod = _SpyOwlMod()
+
+    frames = np.zeros((8, 32, 32, 3), dtype=np.uint8)
+    long_prompt = "Sunlight filtering through a glass pitcher as golden iced tea is poured over clinking ice cubes on a rustic wooden table in warm afternoon light"
+    dims = ev._compute_real_vbench_dims(
+        frames,
+        long_prompt,
+        raft_res={"motion_smoothness": 0.95, "dynamic_degree": 1.0},
+        pref_res={},
+    )
+    assert len(seen_kwargs) == 1
+    assert seen_kwargs[0].get("truncation") is True
+    assert seen_kwargs[0].get("max_length") == 16
+    assert dims.get("object_class") == pytest.approx(1.0)
+    assert not ev._missing_backbones
+
+
+def test_psnr_ssim_handles_cross_resolution_teacher_comparison() -> None:
+    """Comparing 512p 16GB student against 768p BF16 Teacher must resize reference cleanly."""
+    import numpy as np
+    from minimax_h3_foundry.eval.visual_metrics import compute_psnr_ssim_numpy
+
+    cand = np.full((6, 64, 96, 3), 128, dtype=np.uint8)
+    ref = np.full((6, 96, 144, 3), 128, dtype=np.uint8)
+    psnr, ssim = compute_psnr_ssim_numpy(cand, ref)
+    assert psnr >= 99.0
+    assert ssim >= 0.999
+
+

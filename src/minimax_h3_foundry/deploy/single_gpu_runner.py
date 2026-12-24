@@ -383,6 +383,7 @@ class SingleGPURunner:
                     "qat_lora_merged": bool(self.profile.acceleration.get("qat_lora_merged", False)),
                     "custom_ddmd_lora": bool(self.profile.acceleration.get("custom_ddmd_lora", False)),
                     "lora_checkpoint": self.profile.acceleration.get("lora_checkpoint"),
+                    "fuse_lora_into_quantized": bool(self.profile.acceleration.get("fuse_lora_into_quantized", False)),
                 },
                 step_cfg={
                     "num_inference_steps": steps,

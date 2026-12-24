@@ -806,10 +806,17 @@ class QuantizedLinear(nn.Module):
         if getattr(self, "_comfy_raw_format", None) == "w4p2_int8":
             from minimax_h3_foundry.quant.triton_w4p2 import triton_unpack_w4p2_to_int8
 
+            # PROP-33B (Fix 33-3): 2-slot ping-pong owner-cached scratch (slot 0 = fc1/qkv/out, slot 1 = fc2)
+            # eliminates ~32 redundant unpacks/block across chunked FFN & 4-quarter QKV!
+            slot = 1 if self.in_features > self.out_features else 0
+            qw = self.qweight if self.qweight.device == device else self.qweight.to(device=device, non_blocking=True)
+            sh = self.w4p2_shifts if self.w4p2_shifts.device == device else self.w4p2_shifts.to(device=device, non_blocking=True)
             return triton_unpack_w4p2_to_int8(
-                self.qweight.to(device=device, non_blocking=True) if self.qweight.device != device else self.qweight,
-                self.w4p2_shifts.to(device=device, non_blocking=True) if self.w4p2_shifts.device != device else self.w4p2_shifts,
+                qw,
+                sh,
                 group_size=int(getattr(self, "_w4p2_group_size", 128)),
+                slot=slot,
+                use_owner_cache=(self.qweight.device == device),
             )
         return self.qweight
 

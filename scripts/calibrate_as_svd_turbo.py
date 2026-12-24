@@ -34,7 +34,7 @@ from minimax_h3_foundry.utils.env_guard import enforce_home_env, validate_path_u
 
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Calibrate PROP-12/PROP-16 AS-SVD-Turbo residuals for W6A8 or INT8.")
-    ap.add_argument("--quant-mode", choices=["w6a8", "int8_convrot"], default="w6a8")
+    ap.add_argument("--quant-mode", choices=["w6a8", "int8_convrot", "mixw4_convrot"], default="w6a8")
     ap.add_argument(
         "--bf16-checkpoint",
         default="models/Comfy-Org-MiniMax-H3/diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors",
@@ -61,6 +61,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--block-swap", type=int, default=-1, help="-1 = auto (10 for int8_convrot, 0 for w6a8)")
     ap.add_argument("--rank", type=int, default=16)
     ap.add_argument("--qkv-rank", type=int, default=32)
+    ap.add_argument("--fc1-rank", type=int, default=16)
     ap.add_argument("--gpu", type=int, default=0)
     ap.add_argument("--output", default="outputs/quantized/w6a8_as_svd_turbo_r16.pt")
     return ap.parse_args()
@@ -214,7 +215,12 @@ def main() -> int:
         w_q_rot = qmod.dequantize_weight(torch.float32).to(device=device)
         qmod.to("cpu")
 
-        r_eff = args.qkv_rank if name.endswith(".attn.to_qkv") else args.rank
+        if name.endswith(".attn.to_qkv"):
+            r_eff = args.qkv_rank
+        elif name.endswith(".ff.net.0.proj"):
+            r_eff = args.fc1_rank
+        else:
+            r_eff = args.rank
         u_a, v_a = build_as_svd_residual(
             w_bf16,
             w_q_rot,

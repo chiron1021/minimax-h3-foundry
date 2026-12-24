@@ -26,23 +26,43 @@ except ImportError:  # pragma: no cover
     HAS_TRITON = False
 
 
-_W4P2_SCRATCH_POOL: dict[tuple[int, int], torch.Tensor] = {}
+_W4P2_SCRATCH_POOL: dict[tuple[int, int, int], torch.Tensor] = {}
+_W4P2_SCRATCH_OWNER: dict[tuple[int, int, int], tuple[Any, ...]] = {}
 
 
-def get_w4p2_int8_scratch(device: torch.device, out_features: int, in_features: int) -> torch.Tensor:
-    """Return a statically reused `(out_features, in_features)` `int8` scratch view on `device`."""
+def get_w4p2_int8_scratch(
+    device: torch.device,
+    out_features: int,
+    in_features: int,
+    *,
+    slot: int = 0,
+) -> torch.Tensor:
+    """Return a statically reused `(out_features, in_features)` `int8` scratch view on `device` (`slot` 0 or 1)."""
     dev_idx = int(device.index or 0) if device.type == "cuda" else -1
-    key = (0 if device.type == "cuda" else 1, dev_idx)
+    key = (0 if device.type == "cuda" else 1, dev_idx, int(slot))
     needed = int(out_features) * int(in_features)
     buf = _W4P2_SCRATCH_POOL.get(key)
     if buf is None or buf.numel() < needed or buf.device != device:
         buf = torch.empty((needed,), dtype=torch.int8, device=device)
         _W4P2_SCRATCH_POOL[key] = buf
+        _W4P2_SCRATCH_OWNER.pop(key, None)
     return buf[:needed].view(out_features, in_features)
+
+
+def invalidate_w4p2_int8_scratch(device: torch.device | None = None) -> None:
+    """Fix 33-3: Invalidate owner tags on BlockSwap swap-in/out so recycled CUDA addresses never serve stale weights."""
+    if device is None:
+        _W4P2_SCRATCH_OWNER.clear()
+        return
+    dev_type = 0 if device.type == "cuda" else 1
+    dev_idx = int(device.index or 0) if device.type == "cuda" else -1
+    for k in [k for k in _W4P2_SCRATCH_OWNER if k[0] == dev_type and k[1] == dev_idx]:
+        _W4P2_SCRATCH_OWNER.pop(k, None)
 
 
 def clear_w4p2_int8_scratch() -> None:
     _W4P2_SCRATCH_POOL.clear()
+    _W4P2_SCRATCH_OWNER.clear()
 
 
 def _quantize_w4p2_given_srow(
@@ -147,7 +167,7 @@ if HAS_TRITON:
     def _unpack_w4p2_to_int8_kernel(
         q4_ptr,
         sh_ptr,
-        out_ptr,
+        out_u16_ptr,
         in_half: tl.constexpr,
         n_groups: tl.constexpr,
         group_half: tl.constexpr,
@@ -162,14 +182,12 @@ if HAS_TRITON:
         g_idx = offs // group_half
         e = tl.load(sh_ptr + row * n_groups + g_idx, mask=mask, other=0).to(tl.int32)
 
-        lo = ((b & 15) - 8) << e
-        hi = (((b >> 4) & 15) - 8) << e
-        lo = tl.maximum(-128, tl.minimum(112, lo)).to(tl.int8)
-        hi = tl.maximum(-128, tl.minimum(112, hi)).to(tl.int8)
+        lo = tl.maximum(-128, tl.minimum(112, ((b & 15) - 8) << e))
+        hi = tl.maximum(-128, tl.minimum(112, (((b >> 4) & 15) - 8) << e))
 
-        out_base = row * (in_half * 2) + offs * 2
-        tl.store(out_ptr + out_base, lo, mask=mask)
-        tl.store(out_ptr + out_base + 1, hi, mask=mask)
+        # Fix 33-4: Coalesced contiguous uint16 store with explicit 0xFF mask (no negative sign-extension!)
+        pair_u16 = (lo & 0xFF).to(tl.uint16) | ((hi & 0xFF).to(tl.uint16) << 8)
+        tl.store(out_u16_ptr + row * in_half + offs, pair_u16, mask=mask)
 
 
 def triton_unpack_w4p2_to_int8(
@@ -178,8 +196,10 @@ def triton_unpack_w4p2_to_int8(
     out_int8: torch.Tensor | None = None,
     *,
     group_size: int = 128,
+    slot: int = 0,
+    use_owner_cache: bool = False,
 ) -> torch.Tensor:
-    """Fast Triton unpack of `(q4_u8, shifts_u8)` into `(O, K)` `torch.int8` (`~0.11–0.24 ms/layer`)."""
+    """Fast Triton unpack of `(q4_u8, shifts_u8)` into `(O, K)` `torch.int8` (`~0.14 ms/layer`, `uint16` coalesced)."""
     out_f, half_k = int(q4_u8.shape[0]), int(q4_u8.shape[1])
     in_f = half_k * 2
     if not (HAS_TRITON and q4_u8.is_cuda):
@@ -189,20 +209,39 @@ def triton_unpack_w4p2_to_int8(
             return out_int8
         return res
 
+    dev = q4_u8.device
+    dev_idx = int(dev.index or 0)
+    pool_key = (0, dev_idx, int(slot))
+    owner_tag = (
+        id(q4_u8),
+        int(q4_u8.data_ptr()),
+        int(shifts_u8.data_ptr()),
+        int(q4_u8._version),
+        out_f,
+        in_f,
+        int(group_size),
+    )
+
     if out_int8 is None:
-        out_int8 = get_w4p2_int8_scratch(q4_u8.device, out_f, in_f)
+        out_int8 = get_w4p2_int8_scratch(dev, out_f, in_f, slot=slot)
+        if use_owner_cache and _W4P2_SCRATCH_OWNER.get(pool_key) == owner_tag:
+            return out_int8
+
     n_groups = in_f // group_size
     group_half = group_size // 2
     block_bytes = 512
     grid = (out_f, triton.cdiv(half_k, block_bytes))
+    out_u16 = out_int8.view(torch.uint16)
     _unpack_w4p2_to_int8_kernel[grid](
         q4_u8,
         shifts_u8,
-        out_int8,
+        out_u16,
         in_half=half_k,
         n_groups=n_groups,
         group_half=group_half,
         BLOCK_BYTES=block_bytes,
         num_warps=4,
     )
+    if out_int8 is not None and use_owner_cache:
+        _W4P2_SCRATCH_OWNER[pool_key] = owner_tag
     return out_int8

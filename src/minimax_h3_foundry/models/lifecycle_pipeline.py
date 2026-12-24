@@ -172,6 +172,19 @@ def compute_turbo8_6step_tail_sigmas(
     return vid_sigmas, 1.0 - vid_sigmas[:-1], aud_sigmas, 1.0 - aud_sigmas[:-1]
 
 
+def compute_turbo8_3step_tail_sigmas(
+    video_shift: float = 12.0,
+    audio_shift: float = 3.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """PROP-36A (Fix 36-1): Opt-in 3-NFE sub-schedule slicing Turbo-8 knots `[0, 4, 7, 8]` preserving knot `7` (`sigma_a=0.30`)."""
+    sig_v8, _ = compute_shifted_sigmas(8, video_shift)
+    sig_a8, _ = compute_shifted_sigmas(8, audio_shift)
+    idx = [0, 4, 7, 8]
+    vid_sigmas = sig_v8[idx].contiguous()
+    aud_sigmas = sig_a8[idx].contiguous()
+    return vid_sigmas, 1.0 - vid_sigmas[:-1], aud_sigmas, 1.0 - aud_sigmas[:-1]
+
+
 def compute_turbo8_5step_tail_sigmas(
     video_shift: float = 12.0,
     audio_shift: float = 3.0,
@@ -184,6 +197,19 @@ def compute_turbo8_5step_tail_sigmas(
     sig_v8, _ = compute_shifted_sigmas(8, video_shift)
     sig_a8, _ = compute_shifted_sigmas(8, audio_shift)
     idx = [0, 2, 4, 6, 7, 8]
+    vid_sigmas = sig_v8[idx].contiguous()
+    aud_sigmas = sig_a8[idx].contiguous()
+    return vid_sigmas, 1.0 - vid_sigmas[:-1], aud_sigmas, 1.0 - aud_sigmas[:-1]
+
+
+def compute_turbo8_3step_tail_sigmas(
+    video_shift: float = 12.0,
+    audio_shift: float = 3.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """PROP-36A (Fix 36-1): Opt-in 3-NFE sub-schedule slicing Turbo-8 knots `[0, 4, 7, 8]` preserving knot `7` (`sigma_a=0.30`)."""
+    sig_v8, _ = compute_shifted_sigmas(8, video_shift)
+    sig_a8, _ = compute_shifted_sigmas(8, audio_shift)
+    idx = [0, 4, 7, 8]
     vid_sigmas = sig_v8[idx].contiguous()
     aud_sigmas = sig_a8[idx].contiguous()
     return vid_sigmas, 1.0 - vid_sigmas[:-1], aud_sigmas, 1.0 - aud_sigmas[:-1]
@@ -209,6 +235,19 @@ def compute_turbo8_4step_tail_sigmas(
         idx = [0, 3, 6, 7, 8]
     else:
         raise ValueError(f"Unknown turbo8_4step_tail variant: {variant!r} (expected 'a' or 'b')")
+    vid_sigmas = sig_v8[idx].contiguous()
+    aud_sigmas = sig_a8[idx].contiguous()
+    return vid_sigmas, 1.0 - vid_sigmas[:-1], aud_sigmas, 1.0 - aud_sigmas[:-1]
+
+
+def compute_turbo8_3step_tail_sigmas(
+    video_shift: float = 12.0,
+    audio_shift: float = 3.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """PROP-36A (Fix 36-1): Opt-in 3-NFE sub-schedule slicing Turbo-8 knots `[0, 4, 7, 8]` preserving knot `7` (`sigma_a=0.30`)."""
+    sig_v8, _ = compute_shifted_sigmas(8, video_shift)
+    sig_a8, _ = compute_shifted_sigmas(8, audio_shift)
+    idx = [0, 4, 7, 8]
     vid_sigmas = sig_v8[idx].contiguous()
     aud_sigmas = sig_a8[idx].contiguous()
     return vid_sigmas, 1.0 - vid_sigmas[:-1], aud_sigmas, 1.0 - aud_sigmas[:-1]
@@ -2226,6 +2265,13 @@ class BlockSwapManager:
             if hasattr(submod, "_lora_a_rot_cache"):
                 submod._lora_a_rot_cache = None
                 submod._lora_a_rot_cache_key = None
+        # Fix 33-3: Invalidate W4P2 2-slot owner cache so recycled CUDA addresses never serve stale weights
+        try:
+            from minimax_h3_foundry.quant.triton_w4p2 import invalidate_w4p2_int8_scratch
+
+            invalidate_w4p2_int8_scratch(self.execution_device)
+        except Exception:
+            pass
 
     def attach(self, transformer: nn.Module) -> list[int]:
         from concurrent.futures import ThreadPoolExecutor
@@ -2387,6 +2433,13 @@ class BlockSwapManager:
                             cur_stream.wait_stream(self._copy_stream)
                             self._prefetched_idx = None
                         self._stage_block_to_device(module, self.execution_device)
+                    # Fix 33-3: Invalidate W4P2 2-slot owner cache on swap-in before block forward
+                    try:
+                        from minimax_h3_foundry.quant.triton_w4p2 import invalidate_w4p2_int8_scratch
+
+                        invalidate_w4p2_int8_scratch(self.execution_device)
+                    except Exception:
+                        pass
 
                     for p in module.parameters():
                         if p.data.device == self.execution_device:
@@ -3624,6 +3677,17 @@ class LifecyclePipeline:
             t4_var = "b" if schedule_preset.endswith("_b") else "a"
             vid_sigmas, vid_timesteps, aud_sigmas, aud_timesteps = compute_turbo8_4step_tail_sigmas(
                 self.config.video_shift, self.config.audio_shift, variant=t4_var
+            )
+        elif schedule_preset == "turbo8_3step_tail":
+            if steps != 3:
+                raise ValueError(f"schedule_preset='turbo8_3step_tail' requires num_inference_steps=3, got {steps}")
+            lora_p = str((dit_cfg or {}).get("lora_checkpoint") or self.config.lora_checkpoint or "")
+            if lora_p and "8step" not in lora_p.lower():
+                raise ValueError(
+                    f"schedule_preset={schedule_preset!r} requires 8-step Turbo LoRA, got {lora_p!r}"
+                )
+            vid_sigmas, vid_timesteps, aud_sigmas, aud_timesteps = compute_turbo8_3step_tail_sigmas(
+                self.config.video_shift, self.config.audio_shift
             )
         else:
             vid_sigmas, vid_timesteps = compute_shifted_sigmas(steps, self.config.video_shift)

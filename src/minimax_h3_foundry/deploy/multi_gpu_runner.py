@@ -1248,6 +1248,166 @@ def partition_transformer_from_ring_archive(
     return shard
 
 
+def _gpu0_stage3_async_consumer(
+    enc_gpu: int,
+    profile_dict: dict[str, Any],
+    project_root_str: str,
+    output_dir_str: str,
+    task_queue: Any,
+    result_queue: Any,
+) -> None:
+    """PROP-34A (Fix 34-2): Dedicated spawned GPU 0 Stage-3 VAE+NVENC consumer over CPU-tensor mp.Queue."""
+    import traceback as _tb
+    from concurrent.futures import ThreadPoolExecutor
+    from minimax_h3_foundry.models.lifecycle_pipeline import (
+        StreamingNVENCWriter,
+        _decode_video_streaming_uint8,
+        _mux_av_mp4,
+        _write_audio_wav,
+    )
+
+    try:
+        enforce_home_env(project_root=project_root_str)
+        use_cuda = bool(torch is not None and torch.cuda.is_available())
+        dev_str = f"cuda:{enc_gpu}" if use_cuda else "cpu"
+        if use_cuda:
+            torch.cuda.set_device(enc_gpu)
+        cfg = DeployProfileConfig(**profile_dict)
+        out_root = Path(output_dir_str)
+        out_root.mkdir(parents=True, exist_ok=True)
+        # Override tile_batch_size=14 for full-24GB GPU 0 single-GPU decode speed (~9.4s warm!)
+        p_s3 = json.loads(json.dumps(profile_dict))
+        p_s3.setdefault("lifecycle", {})["vae_tile_batch_size"] = int(
+            cfg.topology.get("enc_gpu_vae_tile_batch_size", 14)
+        )
+        p_s3["lifecycle"]["compile_video_vae_decoder"] = bool(cfg.lifecycle.get("compile_video_vae_decoder", True))
+        pipe_vae = LifecyclePipeline.from_profile_dict(
+            p_s3,
+            project_root=project_root_str,
+            device=dev_str,
+            allow_synthetic_fallback=False,
+            output_dir=out_root,
+        )
+        video_vae = pipe_vae._load_video_vae_only(None)
+        if hasattr(video_vae, "enable_tiling"):
+            video_vae.enable_tiling()
+        v_dtype = next(video_vae.post_quant_conv.parameters()).dtype if hasattr(video_vae, "post_quant_conv") else torch.float16
+        v_cfg = getattr(video_vae, "config", None)
+        audio_vae = pipe_vae._load_audio_vae_only(None)
+        if use_cuda:
+            audio_vae = audio_vae.to(device=dev_str, dtype=torch.float32)
+        a_cfg = getattr(audio_vae, "config", None)
+        use_nvenc = bool(cfg.lifecycle.get("use_nvenc", True))
+        use_fp16_acc = bool(cfg.lifecycle.get("vae_fp16_accumulation", True))
+        dev = torch.device(dev_str)
+
+        # Warm up torch.compile(video_vae.decoder) immediately while GPUs 1..4 run ticks 0..15!
+        if use_cuda and bool(cfg.lifecycle.get("compile_video_vae_decoder", True)):
+            try:
+                t_clip = int(getattr(video_vae, "tokens_chunk_size", 4)) + int(getattr(video_vae, "token_overlap", 1))
+                w_h = max(16, int(cfg.inference.get("short_edge", 768)) // 16)
+                w_w = max(16, int(cfg.inference.get("max_pixels", 768 * 1344) // max(1, int(cfg.inference.get("short_edge", 768)))) // 16)
+                prev_warm_acc = None
+                if use_fp16_acc and hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
+                    prev_warm_acc = bool(torch.backends.cuda.matmul.allow_fp16_accumulation)
+                    torch.backends.cuda.matmul.allow_fp16_accumulation = True
+                try:
+                    with torch.no_grad():
+                        dummy_z = torch.zeros((1, 24, t_clip, w_h, w_w), device=dev, dtype=v_dtype)
+                        _ = video_vae._decode_clip(dummy_z)
+                        del dummy_z
+                finally:
+                    if prev_warm_acc is not None:
+                        torch.backends.cuda.matmul.allow_fp16_accumulation = prev_warm_acc
+                torch.cuda.synchronize(enc_gpu)
+            except Exception:
+                pass
+
+        decoded: list[dict[str, Any]] = []
+        mux_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="h3_s3_mux")
+        mux_futs: list[Any] = []
+
+        def _finalize_av(a_t: torch.Tensor, a_p: Path, wr: Any, v_p: Path, m_p: Path) -> None:
+            _write_audio_wav(a_t, a_p, sampling_rate=32000)
+            wr.close()
+            _mux_av_mp4(v_p, a_p, m_p)
+
+        try:
+            while True:
+                item = task_queue.get()
+                if item is None:
+                    break
+                job = item["job"]
+                stem = str(job["prompt_id"])
+                video_path = out_root / f"{stem}.mp4"
+                audio_path = out_root / f"{stem}.wav"
+                muxed_path = out_root / f"{stem}_av.mp4"
+                if use_cuda:
+                    torch.cuda.reset_peak_memory_stats(enc_gpu)
+                    torch.cuda.synchronize(enc_gpu)
+                t0 = time.perf_counter()
+
+                v_lat = item["v_lat_cpu"].to(device=dev, dtype=v_dtype, non_blocking=True)
+                a_lat_cpu = item["a_lat_cpu"]
+                with torch.no_grad():
+                    if v_cfg is not None and getattr(v_cfg, "latents_mean", None) is not None:
+                        l_mean = torch.tensor(v_cfg.latents_mean, device=dev, dtype=v_dtype).view(1, -1, 1, 1, 1)
+                        l_std = torch.tensor(v_cfg.latents_std, device=dev, dtype=v_dtype).view(1, -1, 1, 1, 1)
+                        v_lat = v_lat * l_std + l_mean
+
+                    prev_fp16_acc = None
+                    if use_fp16_acc and use_cuda and hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
+                        prev_fp16_acc = bool(torch.backends.cuda.matmul.allow_fp16_accumulation)
+                        torch.backends.cuda.matmul.allow_fp16_accumulation = True
+                    writer = StreamingNVENCWriter(
+                        video_path,
+                        fps=int(job["fps"]),
+                        use_nvenc=use_nvenc,
+                        gpu_index=enc_gpu if use_cuda else 0,
+                    )
+                    try:
+                        _decode_video_streaming_uint8(video_vae, v_lat, chunk_callback=writer.push_chunk)
+                    finally:
+                        if prev_fp16_acc is not None:
+                            torch.backends.cuda.matmul.allow_fp16_accumulation = prev_fp16_acc
+                    del v_lat
+
+                    a_lat = a_lat_cpu.to(device=dev, dtype=torch.float32)
+                    if a_cfg is not None and getattr(a_cfg, "latents_mean", None) is not None:
+                        a_mean = torch.tensor(a_cfg.latents_mean, device=dev, dtype=torch.float32).view(1, -1, 1)
+                        a_std = torch.tensor(a_cfg.latents_std, device=dev, dtype=torch.float32).view(1, -1, 1)
+                        a_lat = a_lat * a_std + a_mean
+                    aud = audio_vae.decode(a_lat, return_dict=False)[0]
+                    audio_tensor = aud.float().permute(1, 0, 2).cpu()
+                    del a_lat, aud
+
+                if use_cuda:
+                    torch.cuda.synchronize(enc_gpu)
+                    s3_peak = torch.cuda.max_memory_allocated(enc_gpu) / (1024.0 * 1024.0)
+                else:
+                    s3_peak = 0.0
+                s3_time = time.perf_counter() - t0
+                mux_futs.append(mux_pool.submit(_finalize_av, audio_tensor, audio_path, writer, video_path, muxed_path))
+                decoded.append({
+                    "g_idx": int(item["g_idx"]),
+                    "video_path": str(video_path),
+                    "audio_path": str(audio_path),
+                    "muxed_mp4_path": str(muxed_path),
+                    "s3_time": s3_time,
+                    "s3_peak": s3_peak,
+                    "ram_mib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0,
+                })
+            for fut in mux_futs:
+                fut.result()
+        finally:
+            mux_pool.shutdown(wait=True)
+
+        release_stage_memory({"video_vae": video_vae, "audio_vae": audio_vae}, ("video_vae", "audio_vae"), device=dev)
+        result_queue.put({"ok": True, "items": decoded})
+    except BaseException:
+        result_queue.put({"ok": False, "error": _tb.format_exc()})
+
+
 def _pp4_int8_ring_rank_worker(
     rank: int,
     world_size: int,
@@ -1264,6 +1424,7 @@ def _pp4_int8_ring_rank_worker(
     from concurrent.futures import ThreadPoolExecutor
     from minimax_h3_foundry.distill.sparse_cache import SparseAndCacheConfig, active_sparge_keep_ratio_context
     from minimax_h3_foundry.models.lifecycle_pipeline import (
+        compute_turbo8_3step_tail_sigmas,
         compute_turbo8_4step_tail_sigmas,
         compute_turbo8_5step_tail_sigmas,
         compute_turbo8_6step_tail_sigmas,
@@ -1389,15 +1550,35 @@ def _pp4_int8_ring_rank_worker(
                 fused_qkv_qknorm_rope=bool(cfg.acceleration.get("fused_qkv_qknorm_rope", True)),
             )
 
-        # Co-resident compiled FP16-Accum Video VAE on GPU 1..4 (~4.51 GiB) + Audio VAE on GPU 0 (Rank 0 only)
-        video_vae = pipe_dit._load_video_vae_only(None)
-        if hasattr(video_vae, "enable_tiling"):
-            video_vae.enable_tiling()
-        v_dtype = next(video_vae.post_quant_conv.parameters()).dtype if hasattr(video_vae, "post_quant_conv") else torch.float16
-        v_cfg = getattr(video_vae, "config", None)
-        audio_vae = pipe_dit._load_audio_vae_only(None) if rank == 0 else None
-        if audio_vae is not None and use_cuda:
-            audio_vae = audio_vae.to(device=f"cuda:{enc_gpu}", dtype=torch.float32)
+        # PROP-34A (Fix 34-1/34-2): Optional async Stage-3 overlap on GPU 0 (when N > world_size)
+        overlap_s3 = bool(cfg.topology.get("overlap_stage3_on_enc_gpu", False)) and n_jobs > world_size
+        s3_task_q: Any = None
+        s3_res_q: Any = None
+        s3_proc: Any = None
+        if overlap_s3 and rank == 0:
+            s3_ctx = mp.get_context("spawn")
+            s3_task_q = s3_ctx.Queue(maxsize=8)
+            s3_res_q = s3_ctx.Queue()
+            s3_proc = s3_ctx.Process(
+                target=_gpu0_stage3_async_consumer,
+                args=(enc_gpu, profile_dict, project_root_str, output_dir_str, s3_task_q, s3_res_q),
+            )
+            s3_proc.start()
+
+        # Co-resident compiled FP16-Accum Video VAE on GPU 1..4 (~4.51 GiB) ONLY when NOT overlapping on GPU 0!
+        video_vae = None
+        v_dtype = torch.float16
+        v_cfg = None
+        audio_vae = None
+        if not overlap_s3:
+            video_vae = pipe_dit._load_video_vae_only(None)
+            if hasattr(video_vae, "enable_tiling"):
+                video_vae.enable_tiling()
+            v_dtype = next(video_vae.post_quant_conv.parameters()).dtype if hasattr(video_vae, "post_quant_conv") else torch.float16
+            v_cfg = getattr(video_vae, "config", None)
+            audio_vae = pipe_dit._load_audio_vae_only(None) if rank == 0 else None
+            if audio_vae is not None and use_cuda:
+                audio_vae = audio_vae.to(device=f"cuda:{enc_gpu}", dtype=torch.float32)
 
         # Optional PROP-30B silence anchor
         mu_sil_dev: torch.Tensor | None = None
@@ -1420,6 +1601,8 @@ def _pp4_int8_ring_rank_worker(
         elif preset in ("turbo8_4step_tail", "turbo8_4step_tail_a", "turbo8_4step_tail_b"):
             t4v = "b" if preset.endswith("_b") else "a"
             vid_sigmas, vid_timesteps, aud_sigmas, aud_timesteps = compute_turbo8_4step_tail_sigmas(v_shift, a_shift, variant=t4v)
+        elif preset == "turbo8_3step_tail":
+            vid_sigmas, vid_timesteps, aud_sigmas, aud_timesteps = compute_turbo8_3step_tail_sigmas(v_shift, a_shift)
         else:
             vid_sigmas, vid_timesteps = compute_shifted_sigmas(steps, v_shift)
             aud_sigmas, aud_timesteps = compute_shifted_sigmas(steps, a_shift)
@@ -1429,9 +1612,352 @@ def _pp4_int8_ring_rank_worker(
         use_fp16_acc = bool(cfg.lifecycle.get("vae_fp16_accumulation", True))
 
         results: list[dict[str, Any]] = []
+        if overlap_s3:
+            # PROP-34A (Fix 34-1): Zero-Bubble Continuous Wave-4 Refill Ring across ALL N prompts + GPU 0 Async Stage-3!
+            mb_states: list[dict[str, Any]] = []
+            all_static_payload: list[Any] = [None]
+            if rank == 0:
+                if shard.context_embedder is not None:
+                    shard.context_embedder.to(local_dev)
+                if shard.token_refiner is not None:
+                    shard.token_refiner.to(local_dev)
+                with torch.no_grad():
+                    for job, c_obj in zip(jobs, cond_payloads):
+                        aligned_f = int(job["aligned_num_frames"])
+                        height, width = int(job["height"]), int(job["width"])
+                        fps = int(job["fps"])
+                        n_vid_lat = video_latent_num_frames(aligned_f)
+                        n_aud_lat = audio_latent_num_frames(aligned_f, fps, int(cfg.inference.get("audio_latents_per_second", 40)))
+                        lh, lw = height // 16, width // 16
+                        n_aud_rows = n_aud_lat * MINIMAX_H3_AUDIO_CHANNELS
+                        n_vid_rows = n_vid_lat * (lh // 2) * (lw // 2)
+                        layout = build_packed_sequence_layout(
+                            c_obj["text_token_tags"],
+                            num_latent_frames=n_vid_lat,
+                            latent_height=lh,
+                            latent_width=lw,
+                            num_audio_latents=n_aud_lat,
+                            device=local_dev,
+                        )
+                        p_emb = c_obj["prompt_embeds"].to(device=local_dev, dtype=_param_dtype(shard.context_embedder, torch.bfloat16))
+                        ref_txt = shard.token_refiner(shard.context_embedder(p_emb))
+                        rope_cos, rope_sin = shard.rope(layout["position_ids"])
+
+                        gen = torch.Generator(device="cpu").manual_seed(int(job["seed"]))
+                        v_lat = torch.randn((1, 24, n_vid_lat, lh, lw), generator=gen, dtype=torch.float32).to(local_dev)
+                        a_lat = torch.randn((MINIMAX_H3_AUDIO_CHANNELS, 32, n_aud_lat), generator=gen, dtype=torch.float32).to(local_dev)
+                        v_rows = (
+                            v_lat.reshape(1, 24, n_vid_lat, 1, lh // 2, 2, lw // 2, 2)
+                            .permute(0, 2, 4, 6, 1, 3, 5, 7)
+                            .reshape(1, n_vid_rows, 96)
+                        )
+                        a_rows = a_lat.permute(0, 2, 1).reshape(1, n_aud_rows, 32)
+                        mb_states.append({
+                            "v_rows": v_rows,
+                            "a_rows": a_rows,
+                            "refined_text": ref_txt,
+                            "txt_idx": layout["text_indices"],
+                            "aud_idx": layout["audio_indices"],
+                            "vid_idx": layout["video_indices"],
+                            "tags": layout["token_tags"],
+                            "rope": (rope_cos, rope_sin),
+                            "seq_len": int(layout["position_ids"].shape[0]),
+                            "n_vid_lat": n_vid_lat,
+                            "n_aud_lat": n_aud_lat,
+                            "n_vid_rows": n_vid_rows,
+                            "n_aud_rows": n_aud_rows,
+                            "lh": lh,
+                            "lw": lw,
+                        })
+                if shard.token_refiner is not None:
+                    shard.token_refiner.to("cpu")
+                if use_cuda:
+                    torch.cuda.empty_cache()
+                all_static_payload[0] = [
+                    {
+                        "seq_len": mb["seq_len"],
+                        "n_vid_rows": mb["n_vid_rows"],
+                        "n_aud_rows": mb["n_aud_rows"],
+                        "aud_idx": mb["aud_idx"].cpu(),
+                        "vid_idx": mb["vid_idx"].cpu(),
+                        "tags": mb["tags"].cpu(),
+                        "rope_cos": mb["rope"][0].cpu(),
+                        "rope_sin": mb["rope"][1].cpu(),
+                        "n_vid_lat": mb["n_vid_lat"],
+                        "lh": mb["lh"],
+                        "lw": mb["lw"],
+                    }
+                    for mb in mb_states
+                ]
+
+            dist.broadcast_object_list(all_static_payload, src=0)
+            static_mb = [
+                {
+                    "seq_len": int(s["seq_len"]),
+                    "n_vid_rows": int(s["n_vid_rows"]),
+                    "n_aud_rows": int(s["n_aud_rows"]),
+                    "aud_idx": s["aud_idx"].to(local_dev),
+                    "vid_idx": s["vid_idx"].to(local_dev),
+                    "tags": s["tags"].to(local_dev),
+                    "rope": (s["rope_cos"].to(local_dev), s["rope_sin"].to(local_dev)),
+                    "n_vid_lat": int(s["n_vid_lat"]),
+                    "lh": int(s["lh"]),
+                    "lw": int(s["lw"]),
+                }
+                for s in all_static_payload[0]
+            ]
+            step_meta: list[list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = []
+            for s_i in range(steps):
+                t_v_f = float(vid_timesteps[s_i].item())
+                t_a_f = float(aud_timesteps[s_i].item())
+                per_m = []
+                for m in range(n_jobs):
+                    sm = static_mb[m]
+                    row_t = torch.full((sm["seq_len"],), t_v_f, dtype=torch.float32, device=local_dev)
+                    row_t[sm["aud_idx"]] = t_a_f
+                    unique_t, t_idx = torch.unique(row_t, sorted=True, return_inverse=True)
+                    adaln_idx = t_idx * 3 + sm["tags"]
+                    per_m.append((unique_t, t_idx, adaln_idx))
+                step_meta.append(per_m)
+
+            num_groups = (n_jobs + world_size - 1) // world_size
+            group_span = steps * world_size
+            last_g = (n_jobs - 1) // world_size
+            last_slot = (n_jobs - 1) % world_size
+            num_ticks = last_g * group_span + (steps - 1) * world_size + last_slot + world_size
+
+            def _item_at_cont(tau_val: int, r_val: int) -> tuple[int, int] | None:
+                u = tau_val - r_val
+                if 0 <= u < num_groups * group_span:
+                    g = u // group_span
+                    rem = u % group_span
+                    si = rem // world_size
+                    slot = rem % world_size
+                    p_idx = g * world_size + slot
+                    if p_idx < n_jobs:
+                        return si, p_idx
+                return None
+
+            if use_cuda:
+                torch.cuda.set_device(local_gpu)
+            dist.barrier()
+            if use_cuda:
+                torch.cuda.reset_peak_memory_stats(local_gpu)
+                torch.cuda.synchronize(local_gpu)
+            t_s2_0 = time.perf_counter()
+            if rank == 0:
+                print(
+                    f"[PP4-RING-OVERLAP] Continuous Wave-{world_size} Refill Ring: N={n_jobs}, "
+                    f"{steps} steps, {num_ticks} ticks (async GPU {enc_gpu} Stage-3)",
+                    flush=True,
+                )
+
+            d_hidden = 5376
+            h_cur: torch.Tensor | None = None
+            with torch.no_grad():
+                for tau in range(num_ticks):
+                    cur_item = _item_at_cont(tau, rank)
+                    h_out: torch.Tensor | None = None
+                    v_pred_out: torch.Tensor | None = None
+                    a_pred_out: torch.Tensor | None = None
+
+                    if cur_item is not None:
+                        s_i, m_i = cur_item
+                        sm = static_mb[m_i]
+                        unique_t, t_idx, adaln_idx = step_meta[s_i][m_i]
+                        tags_box[0] = sm["tags"]
+                        step_keep = sparge_step0 if s_i == 0 else sparge_keep
+                        with active_sparge_keep_ratio_context(step_keep):
+                            if rank == 0:
+                                mb = mb_states[m_i]
+                                v_emb = shard.proj_in(mb["v_rows"].to(_param_dtype(shard.proj_in, torch.bfloat16)))
+                                a_emb = shard.audio_proj_in(mb["a_rows"].to(_param_dtype(shard.audio_proj_in, torch.bfloat16)))
+                                r_txt = mb["refined_text"]
+                                packed = r_txt.new_zeros((r_txt.shape[0], sm["seq_len"], r_txt.shape[-1]))
+                                packed = packed.index_copy(1, mb["txt_idx"], r_txt)
+                                packed = packed.index_copy(1, mb["vid_idx"], v_emb.to(r_txt.dtype))
+                                packed = packed.index_copy(1, mb["aud_idx"], a_emb.to(r_txt.dtype))
+                                temb_in = shard.time_proj(unique_t)
+                                if hasattr(shard.time_embedder, "capture_timestep"):
+                                    shard.time_embedder.capture_timestep(unique_t)
+                                temb = shard.time_embedder(temb_in.to(_param_dtype(shard.time_embedder, torch.float32)))
+                                h_in = packed
+                            else:
+                                assert h_cur is not None
+                                h_in = h_cur
+                                h_cur = None
+                                temb = unique_t
+
+                            h_mid = pp4_run_local_blocks(
+                                shard,
+                                hidden_states=h_in,
+                                temb=temb,
+                                adaln_indices=adaln_idx,
+                                rotary_emb=sm["rope"],
+                                timestep=unique_t,
+                                token_tags=sm["tags"],
+                            )
+                            del h_in
+                            if rank < world_size - 1:
+                                h_out = h_mid.to(torch.bfloat16).contiguous()
+                            else:
+                                vp, ap = pp4_run_tail(
+                                    shard,
+                                    hidden_states=h_mid,
+                                    temb=temb,
+                                    timestep_indices=t_idx,
+                                    timestep=unique_t,
+                                    video_indices=sm["vid_idx"],
+                                    audio_indices=sm["aud_idx"],
+                                    token_tags=sm["tags"],
+                                )
+                                v_pred_out = vp.to(torch.float32).contiguous()
+                                a_pred_out = ap.to(torch.float32).contiguous()
+                            del h_mid
+
+                    ops: list[Any] = []
+                    h_next_buf: torch.Tensor | None = None
+                    v_recv_buf: torch.Tensor | None = None
+                    a_recv_buf: torch.Tensor | None = None
+                    done_item = _item_at_cont(tau, world_size - 1) if rank == 0 else None
+                    next_item = _item_at_cont(tau + 1, rank) if rank > 0 else None
+
+                    if rank < world_size - 1 and h_out is not None:
+                        ops.append(dist.P2POp(dist.isend, h_out, rank + 1))
+                    if rank > 0 and next_item is not None:
+                        _, m_next = next_item
+                        h_next_buf = torch.empty((1, static_mb[m_next]["seq_len"], d_hidden), dtype=torch.bfloat16, device=local_dev)
+                        ops.append(dist.P2POp(dist.irecv, h_next_buf, rank - 1))
+                    if world_size > 1:
+                        if rank == world_size - 1 and v_pred_out is not None and a_pred_out is not None:
+                            ops.append(dist.P2POp(dist.isend, v_pred_out, 0))
+                            ops.append(dist.P2POp(dist.isend, a_pred_out, 0))
+                        if rank == 0 and done_item is not None:
+                            _, m_done = done_item
+                            v_recv_buf = torch.empty((1, static_mb[m_done]["n_vid_rows"], 96), dtype=torch.float32, device=local_dev)
+                            a_recv_buf = torch.empty((1, static_mb[m_done]["n_aud_rows"], 32), dtype=torch.float32, device=local_dev)
+                            ops.append(dist.P2POp(dist.irecv, v_recv_buf, world_size - 1))
+                            ops.append(dist.P2POp(dist.irecv, a_recv_buf, world_size - 1))
+
+                    if ops:
+                        reqs = dist.batch_isend_irecv(ops)
+                        for rq in reqs:
+                            rq.wait()
+
+                    h_cur = h_next_buf
+                    del h_out, v_pred_out, a_pred_out
+
+                    if rank == 0 and done_item is not None:
+                        s_done, m_done = done_item
+                        assert v_recv_buf is not None and a_recv_buf is not None
+                        dt_v = float(vid_sigmas[s_done].item() - vid_sigmas[s_done + 1].item())
+                        dt_a = float(aud_sigmas[s_done].item() - aud_sigmas[s_done + 1].item())
+                        mb_d = mb_states[m_done]
+                        mb_d["v_rows"] = mb_d["v_rows"] + dt_v * v_recv_buf
+                        a_v = a_recv_buf
+                        if audio_gains and s_done < len(audio_gains):
+                            gamma_i = max(0.95, min(1.25, float(audio_gains[s_done])))
+                            if abs(gamma_i - 1.0) > 1e-6:
+                                sig_a = float(aud_sigmas[s_done].item())
+                                x_t_a = mb_d["a_rows"]
+                                if mu_sil_dev is not None:
+                                    x0_hat = x_t_a + sig_a * a_v
+                                    a_v = a_v + ((gamma_i - 1.0) / max(sig_a, 1e-3)) * (x0_hat - mu_sil_dev)
+                                else:
+                                    a_v = (gamma_i - 1.0) * x_t_a + (1.0 + (gamma_i - 1.0) * sig_a) * a_v
+                        mb_d["a_rows"] = mb_d["a_rows"] + dt_a * a_v
+                        del v_recv_buf, a_recv_buf
+
+                        # Stream completed (v_lat, a_lat) immediately to spawned GPU 0 Stage-3 consumer!
+                        if s_done == steps - 1:
+                            sm_d = static_mb[m_done]
+                            v_lat_cpu = (
+                                mb_d["v_rows"]
+                                .reshape(1, sm_d["n_vid_lat"], sm_d["lh"] // 2, sm_d["lw"] // 2, 24, 1, 2, 2)
+                                .permute(0, 4, 1, 5, 2, 6, 3, 7)
+                                .reshape(1, 24, sm_d["n_vid_lat"], sm_d["lh"], sm_d["lw"])
+                                .to(device="cpu", dtype=torch.float16)
+                                .contiguous()
+                            )
+                            a_lat_cpu = (
+                                mb_d["a_rows"]
+                                .reshape(MINIMAX_H3_AUDIO_CHANNELS, mb_d["n_aud_lat"], 32)
+                                .permute(0, 2, 1)
+                                .to(device="cpu", dtype=torch.float32)
+                                .contiguous()
+                            )
+                            s3_task_q.put({
+                                "g_idx": m_done,
+                                "job": jobs[m_done],
+                                "v_lat_cpu": v_lat_cpu,
+                                "a_lat_cpu": a_lat_cpu,
+                            })
+                            mb_d.clear()
+
+            if use_cuda:
+                torch.cuda.synchronize(local_gpu)
+                s2_peak = torch.cuda.max_memory_allocated(local_gpu) / (1024.0 * 1024.0)
+            else:
+                s2_peak = 0.0
+            s2_peak_t = torch.tensor([s2_peak], dtype=torch.float32, device=local_dev)
+            dist.all_reduce(s2_peak_t, op=dist.ReduceOp.MAX)
+            s2_peak = float(s2_peak_t.item())
+            dist.barrier()
+            t_s2_end = time.perf_counter()
+            s2_per_prompt = (t_s2_end - t_s2_0) / max(1, n_jobs)
+
+            if rank == 0:
+                s3_task_q.put(None)
+                s3_payload = s3_res_q.get(timeout=900)
+                s3_proc.join(timeout=60)
+                if not s3_payload.get("ok"):
+                    raise RuntimeError(f"GPU {enc_gpu} async Stage-3 consumer failed:\n{s3_payload.get('error')}")
+                t_all_end = time.perf_counter()
+                s3_exposed_per_prompt = max(0.0, t_all_end - t_s2_end) / max(1, n_jobs)
+                dec_by_idx = {int(x["g_idx"]): x for x in s3_payload["items"]}
+                ram_r0 = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+                for g_idx, job in enumerate(jobs):
+                    d_item = dec_by_idx[g_idx]
+                    e2e_s = s1_times[g_idx] + s2_per_prompt + s3_exposed_per_prompt
+                    h_px, w_px = int(job["height"]), int(job["width"])
+                    n_fr = int(job["aligned_num_frames"])
+                    dur_s = n_fr / max(1.0, float(job["fps"]))
+                    mp_per_min = ((h_px * w_px / 1e6) * dur_s) / max(1e-6, e2e_s / 60.0)
+                    telem = {
+                        "stage1_vram_peak_mib": round(s1_peaks[g_idx], 2),
+                        "stage2_vram_peak_mib": round(s2_peak, 2),
+                        "stage3_vram_peak_mib": round(float(d_item["s3_peak"]), 2),
+                        "overall_vram_peak_mib": round(max(s1_peaks[g_idx], s2_peak, float(d_item["s3_peak"])), 2),
+                        "host_ram_peak_mib": round(max(ram_r0, float(d_item["ram_mib"])), 2),
+                        "stage1_latency_s": round(s1_times[g_idx], 4),
+                        "stage2_latency_s": round(s2_per_prompt, 4),
+                        "stage3_latency_s": round(s3_exposed_per_prompt, 4),
+                        "stage3_gpu0_decode_s": round(float(d_item["s3_time"]), 4),
+                        "e2e_latency_s": round(e2e_s, 4),
+                        "ttff_s": round(e2e_s, 4),
+                        "dit_s_per_nfe": round(s2_per_prompt / max(1, steps), 4),
+                        "throughput_mp_s_per_min": round(mp_per_min, 4),
+                        "pcie_offload_ms": 0.0,
+                    }
+                    results.append({
+                        "prompt_id": str(job["prompt_id"]),
+                        "prompt": job["prompt"],
+                        "seed": int(job["seed"]),
+                        "profile_name": cfg.profile_name,
+                        "placement": placement_dict,
+                        "video_path": d_item["video_path"],
+                        "audio_path": d_item["audio_path"],
+                        "muxed_mp4_path": d_item["muxed_mp4_path"],
+                        "aligned_num_frames": n_fr,
+                        "audio_latent_frames": int(job["audio_latent_frames"]),
+                        "telemetry": telem,
+                        "status": "ok",
+                    })
+            dist.barrier()
+
         mb_cap = max(1, int(microbatch_size))
 
-        for w_start in range(0, n_jobs, mb_cap):
+        for w_start in (range(0, 0) if overlap_s3 else range(0, n_jobs, mb_cap)):
             wave_jobs = jobs[w_start : w_start + mb_cap]
             wave_conds = cond_payloads[w_start : w_start + mb_cap]
             m_batch = len(wave_jobs)

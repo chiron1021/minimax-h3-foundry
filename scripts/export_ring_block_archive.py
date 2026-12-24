@@ -105,17 +105,28 @@ def export_ring_block_archive(
     output_prefix: Path,
     *,
     project_root: Path = REPO_ROOT,
+    convert_device: str = "cpu",
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     prof = yaml.safe_load(profile_path.read_text(encoding="utf-8"))
-    # Force CPU load with stage2_block_swap_blocks=0 so all 50 blocks + LoRA + AS-SVD build cleanly on CPU
+    # Force CPU load with stage2_block_swap_blocks=0 so all 50 blocks + LoRA + AS-SVD build cleanly
     prof_cpu = json.loads(json.dumps(prof))
     prof_cpu.setdefault("lifecycle", {})["stage2_block_swap_blocks"] = 0
     prof_cpu["lifecycle"]["host_ram_mode"] = "ring_buffer"
+    prof_cpu["lifecycle"].pop("ring_archive_manifest", None)
+    prof_cpu.setdefault("model", {}).pop("ring_archive_manifest", None)
     prof_cpu["lifecycle"]["fused_adaln"] = False  # applied dynamically at load time
 
-    pipe = LifecyclePipeline.from_profile(prof_cpu, device="cpu", project_root=project_root)
-    transformer = pipe._load_transformer_from_cfg(None)
+    dev_str = str(convert_device or "cpu")
+    if dev_str.startswith("cuda") and torch.cuda.is_available():
+        # Fix 33-5: Allow fast GPU W4P2 packing (~12s) then move blocks to CPU for streaming export
+        pipe = LifecyclePipeline.from_profile(prof_cpu, device=dev_str, project_root=project_root)
+        transformer = pipe._load_transformer_from_cfg(None)
+        transformer.to("cpu")
+        torch.cuda.empty_cache()
+    else:
+        pipe = LifecyclePipeline.from_profile(prof_cpu, device="cpu", project_root=project_root)
+        transformer = pipe._load_transformer_from_cfg(None)
     t_load = time.perf_counter() - t0
 
     out_prefix = validate_path_under_home(output_prefix, allow_missing=True)
@@ -229,13 +240,12 @@ def export_ring_block_archive(
             assert len(blob) == rel_off
             fb.write(blob)
             file_off += rel_off
-            # Flush & drop page cache periodically to avoid Linux ZFS `zfs_dirty_data_max` throttling
+            # Flush & drop page cache periodically without forcing ZFS synchronous TXG stalls per 4 blocks
             if (idx + 1) % 4 == 0:
                 import os as _os
 
                 fb.flush()
                 try:
-                    _os.fdatasync(fb.fileno())
                     _os.posix_fadvise(fb.fileno(), 0, file_off, _os.POSIX_FADV_DONTNEED)
                 except Exception:
                     pass
@@ -295,8 +305,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Export canonical disk-ring block archive for MiniMax-H3 BlockSwap.")
     ap.add_argument("--profile", type=Path, required=True, help="Source deployment YAML profile")
     ap.add_argument("--output-prefix", type=Path, required=True, help="Output path prefix under /home/chikaitian/")
+    ap.add_argument("--convert-device", default="cpu", help="Optional device (e.g. cuda:0) for fast W4P2 packing")
     args = ap.parse_args()
-    export_ring_block_archive(args.profile, args.output_prefix)
+    export_ring_block_archive(args.profile, args.output_prefix, convert_device=args.convert_device)
 
 
 if __name__ == "__main__":

@@ -294,7 +294,9 @@ class VEDAModalityAwareAttention(nn.Module):
         token_tags: torch.Tensor | None = None,
         *,
         out_buf: torch.Tensor | None = None,
+        out_ta: torch.Tensor | None = None,
         skip_zone_b1: bool = False,
+        reuse_q_as_out: bool = False,
     ) -> torch.Tensor:
         """Execute attention over `(B, H, S, D)` with dense Audio/Text & BlockMask `flex_attention` Video.
 
@@ -303,7 +305,8 @@ class VEDAModalityAwareAttention(nn.Module):
         """
         backend = self.config.attention_backend
         if token_tags is None or backend == "sdpa":
-            return F.scaled_dot_product_attention(query, key, value, is_causal=False)
+            v_sdpa = value.to(query.dtype) if value.dtype != query.dtype else value
+            return F.scaled_dot_product_attention(query, key, v_sdpa, is_causal=False)
 
         if backend == "sparge_sage":
             if has_sageattention() and query.is_cuda and query.shape[-1] in (64, 128):
@@ -328,7 +331,9 @@ class VEDAModalityAwareAttention(nn.Module):
                                 use_fp8_pv=bool(self.config.sparge_use_fp8_pv),
                                 cdf_tau=float(self.config.sparge_cdf_tau),
                                 out_buf=out_buf,
+                                out_ta=out_ta,
                                 skip_zone_b1=skip_zone_b1,
+                                reuse_q_as_out=reuse_q_as_out,
                             )
                 except Exception as exc:
                     if not getattr(self, "_warned_sparge_fallback", False):
@@ -353,13 +358,17 @@ class VEDAModalityAwareAttention(nn.Module):
                         ta_len = int(ta_mask.sum().item())
                         is_contiguous_prefix = bool(ta_mask[:ta_len].all().item())
                         out = query.new_empty(query.shape)
+                        v_sdpa = value.to(query.dtype) if value.dtype != query.dtype else value
                         if is_contiguous_prefix:
-                            out[:, :, :ta_len] = F.scaled_dot_product_attention(
-                                query[:, :, :ta_len],
-                                key,
-                                value,
-                                is_causal=False,
-                            )
+                            if out_ta is not None:
+                                out[:, :, :ta_len] = out_ta
+                            else:
+                                out[:, :, :ta_len] = F.scaled_dot_product_attention(
+                                    query[:, :, :ta_len],
+                                    key,
+                                    v_sdpa,
+                                    is_causal=False,
+                                )
                             # sageattn mutates k in-place when smooth_k=True; safe after dense TA SDPA finishes
                             out[:, :, ta_len:] = sageattn(
                                 query[:, :, ta_len:], key, value, tensor_layout="HND", is_causal=False
@@ -368,7 +377,7 @@ class VEDAModalityAwareAttention(nn.Module):
                             out[:, :, ta_mask] = F.scaled_dot_product_attention(
                                 query[:, :, ta_mask],
                                 key,
-                                value,
+                                v_sdpa,
                                 is_causal=False,
                             )
                             out[:, :, vid_mask] = sageattn(
@@ -385,7 +394,8 @@ class VEDAModalityAwareAttention(nn.Module):
                             stacklevel=2,
                         )
             # Dense FlashAttention/SDPA fallback when sageattention is unavailable; NEVER silently drop to sparse VEDA.
-            return F.scaled_dot_product_attention(query, key, value, is_causal=False)
+            v_sdpa = value.to(query.dtype) if value.dtype != query.dtype else value
+            return F.scaled_dot_product_attention(query, key, v_sdpa, is_causal=False)
 
         bsz, heads, seq_len, head_dim = query.shape
         q_seq = query.permute(0, 2, 1, 3).reshape(bsz, seq_len, heads * head_dim)

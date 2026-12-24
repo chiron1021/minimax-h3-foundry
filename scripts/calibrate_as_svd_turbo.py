@@ -34,7 +34,11 @@ from minimax_h3_foundry.utils.env_guard import enforce_home_env, validate_path_u
 
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Calibrate PROP-12/PROP-16 AS-SVD-Turbo residuals for W6A8 or INT8.")
-    ap.add_argument("--quant-mode", choices=["w6a8", "int8_convrot", "mixw4_convrot"], default="w6a8")
+    ap.add_argument(
+        "--quant-mode",
+        choices=["w6a8", "int8_convrot", "mixw4_convrot", "mixw4_ffn_convrot", "mixw4_audioguard_convrot"],
+        default="w6a8",
+    )
     ap.add_argument(
         "--bf16-checkpoint",
         default="models/Comfy-Org-MiniMax-H3/diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors",
@@ -61,7 +65,10 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--block-swap", type=int, default=-1, help="-1 = auto (10 for int8_convrot, 0 for w6a8)")
     ap.add_argument("--rank", type=int, default=16)
     ap.add_argument("--qkv-rank", type=int, default=32)
+    ap.add_argument("--w4-qkv-rank", type=int, default=-1, help="Optional override rank for W4P2 to_qkv layers (-1 = qkv-rank)")
     ap.add_argument("--fc1-rank", type=int, default=16)
+    ap.add_argument("--fc2-rank", type=int, default=-1, help="Optional override rank for ff.net.2 (-1 = rank)")
+    ap.add_argument("--schedule-preset", default="default", help="Optional schedule_preset (e.g. turbo8_4step_tail_b)")
     ap.add_argument("--gpu", type=int, default=0)
     ap.add_argument("--output", default="outputs/quantized/w6a8_as_svd_turbo_r16.pt")
     return ap.parse_args()
@@ -114,6 +121,7 @@ def main() -> int:
             stage2_block_swap_blocks=swap_blocks,
             attention_backend="sageattn2",
             cache_mode="none",
+            schedule_preset=args.schedule_preset,
             quant_mode=args.quant_mode,
             lora_checkpoint=str(project_root / args.lora_checkpoint),
             keep_fused_qkv=True,
@@ -215,10 +223,13 @@ def main() -> int:
         w_q_rot = qmod.dequantize_weight(torch.float32).to(device=device)
         qmod.to("cpu")
 
+        is_w4_layer = getattr(qmod, "_comfy_raw_format", None) == "w4p2_int8"
         if name.endswith(".attn.to_qkv"):
-            r_eff = args.qkv_rank
+            r_eff = args.w4_qkv_rank if (is_w4_layer and args.w4_qkv_rank > 0) else args.qkv_rank
         elif name.endswith(".ff.net.0.proj"):
             r_eff = args.fc1_rank
+        elif name.endswith(".ff.net.2") and args.fc2_rank > 0:
+            r_eff = args.fc2_rank
         else:
             r_eff = args.rank
         u_a, v_a = build_as_svd_residual(

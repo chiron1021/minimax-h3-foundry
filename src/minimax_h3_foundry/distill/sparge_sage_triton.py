@@ -495,7 +495,9 @@ def sparge_sage_attn_h3(
     use_fp8_pv: bool = False,
     cdf_tau: float = 0.0,
     out_buf: torch.Tensor | None = None,
+    out_ta: torch.Tensor | None = None,
     skip_zone_b1: bool = False,
+    reuse_q_as_out: bool = False,
 ) -> torch.Tensor:
     """Audio-exempt pure-Triton block-sparse `SageAttention` over HND `(B, H, S, D)`.
 
@@ -503,6 +505,8 @@ def sparge_sage_attn_h3(
        and BEFORE FP8 `V` quantization (`Fix 15-2` / `Fix 20-7`).
     2. Runs `INT8 QK + (FP8 E4M3 or FP16) PV` block-sparse Triton attention on video queries `q[:, :, ta_len:]`
        with hard-pinned `[Text | Audio]` keys + local diagonal band, writing directly into `out[:, :, ta_len:]`.
+    3. When `reuse_q_as_out=True` and `out_buf is None`, aliases `out = q_hnd` AFTER `per_block_int8(q_vid)` finishes
+       (`q_hnd` is dead once quantized to `q_int8`), eliminating the entire `516.6 MiB` output buffer allocation!
     """
     from sageattention.quant_per_block import per_block_int8
 
@@ -511,16 +515,29 @@ def sparge_sage_attn_h3(
     _, h_kv, kv_len, _ = k_hnd.shape
     assert head_dim in (64, 128), f"SpargeSage-H3 expects head_dim in (64, 128), got {head_dim}"
 
-    out = out_buf if out_buf is not None else q_hnd.new_empty(q_hnd.shape)
-
-    # 1. Zone B1: Exact dense BF16 SDPA for [Text | Audio] queries BEFORE k -= km & V FP8 quant (Fix 15-2 / 20-7)
-    if ta_len > 0 and not skip_zone_b1:
-        out[:, :, :ta_len] = F.scaled_dot_product_attention(
-            q_hnd[:, :, :ta_len], k_hnd, v_hnd, is_causal=False
-        )
-
-    if ta_len >= s_tot:
-        return out
+    use_q_inplace = bool(reuse_q_as_out) and (out_buf is None)
+    out: torch.Tensor | None = None
+    ta_res = out_ta
+    if not use_q_inplace:
+        out = out_buf if out_buf is not None else q_hnd.new_empty(q_hnd.shape)
+        if ta_len > 0:
+            if ta_res is not None:
+                out[:, :, :ta_len] = ta_res
+            elif not skip_zone_b1:
+                out[:, :, :ta_len] = F.scaled_dot_product_attention(
+                    q_hnd[:, :, :ta_len], k_hnd, v_hnd, is_causal=False
+                )
+        if ta_len >= s_tot:
+            return out
+    else:
+        if ta_len > 0 and ta_res is None and not skip_zone_b1:
+            ta_res = F.scaled_dot_product_attention(
+                q_hnd[:, :, :ta_len], k_hnd, v_hnd, is_causal=False
+            )
+        if ta_len >= s_tot:
+            if ta_res is not None:
+                q_hnd[:, :, :ta_len] = ta_res
+            return q_hnd
 
     q_vid = q_hnd[:, :, ta_len:]
     k_work = k_hnd
@@ -551,6 +568,12 @@ def sparge_sage_attn_h3(
         q_vid, k_work, sm_scale=sm_scale, tensor_layout="HND"
     )
 
+    if use_q_inplace:
+        # `q_hnd` is 100% dead now that `q_int8` holds quantized queries; reuse `q_hnd` in-place (-516.6 MiB!).
+        out = q_hnd
+        if ta_len > 0 and ta_res is not None:
+            out[:, :, :ta_len] = ta_res
+    assert out is not None
     o_vid = out[:, :, ta_len:]
     block_m, block_n = 128, 64
     qo_len = int(q_vid.shape[2])

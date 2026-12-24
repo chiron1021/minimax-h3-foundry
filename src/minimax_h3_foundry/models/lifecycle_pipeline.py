@@ -464,24 +464,46 @@ def _install_veda_attention_processors(
 
                 v_dt = torch.float16 if use_direct_fp16_v else hidden_states.dtype
 
-                # PROP-28 Fix 28-2 + PROP-31: On <= 16 GB GPUs (vram_cap_mib <= 16000), run to_qkv + QK-Norm-RoPE
-                # in 4 sequence quarters (-1.16 GiB transient qkv peak!) while keeping ta_len inside slice 0.
+                # PROP-28 Fix 28-2 + PROP-31 + PROP-40B (Fix 40-2) + PROP-40D: On <= 16 GB GPUs (vram_cap_mib <= 16000),
+                # run on-the-fly norm1 + to_qkv + QK-Norm-RoPE in 8 slices (-387.5 MiB norm_hs & -495 MiB to_qkv peak!),
+                # accumulate exact BF16 Zone-B1 [Text|Audio] SDPA via online FlashAttention-2 LSE merge, and reuse dead
+                # `q_hnd` in-place as `SpargeSage` output (-516.6 MiB out_buf)!
+                res_ctx = getattr(attn, "_foundry_attn_residual_ctx", None) if not torch.is_grad_enabled() else None
+                norm1_params = None
+                if res_ctx is not None and len(res_ctx) == 4:
+                    norm1_params = res_ctx[3]
                 if chunk_qkv_halves and seq_len > 4096:
+                    from minimax_h3_foundry.quant.triton_int8_epilogue import triton_rmsnorm_adaln_fwd
+
                     q_hnd = torch.empty((bsz, num_heads, seq_len, head_dim), dtype=hidden_states.dtype, device=hidden_states.device)
                     k_hnd = torch.empty((bsz, num_heads, seq_len, head_dim), dtype=hidden_states.dtype, device=hidden_states.device)
                     v_hnd = torch.empty((bsz, num_heads, seq_len, head_dim), dtype=v_dt, device=hidden_states.device)
-                    q1 = max(ta_len, seq_len // 4)
-                    q2 = max(q1, seq_len // 2)
-                    q3 = max(q2, (3 * seq_len) // 4)
-                    for s0, s1 in ((0, q1), (q1, q2), (q2, q3), (q3, seq_len)):
+                    # PROP-40C: 8-slice (~4096-row) to_qkv cuts acc_i32 (659->330 MiB) + qkv_h (330->165 MiB) = -495 MiB peak!
+                    qkv_step = max(ta_len, (seq_len + 7) // 8)
+                    qkv_bounds = list(range(0, seq_len, qkv_step))
+                    if qkv_bounds[-1] != seq_len:
+                        qkv_bounds.append(seq_len)
+                    inner_dim = num_heads * head_dim
+                    q_ta: torch.Tensor | None = None
+                    o_acc: torch.Tensor | None = None
+                    lse_acc: torch.Tensor | None = None
+                    adaln_idx_n1 = res_ctx[2] if res_ctx is not None else None
+                    for s0, s1 in zip(qkv_bounds[:-1], qkv_bounds[1:]):
                         if s1 <= s0:
                             continue
-                        hs_part = hidden_states[:, s0:s1, :]
+                        if norm1_params is not None and adaln_idx_n1 is not None:
+                            n1_w_p, sc_msa_p, sh_msa_p, n1_eps_p = norm1_params
+                            hs_part = triton_rmsnorm_adaln_fwd(
+                                hidden_states[:, s0:s1, :], n1_w_p, sc_msa_p, sh_msa_p, adaln_idx_n1[s0:s1], eps=n1_eps_p
+                            )
+                        else:
+                            hs_part = hidden_states[:, s0:s1, :]
                         if tags is not None:
                             with active_token_tags_context(tags[s0:s1]):
                                 qkv_h = attn.to_qkv(hs_part)
                         else:
                             qkv_h = attn.to_qkv(hs_part)
+                        del hs_part
                         rot_h = (rotary_emb[0][s0:s1], rotary_emb[1][s0:s1]) if rotary_emb is not None else None
                         triton_qkv_qknorm_rope_hnd_fwd(
                             qkv_h,
@@ -494,26 +516,81 @@ def _install_veda_attention_processors(
                             v_out_dtype=v_dt,
                             out_tensors=(q_hnd[:, :, s0:s1], k_hnd[:, :, s0:s1], v_hnd[:, :, s0:s1]),
                         )
+                        if use_direct_fp16_v and ta_len > 0:
+                            if s0 == 0:
+                                q_ta = q_hnd[:, :, :ta_len].contiguous()
+                            assert q_ta is not None
+                            v_q_bf16 = (
+                                qkv_h[:, :, 2 * inner_dim :]
+                                .unflatten(-1, (num_heads, head_dim))
+                                .permute(0, 2, 1, 3)
+                            )
+                            o_i, lse_i = torch.ops.aten._scaled_dot_product_flash_attention(
+                                q_ta, k_hnd[:, :, s0:s1], v_q_bf16, dropout_p=0.0, is_causal=False
+                            )[:2]
+                            lse_i = lse_i.unsqueeze(-1)
+                            if o_acc is None:
+                                o_acc = o_i.float()
+                                lse_acc = lse_i
+                            else:
+                                assert lse_acc is not None
+                                m = torch.maximum(lse_acc, lse_i)
+                                w1 = torch.exp(lse_acc - m)
+                                w2 = torch.exp(lse_i - m)
+                                o_acc = (o_acc * w1 + o_i.float() * w2) / (w1 + w2)
+                                lse_acc = m + torch.log(w1 + w2)
+                            del v_q_bf16, o_i, lse_i
                         del qkv_h
-                    out_buf: torch.Tensor | None = None
+                    out_ta_small: torch.Tensor | None = None
                     skip_b1 = False
-                    if use_direct_fp16_v and ta_len > 0:
-                        v_bf16_tmp = v_hnd.to(q_hnd.dtype)
-                        out_ta = torch.nn.functional.scaled_dot_product_attention(
-                            q_hnd[:, :, :ta_len], k_hnd, v_bf16_tmp, is_causal=False
-                        )
-                        del v_bf16_tmp
-                        out_buf = q_hnd.new_empty(q_hnd.shape)
-                        out_buf[:, :, :ta_len] = out_ta
-                        del out_ta
+                    if o_acc is not None:
+                        out_ta_small = o_acc.to(q_hnd.dtype)
+                        del o_acc, lse_acc, q_ta
                         skip_b1 = True
-                    out = veda(q_hnd, k_hnd, v_hnd, token_tags=tags, out_buf=out_buf, skip_zone_b1=skip_b1)
-                    out = out.permute(0, 2, 1, 3).flatten(2, 3).type_as(q_hnd)
-                    del q_hnd, k_hnd, v_hnd
+                    out_dtype = q_hnd.dtype
+                    # PROP-40D: Reuse dead `q_hnd` in-place as output (-516.6 MiB!) instead of allocating `out_buf`!
+                    out = veda(
+                        q_hnd,
+                        k_hnd,
+                        v_hnd,
+                        token_tags=tags,
+                        out_ta=out_ta_small,
+                        skip_zone_b1=skip_b1,
+                        reuse_q_as_out=True,
+                    )
+                    # Fix 40-1: Free q_hnd/k_hnd/v_hnd IMMEDIATELY before output permute/to_out!
+                    del out_ta_small, q_hnd, k_hnd, v_hnd
+                    if res_ctx is not None and bsz == 1:
+                        from minimax_h3_foundry.quant.triton_int8_epilogue import triton_residual_gate_add_inplace
+
+                        res_t, gate_msa_t, adaln_idx_t = res_ctx[0], res_ctx[1], res_ctx[2]
+                        has_m_tags = tags is not None and int(tags.numel()) == seq_len
+                        for s_c in range(0, seq_len, 4096):
+                            e_c = min(s_c + 4096, seq_len)
+                            out_c = out[:, :, s_c:e_c, :].permute(0, 2, 1, 3).reshape(bsz, e_c - s_c, -1).to(out_dtype)
+                            if has_m_tags:
+                                assert tags is not None
+                                with active_token_tags_context(tags[s_c:e_c]):
+                                    y_c = attn.to_out[0](out_c)
+                            else:
+                                y_c = attn.to_out[0](out_c)
+                            del out_c
+                            triton_residual_gate_add_inplace(res_t[:, s_c:e_c, :], y_c, gate_msa_t, adaln_idx_t[s_c:e_c])
+                            del y_c
+                        del out
+                        return res_t
+                    out = out.permute(0, 2, 1, 3).flatten(2, 3).to(out_dtype)
                     out = attn.to_out[0](out)
                     out = attn.to_out[1](out)
                     return out
 
+                if norm1_params is not None and res_ctx is not None:
+                    from minimax_h3_foundry.quant.triton_int8_epilogue import triton_rmsnorm_adaln_fwd
+
+                    n1_w_p, sc_msa_p, sh_msa_p, n1_eps_p = norm1_params
+                    hidden_states = triton_rmsnorm_adaln_fwd(
+                        hidden_states, n1_w_p, sc_msa_p, sh_msa_p, res_ctx[2], eps=n1_eps_p
+                    )
                 qkv = attn.to_qkv(hidden_states)
                 num_heads = int(getattr(attn, "heads", qkv.shape[-1] // (3 * head_dim)))
                 q_hnd, k_hnd, v_hnd = triton_qkv_qknorm_rope_hnd_fwd(
@@ -541,16 +618,38 @@ def _install_veda_attention_processors(
                     )
                     del v_bf16_view
                 del qkv
-                out_buf = None
-                skip_b1 = False
-                if out_ta is not None:
-                    out_buf = q_hnd.new_empty(q_hnd.shape)
-                    out_buf[:, :, :ta_len] = out_ta
-                    del out_ta
-                    skip_b1 = True
-                out = veda(q_hnd, k_hnd, v_hnd, token_tags=tags, out_buf=out_buf, skip_zone_b1=skip_b1)
-                out = out.permute(0, 2, 1, 3).flatten(2, 3).type_as(q_hnd)
-                del q_hnd, k_hnd, v_hnd
+                out_dtype = q_hnd.dtype
+                out = veda(
+                    q_hnd,
+                    k_hnd,
+                    v_hnd,
+                    token_tags=tags,
+                    out_ta=out_ta,
+                    skip_zone_b1=(out_ta is not None),
+                    reuse_q_as_out=True,
+                )
+                # Fix 40-1: Free q/k/v immediately and use L2-chunked to_out + in-place residual add when fused!
+                del out_ta, q_hnd, k_hnd, v_hnd
+                if res_ctx is not None and bsz == 1:
+                    from minimax_h3_foundry.quant.triton_int8_epilogue import triton_residual_gate_add_inplace
+
+                    res_t, gate_msa_t, adaln_idx_t = res_ctx[0], res_ctx[1], res_ctx[2]
+                    has_m_tags = tags is not None and int(tags.numel()) == seq_len
+                    for s_c in range(0, seq_len, 4096):
+                        e_c = min(s_c + 4096, seq_len)
+                        out_c = out[:, :, s_c:e_c, :].permute(0, 2, 1, 3).reshape(bsz, e_c - s_c, -1).to(out_dtype)
+                        if has_m_tags:
+                            assert tags is not None
+                            with active_token_tags_context(tags[s_c:e_c]):
+                                y_c = attn.to_out[0](out_c)
+                        else:
+                            y_c = attn.to_out[0](out_c)
+                        del out_c
+                        triton_residual_gate_add_inplace(res_t[:, s_c:e_c, :], y_c, gate_msa_t, adaln_idx_t[s_c:e_c])
+                        del y_c
+                    del out
+                    return res_t
+                out = out.permute(0, 2, 1, 3).flatten(2, 3).to(out_dtype)
                 out = attn.to_out[0](out)
                 out = attn.to_out[1](out)
                 return out
@@ -588,6 +687,7 @@ def _install_veda_attention_processors(
         attn = getattr(block, "attn", None)
         if attn is not None and hasattr(attn, "set_processor"):
             attn.set_processor(proc)
+            attn._foundry_chunk_qkv_on_the_fly_norm1 = bool(chunk_qkv_halves) and use_fused_qkv_rope
             count += 1
     return count
 
@@ -1071,24 +1171,65 @@ def _patch_fused_adaln_transformer_blocks(transformer: nn.Module) -> int:
             n1_w = getattr(self_blk.norm1, "weight", None)
             n2_w = getattr(self_blk.norm2, "weight", None)
 
-            norm_hs = triton_rmsnorm_adaln_fwd(
-                hidden_states, n1_w, scale_msa, shift_msa, adaln_indices, eps=n1_eps
-            )
-            attn_out = self_blk.attn(norm_hs, rotary_emb, attention_mask)
-            del norm_hs
-            hidden_states, norm_hs2 = triton_residual_gate_rmsnorm_adaln_fwd(
-                hidden_states, attn_out, gate_msa, n2_w, scale_mlp, shift_mlp, adaln_indices, eps=n2_eps
-            )
-            del attn_out
-            # PROP-32A (Fix 32-1): L2-resident chunked fc2 -> residual-gate update (-387.5 MiB peak VRAM!)
-            if isinstance(self_blk.ff, _RowChunkedFFNWrapper):
-                hidden_states = self_blk.ff.forward_residual_add(norm_hs2, hidden_states, gate_mlp, adaln_indices)
-                del norm_hs2
+            # PROP-40A (Fix 40-1) + PROP-40D: When chunk_qkv_halves is active on <= 16 GB GPUs, defer norm1
+            # into the 8-slice to_qkv loop (-387.5 MiB norm_hs!) AND fuse L2-chunked to_out + residual_gate_add!
+            if (
+                getattr(self_blk.attn, "_foundry_chunk_qkv_on_the_fly_norm1", False)
+                and hidden_states.shape[0] == 1
+                and hidden_states.shape[1] > 4096
+            ):
+                self_blk.attn._foundry_attn_residual_ctx = (
+                    hidden_states,
+                    gate_msa,
+                    adaln_indices,
+                    (n1_w, scale_msa, shift_msa, n1_eps),
+                )
+                try:
+                    attn_out = self_blk.attn(hidden_states, rotary_emb, attention_mask)
+                finally:
+                    self_blk.attn._foundry_attn_residual_ctx = None
             else:
-                ff_out = self_blk.ff(norm_hs2)
-                del norm_hs2
-                hidden_states = triton_residual_gate_add_inplace(hidden_states, ff_out, gate_mlp, adaln_indices)
-                del ff_out
+                norm_hs = triton_rmsnorm_adaln_fwd(
+                    hidden_states, n1_w, scale_msa, shift_msa, adaln_indices, eps=n1_eps
+                )
+                self_blk.attn._foundry_attn_residual_ctx = (hidden_states, gate_msa, adaln_indices, None)
+                try:
+                    attn_out = self_blk.attn(norm_hs, rotary_emb, attention_mask)
+                finally:
+                    self_blk.attn._foundry_attn_residual_ctx = None
+                del norm_hs
+            if attn_out is hidden_states:
+                # PROP-40A: On-the-fly norm2 inside _RowChunkedFFNWrapper avoids allocating 387.5 MiB norm_hs2!
+                if isinstance(self_blk.ff, _RowChunkedFFNWrapper):
+                    hidden_states = self_blk.ff.forward_residual_add(
+                        None,
+                        hidden_states,
+                        gate_mlp,
+                        adaln_indices,
+                        norm2_params=(n2_w, scale_mlp, shift_mlp, n2_eps),
+                    )
+                else:
+                    norm_hs2 = triton_rmsnorm_adaln_fwd(
+                        hidden_states, n2_w, scale_mlp, shift_mlp, adaln_indices, eps=n2_eps
+                    )
+                    ff_out = self_blk.ff(norm_hs2)
+                    del norm_hs2
+                    hidden_states = triton_residual_gate_add_inplace(hidden_states, ff_out, gate_mlp, adaln_indices)
+                    del ff_out
+            else:
+                hidden_states, norm_hs2 = triton_residual_gate_rmsnorm_adaln_fwd(
+                    hidden_states, attn_out, gate_msa, n2_w, scale_mlp, shift_mlp, adaln_indices, eps=n2_eps
+                )
+                del attn_out
+                # PROP-32A (Fix 32-1): L2-resident chunked fc2 -> residual-gate update (-387.5 MiB peak VRAM!)
+                if isinstance(self_blk.ff, _RowChunkedFFNWrapper):
+                    hidden_states = self_blk.ff.forward_residual_add(norm_hs2, hidden_states, gate_mlp, adaln_indices)
+                    del norm_hs2
+                else:
+                    ff_out = self_blk.ff(norm_hs2)
+                    del norm_hs2
+                    hidden_states = triton_residual_gate_add_inplace(hidden_states, ff_out, gate_mlp, adaln_indices)
+                    del ff_out
             return hidden_states
 
         blk.forward = types.MethodType(_fused_block_forward, blk)  # type: ignore[method-assign]
@@ -1227,12 +1368,14 @@ class _RowChunkedFFNWrapper(nn.Module):
 
     def forward_residual_add(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | None,
         residual: torch.Tensor,
         gate_mlp: torch.Tensor,
         adaln_indices: torch.Tensor,
+        *,
+        norm2_params: tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, float] | None = None,
     ) -> torch.Tensor:
-        """PROP-32A (Fix 32-1): Accumulate each L2-resident fc2 chunk straight into `residual` (-387.5 MiB VRAM!)."""
+        """PROP-32A + PROP-40A: L2-resident on-the-fly norm2 -> fc1 -> SwiGLU -> fc2 -> residual update (-775 MiB!)."""
         from minimax_h3_foundry.quant.ptq_engine import (
             _get_cached_audio_split,
             active_token_tags_context,
@@ -1241,16 +1384,22 @@ class _RowChunkedFFNWrapper(nn.Module):
         from minimax_h3_foundry.quant.triton_int8_epilogue import (
             triton_fused_swiglu_b4_quant_int8,
             triton_residual_gate_add_inplace,
+            triton_rmsnorm_adaln_fwd,
         )
 
-        if hidden_states.ndim != 3 or hidden_states.shape[0] != 1 or not hidden_states.is_cuda:
+        ref_t = hidden_states if hidden_states is not None else residual
+        if ref_t.ndim != 3 or ref_t.shape[0] != 1 or not ref_t.is_cuda:
+            if hidden_states is None:
+                assert norm2_params is not None
+                n2_w, sc_m, sh_m, n2_eps = norm2_params
+                hidden_states = triton_rmsnorm_adaln_fwd(residual, n2_w, sc_m, sh_m, adaln_indices, eps=n2_eps)
             ff_out = self.forward(hidden_states)
             return triton_residual_gate_add_inplace(residual, ff_out, gate_mlp, adaln_indices)
 
-        seq_len = int(hidden_states.shape[1])
+        seq_len = int(ref_t.shape[1])
         tags = get_active_token_tags()
         has_matching_tags = tags is not None and int(tags.numel()) == seq_len
-        fused_pair = self._can_use_fused_swiglu_b4(hidden_states)
+        fused_pair = self._can_use_fused_swiglu_b4(ref_t)
 
         if fused_pair is not None:
             fc1, fc2 = fused_pair
@@ -1258,7 +1407,7 @@ class _RowChunkedFFNWrapper(nn.Module):
             glob_a0, glob_a1 = 0, 0
             if has_matching_tags and fc2.cfg.protect_audio_tokens:
                 assert tags is not None
-                split = _get_cached_audio_split(tags, hidden_states.device)
+                split = _get_cached_audio_split(tags, ref_t.device)
                 if split[0]:
                     if split[6]:
                         glob_a0, glob_a1 = int(split[7]), int(split[8])
@@ -1269,13 +1418,23 @@ class _RowChunkedFFNWrapper(nn.Module):
                 step_m = self.chunk_m if self.chunk_m > 0 else 8192
                 for s in range(0, seq_len, step_m):
                     e = min(s + step_m, seq_len)
-                    chunk = hidden_states[:, s:e, :]
+                    if hidden_states is not None:
+                        chunk = hidden_states[:, s:e, :]
+                    else:
+                        assert norm2_params is not None
+                        n2_w, sc_m, sh_m, n2_eps = norm2_params
+                        chunk = triton_rmsnorm_adaln_fwd(
+                            residual[:, s:e, :], n2_w, sc_m, sh_m, adaln_indices[s:e], eps=n2_eps
+                        )
                     if has_matching_tags:
                         assert tags is not None
                         with active_token_tags_context(tags[s:e]):
                             fc1_out = fc1(chunk)
                     else:
                         fc1_out = fc1(chunk)
+                    chunk_dtype = chunk.dtype
+                    if hidden_states is None:
+                        del chunk
                     loc_a0 = max(0, glob_a0 - s)
                     loc_a1 = min(e - s, glob_a1 - s)
                     aud_span = (loc_a0, loc_a1) if loc_a1 > loc_a0 else None
@@ -1287,7 +1446,7 @@ class _RowChunkedFFNWrapper(nn.Module):
                         aud_rot,
                         m_orig=e - s,
                         audio_span=aud_span,
-                        orig_dtype=chunk.dtype,
+                        orig_dtype=chunk_dtype,
                     )
                     del q_mid, s_mid, aud_rot
                     triton_residual_gate_add_inplace(
@@ -1302,12 +1461,22 @@ class _RowChunkedFFNWrapper(nn.Module):
         step_m = self.chunk_m if self.chunk_m > 0 else seq_len
         for s in range(0, seq_len, step_m):
             e = min(s + step_m, seq_len)
+            if hidden_states is not None:
+                chunk = hidden_states[:, s:e, :]
+            else:
+                assert norm2_params is not None
+                n2_w, sc_m, sh_m, n2_eps = norm2_params
+                chunk = triton_rmsnorm_adaln_fwd(
+                    residual[:, s:e, :], n2_w, sc_m, sh_m, adaln_indices[s:e], eps=n2_eps
+                )
             if has_matching_tags:
                 assert tags is not None
                 with active_token_tags_context(tags[s:e]):
-                    chunk_out = self.inner_ff(hidden_states[:, s:e, :])
+                    chunk_out = self.inner_ff(chunk)
             else:
-                chunk_out = self.inner_ff(hidden_states[:, s:e, :])
+                chunk_out = self.inner_ff(chunk)
+            if hidden_states is None:
+                del chunk
             triton_residual_gate_add_inplace(
                 residual[:, s:e, :],
                 chunk_out,
@@ -3100,7 +3269,7 @@ class LifecyclePipeline:
         block_swap_blocks = int(cfg_src.get("stage2_block_swap_blocks", self.config.stage2_block_swap_blocks))
         use_staged_block_swap = block_swap_blocks > 0 and self.device.type == "cuda"
         q_mode = str(cfg_src.get("quant_mode") or self.config.quant_mode)
-        is_mixw4 = q_mode in ("mixw4_convrot", "mixw4_ffn_convrot")
+        is_mixw4 = q_mode in ("mixw4_convrot", "mixw4_ffn_convrot", "mixw4_audioguard_convrot")
         load_device: torch.device | str = "cpu" if (use_staged_block_swap or is_mixw4) else self.device
         restore_donor = self._resolve_model_path(cfg_src.get("restore_protected_from_bf16"))
 
@@ -3111,6 +3280,7 @@ class LifecyclePipeline:
             "int8": {"int8_convrot", "int8", "int8_tensorwise"},
             "mixw4_convrot": {"int8_convrot", "int8", "int8_tensorwise", "mixw4_convrot"},
             "mixw4_ffn_convrot": {"int8_convrot", "int8", "int8_tensorwise", "mixw4_ffn_convrot"},
+            "mixw4_audioguard_convrot": {"int8_convrot", "int8", "int8_tensorwise", "mixw4_audioguard_convrot"},
             "fp8_scaled": {"fp8_scaled", "fp8"},
             "w6a8": {"w6a8", "w6a8_int8"},
             "w6a8_int8": {"w6a8", "w6a8_int8"},
@@ -3214,8 +3384,14 @@ class LifecyclePipeline:
                         continue
                     is_ffn = sub_name.startswith("ff.")
                     is_attn = sub_name.startswith("attn.")
+                    is_ag_qkv = (q_mode == "mixw4_audioguard_convrot") and ("to_qkv" in sub_name) and (38 <= b_idx <= 47)
+                    is_ag_out = (q_mode == "mixw4_audioguard_convrot") and ("to_out" in sub_name) and (34 <= b_idx <= 47)
                     should_convert = is_ffn or (
-                        q_mode == "mixw4_convrot" and is_attn and not is_boundary
+                        q_mode in ("mixw4_convrot", "mixw4_audioguard_convrot")
+                        and is_attn
+                        and not is_boundary
+                        and not is_ag_qkv
+                        and not is_ag_out
                     )
                     if should_convert:
                         if conv_dev.type == "cuda":

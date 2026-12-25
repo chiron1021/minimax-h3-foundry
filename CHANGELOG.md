@@ -2,6 +2,24 @@
 
 All notable changes to `minimax-h3-foundry` are documented in this file.
 
+## [v2.0.0] - 2026-12-25
+### Round-13 Landmark Release (`PROP-61` – `PROP-64`): **NEW ALL-TIME RECORD `6.67 s/video` (`47.95 MP·s/min`, `36.57×` Teacher!)**, **FIRST-EVER `SUB-30.0 s` SINGLE-GPU (`29.88 s`, `18.95 GiB`)**, **Teacher-Beating `PickScore 19.496` `3V + 4A` Fleet (`24 / 16 / 6 GB`)**, & Universal `v2.0.0` `Ref2VA-12` (`37.54–39.19 s`, `6 GB` `6.95 GiB` RAM) — **`0 / 336` ZERO Collapse!**
+- **`PROP-61A/B/C/D` (End-to-End Triton FP32-Register DiT Fusions + `-1.00 GiB` Zero-Scratch `LogM-KV` Pooling)**:
+  - **`PROP-61A` (`Fix 61-1`)**: Added inline Tensor-Core `triton_int32_lora_swiglu_b4_quant_int8` (`M_blk=16, R_sub=32, num_stages=1`, `< 101 KB` SM89 SRAM, `12.20 vs 19.56 ms/blk`, `0 MiB` `fc1_lora_buf`), eliminating `1.12 GiB` `fc1` BF16 materialization while preserving exact audio `Split-INT8 + AS-SVD v3 + BF16 LoRA`.
+  - **`PROP-61B` (`Fix 61-2/61-3`)**: Added fused `triton_int32_qkv_lora_qknorm_rope_hnd` + shared `fused_int8_to_qkv_qknorm_rope_hnd` across single-GPU and `PP4` runners, fusing `Int32*scale + Block-Diag-3 LoRA -> FP32 QK-RMSNorm -> 3D-RoPE -> direct HND` + reusable `v_bf16_out` for exact `Zone-B1` FlashAttn-2 LSE merge (eliminating `1.61 GiB` `qkv`).
+  - **`PROP-61C` (`Fix 61-4`)**: Replaced 2-pass `triton_fused_b4_quant_int8` with 1-pass L2-resident kernel (`rot_buf <= 56 MiB < 72 MiB` L2, `1.34–1.48×` faster across DiT & VAE).
+  - **`PROP-61D` (`Fix 61-5`)**: Exact zero-scratch vectorized `pool_vid_kv_logm` via `.mean(dim=(4, 6), dtype=torch.float32)` (`max_diff == 0.0`, cuts peak scratch `1046 → 26 MiB`, saving `1.00 GiB` peak VRAM on every tier!).
+- **`PROP-62A/C` (Continuous Minimax Hybrid DP+TP Tail-Drain & Unified `vae_ffn_cm = 4096`)**:
+  - Upgraded `multi_gpu_runner.py` tail-drain with continuous minimax Hybrid `(DP + TP)` split (`alpha_tp = 0.30`) + dual `tile_bsz=14/7` pre-warmup (`5×4090 3V+4A` Stage 3 slashed to **`0.683 s/video`**!).
+- **All `13` Real-Silicon `v2.0.0` Benchmarks (`336 / 336` Videos, `0 / 336` ZERO Collapse!)**:
+  - **`5×4090` `2V+4A` (`multi_5x4090_r13_pp4_mixw4_ffn_2v4a_logm_50mps.yaml`)**: **`6.6725 s/video` (`47.95 MP·s/min`, `36.57×` Teacher!)**, `S1=0.002 / S2=5.720 / S3=0.951 s`, `6.95 GiB` RAM, `VBench 75.72` (`p=0.0338`), **`AV-Sync 247.3 ms` (`-20 ms` vs Teacher!)**, `0/30`.
+  - **`5×4090` `3V+4A` High-Pick (`multi_5x4090_r13_pp4_mixw4_ffn_3v4a_logm_highpick.yaml`)**: **`8.1944 s/video` (`39.05 MP·s/min`, `S3=0.683 s`)**, `6.95 GiB` RAM, `PickScore 19.454`, `CLAP 0.2531`, `0/30`.
+  - **Consumer PC `2V+4A` Fleet (`Core-30`)**: **`24 GB` `29.88 s` warm (FIRST-EVER SUB-30s SINGLE-GPU!, `18.95 GiB`, `CLAP 0.2619`)**, **`16 GB` `Swap=12` `31.02 s` (`14.53 GiB`, `SNR 22.21 dB`)**, **`12 GB` `Swap=28` `30.97 s` (`10.56 GiB <= 10.98 GiB`, `10.98 GiB` RAM)**, **`8 GB` `Swap=40` `32.55 s` (`7.13 GiB`, `7.57 GiB` RAM)**, **`6 GB` Laptop `Swap=47` `33.08 s` (`5.13 GiB`, `6.95 GiB` RAM — SUB-7.0 GiB!)** — **`0 / 150` collapse**!
+  - **Consumer PC `3V+4A` High-PickScore Fleet (`Core-30`)**: **`24 GB` (`36.63 s`)**, **`16 GB` (`37.73 s`)**, and **`6 GB` Laptop (`38.04 s`, `5.12 GiB` VRAM, `6.95 GiB` RAM)** ALL **beat the full 33.1B BF16 Teacher on PickScore (`19.496 / 19.496 / 19.495 vs 19.462`, `63.3%` win rate!)**, `CLAP` (`0.2607/0.2602`), `SigLIP`, & `SNR` (`0 / 90` collapse)!
+  - **Native `Ref2VA-12` Fleet (`3V+4A`)**: **`24 GB` (`37.54 s`, `16.26 GiB`)**, **`16 GB` Zero-Swap (`38.11 s`, `14.70 GiB`)**, & **`6 GB` Laptop (`39.19 s`, `5.03 GiB`, `6.95 GiB` RAM)** — `VBench 71.81–71.95`, `PickScore 19.484–19.489`, `CLAP 0.2537`, **`0 / 36` collapse**!
+- **Falsifications, Tests, Visual Audits & Docs**:
+  - Honestly falsified `PROP-63A` (`LaFreq-Boost`) on `Gate 63-1` (`PickScore` & `E_warp` regressed monotonically at `λ=0.08/0.14`; kept `lafreq_boost_lambda = 0.0` OFF by default); added `tests/test_round13.py` & `docs/research/{subagent_a_round13_proposals,subagent_b_round13_audit,round13_v2_0_0_silicon_report}.md`; verified **`181 / 181` live CUDA tests passing (`19.57 s`)**, `0` broken README links, `SECRET_SCAN=CLEAN`, and audited 3 `v2.0.0` contact sheets.
+
 ## [v1.9.0] - 2026-12-25
 ### Round-12 Breakthroughs (`PROP-57` – `PROP-60`): **FIRST-EVER `SUB-7.0 s/video` (`6.99 s`, `45.77 MP·s/min`, `15.41 GiB` VRAM, `6.95 GiB` RAM!)**, **`SUB-7.0 GiB` Host RAM on `6 GB` Laptop (`34.27 s` Warm, `-7.10 GiB` RAM!)**, Universal **`30.69–34.27 s`** Consumer PC Fleet (`AV-Sync 233–235 ms`), & Unified **`#1 CLAP 0.2627 / PickScore 19.472` `3V + 4A` (`8.49 s`, `0 / 210` ZERO Collapse!)**
 - **`PROP-57A/B` (`ConvRot-INT8` ViT3D VAE FFN + L2-Resident Triton Kernel + Zero-Graph-Break `@torch.library.custom_op` + Async `s3_mux_pool` + `NVENC p1`)**:

@@ -1,0 +1,94 @@
+profile_name: pc_16gb_sim_r13_mixw4_ffn_swap12_3v4a_logm_highpick
+target_tier: 16 GB Consumer PC (<= 14.98 GiB) — v2.0.0 High-PickScore 3V-Sparse+4A
+  Swap=12 + PROP-61 Triton Fusions (0/30)
+vram_cap_mib: 15650
+require_free_mib: 16384
+enforce_mem_fraction: true
+mem_fraction_numerator_mib: 15650
+max_mem_fraction: 0.637
+model:
+  variant: fl2va
+  dit_checkpoint: models/Comfy-Org-MiniMax-H3/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors
+  as_svd_checkpoint: outputs/quantized/mixw4_ffn_as_svd_v3.pt
+  dit_format: comfy_pruned
+  quant_mode: mixw4_ffn_convrot
+  text_encoder_checkpoint: outputs/quantized/mc_ara_8b_w4.safetensors
+  text_encoder_config_dir: models/Qwen3-VL-8B-Instruct
+  tokenizer_dir: models/MiniMax-H3/tokenizer
+  processor_dir: models/MiniMax-H3/processor
+  video_vae_dir: models/MiniMax-H3/vae
+  audio_vae_dir: models/MiniMax-H3/audio_vae
+  decoder_only_vae_checkpoint: outputs/quantized/video_vae_decoder_convrot_int8_ffn.safetensors
+  scheduler_dir: models/MiniMax-H3/scheduler
+  audio_scheduler_dir: models/MiniMax-H3/audio_scheduler
+lifecycle:
+  stage1_offload_text_encoder: true
+  stage2_block_swap_blocks: 12
+  host_ram_mode: disk_ring_buffer
+  ring_archive_manifest: outputs/quantized/minimax_h3_fl2va_mixw4_ffn_t8_assvd_v3_ring.manifest.json
+  fused_adaln: true
+  stage3_tiled_video_vae: true
+  audio_vae_dtype: float32
+  time_embed_dtype: float32
+  chunked_ffn_rows: 4096
+  vae_tile_batch_size: 14
+  vae_int8_decoder: false
+  vae_fp16_accumulation: true
+  compile_video_vae_decoder: true
+  streaming_nvenc: true
+  use_nvenc: true
+inference:
+  num_inference_steps: 4
+  schedule_preset: turbo8_3v4a
+  guidance_distilled_no_cfg: true
+  fps: 24
+  short_edge: 768
+  max_pixels: 1032192
+  canvas_multiple: 32
+  num_frames: 124
+  video_shift: 12.0
+  audio_shift: 3.0
+  audio_latents_per_second: 40
+acceleration:
+  attention_backend: sparge_sage
+  sparge_keep_ratio: 0.35
+  sparge_step0_keep_ratio: 0.65
+  sparge_interior_keep_mult: 0.77
+  sparge_local_band_blocks: 4
+  sparge_pin_temporal_neighbors: true
+  audio_silence_anchor_path: outputs/quantized/audio_vae_silence_anchor.pt
+  audio_velocity_gain_schedule:
+  - 1.0
+  - 1.0
+  - 1.0
+  - 1.0
+  audio_adaptive_sil_boost:
+    tau_low:
+    - 0.5883
+    - 0.5986
+    - 0.6261
+    - 0.664
+    tau_floor:
+    - 0.46
+    - 0.48
+    - 0.53
+    - 0.57
+    delta_gamma_max:
+    - 0.0
+    - 0.05
+    - 0.08
+    - 0.1
+    gamma_cap: 1.17
+  cache_mode: none
+  lora_checkpoint: models/Comfy-Org-MiniMax-H3/loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors
+  keep_fused_qkv: true
+  fused_qkv_qknorm_rope: true
+  logm_kv:
+    storage_dtype: int8
+    offload_cpu: true
+    use_logm_bias: true
+    text_t_mode: audio
+  sparge_step_schedule:
+  - 0.65
+  - 0.35
+  - 0.28

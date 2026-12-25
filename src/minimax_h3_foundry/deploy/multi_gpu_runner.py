@@ -1231,14 +1231,13 @@ def _install_dynamic_tag_veda_on_blocks(
                 and getattr(attn, "fused_projections", False)
                 and getattr(attn, "head_dim", 0) in (64, 128)
             ):
-                qkv = attn.to_qkv(hidden_states)
                 norm_q = getattr(attn, "norm_q", None)
                 norm_k = getattr(attn, "norm_k", None)
                 nq_w = getattr(norm_q, "weight", None)
                 nk_w = getattr(norm_k, "weight", None)
                 eps = float(getattr(norm_q, "eps", 1e-5) or 1e-5)
-                num_heads = int(getattr(attn, "heads", qkv.shape[-1] // (3 * attn.head_dim)))
                 h_dim = int(attn.head_dim)
+                num_heads = int(getattr(attn, "heads", 56))
                 use_direct_fp16_v = (
                     cur_tags is not None
                     and is_sparge
@@ -1251,29 +1250,53 @@ def _install_dynamic_tag_veda_on_blocks(
                     ta_len, is_prefix = _get_cached_ta_prefix(cur_tags, hidden_states.device)
                     if not is_prefix:
                         use_direct_fp16_v = False
-                q, k, v = triton_qkv_qknorm_rope_hnd_fwd(
-                    qkv,
+
+                # PROP-61B (Fix 61-2/61-3): Fused Int32 + Block-Diag-3 LoRA + QKNorm + 3D-RoPE -> direct HND!
+                from minimax_h3_foundry.models.lifecycle_pipeline import fused_int8_to_qkv_qknorm_rope_hnd
+
+                fused_pp4_res = fused_int8_to_qkv_qknorm_rope_hnd(
+                    attn,
+                    hidden_states,
                     num_heads=num_heads,
                     head_dim=h_dim,
                     norm_q_weight=nq_w,
                     norm_k_weight=nk_w,
                     rotary_emb=rotary_emb,
                     eps=eps,
-                    v_out_dtype=torch.float16 if use_direct_fp16_v else None,
+                    tags=cur_tags,
+                    ta_len=ta_len,
+                    use_direct_fp16_v=use_direct_fp16_v,
+                    chunk_m=4096,
                 )
-                out_ta = None
-                if use_direct_fp16_v and ta_len > 0:
-                    inner_dim = num_heads * h_dim
-                    v_bf16_view = (
-                        qkv[:, :, 2 * inner_dim :]
-                        .unflatten(-1, (num_heads, h_dim))
-                        .permute(0, 2, 1, 3)
+                if fused_pp4_res is not None:
+                    q, k, v, out_ta, skip_b1_pp4 = fused_pp4_res
+                else:
+                    qkv = attn.to_qkv(hidden_states)
+                    num_heads = int(getattr(attn, "heads", qkv.shape[-1] // (3 * h_dim)))
+                    q, k, v = triton_qkv_qknorm_rope_hnd_fwd(
+                        qkv,
+                        num_heads=num_heads,
+                        head_dim=h_dim,
+                        norm_q_weight=nq_w,
+                        norm_k_weight=nk_w,
+                        rotary_emb=rotary_emb,
+                        eps=eps,
+                        v_out_dtype=torch.float16 if use_direct_fp16_v else None,
                     )
-                    out_ta = torch.nn.functional.scaled_dot_product_attention(
-                        q[:, :, :ta_len], k, v_bf16_view, is_causal=False
-                    )
-                    del v_bf16_view
-                del qkv
+                    out_ta = None
+                    if use_direct_fp16_v and ta_len > 0:
+                        inner_dim = num_heads * h_dim
+                        v_bf16_view = (
+                            qkv[:, :, 2 * inner_dim :]
+                            .unflatten(-1, (num_heads, h_dim))
+                            .permute(0, 2, 1, 3)
+                        )
+                        out_ta = torch.nn.functional.scaled_dot_product_attention(
+                            q[:, :, :ta_len], k, v_bf16_view, is_causal=False
+                        )
+                        del v_bf16_view
+                    del qkv
+                    skip_b1_pp4 = out_ta is not None
                 logm_cap = getattr(attn, "_foundry_logm_kv_capture", None)
                 if logm_cap is not None and ta_len > 0:
                     logm_cache_obj, blk_i_cap = logm_cap
@@ -1285,7 +1308,7 @@ def _install_dynamic_tag_veda_on_blocks(
                     v,
                     token_tags=cur_tags,
                     out_ta=out_ta,
-                    skip_zone_b1=(out_ta is not None),
+                    skip_zone_b1=skip_b1_pp4,
                     reuse_q_as_out=True,
                     keep_ratio_mult=k_mult,
                 )
@@ -1823,6 +1846,10 @@ def _pp4_int8_ring_rank_worker(
                         from minimax_h3_foundry.models.lifecycle_pipeline import _decode_video_streaming_uint8
 
                         _ = _decode_video_streaming_uint8(video_vae, _warm_z)
+                        # PROP-62A (Fix 62-1): ALSO pre-warm tile_bsz=7 for hybrid (DP+TP) tail-drain so tp_items hits 0s compile!
+                        _ = decode_video_distributed_uint8(
+                            video_vae, _warm_z, dist.group.WORLD, rank, world_size, tile_batch_size=7
+                        )
                     else:
                         _ = decode_video_distributed_uint8(
                             video_vae, _warm_z, dist.group.WORLD, rank, world_size, tile_batch_size=7
@@ -2505,10 +2532,14 @@ def _pp4_int8_ring_rank_worker(
                     # Optimal speed split: compiled 4-GPU tail-drain is ~4x faster than GPU 0 (~2.5s vs ~9.5s)
                     k_tot = len(drained)
                     use_dp_split = bool(cfg.topology.get("dp_tail_drain", False)) and (world_size > 1)
-                    if use_dp_split and k_tot >= world_size:
-                        # PROP-51A (Fix 51-1b): Exact minimax DP-wave vs GPU-0 wall-time split with k_4g % world_size == 0 (tp_items == []!)
-                        cand_k4 = [k for k in range(world_size, k_tot + 1, world_size)]
-                        k_4g = min(cand_k4, key=lambda k: max(k / float(world_size), (k_tot - k) + 0.5))
+                    if use_dp_split and k_tot >= 1:
+                        # PROP-62A (Fix 62-1): Exact continuous minimax hybrid (DP + TP) tail-drain split!
+                        # DP wave costs 1.0 unit (4 videos); each TP remainder video costs alpha_tp=0.30 (~2.5s vs ~8.6s).
+                        alpha_tp = 0.30
+                        k_4g = min(
+                            range(0, k_tot + 1),
+                            key=lambda k: max((k // world_size) + alpha_tp * (k % world_size), (k_tot - k) + 0.5),
+                        )
                         k_keep_g0 = k_tot - k_4g
                     elif bool(cfg.topology.get("compile_tail_drain_vae", False)):
                         k_keep_g0 = max(0, (k_tot - 2) // 5) if k_tot >= 2 else k_tot

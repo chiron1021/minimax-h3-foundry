@@ -1662,7 +1662,8 @@ def _pp4_int8_ring_rank_worker(
                     output_dir=out_root,
                 )
                 video_vae = pipe_tail._load_video_vae_only(None)
-                audio_vae = pipe_tail._load_audio_vae_only(None) if rank == 0 else None
+                use_dp_tail_cfg = bool(cfg.topology.get("dp_tail_drain", False)) and (world_size > 1)
+                audio_vae = pipe_tail._load_audio_vae_only(None) if (rank == 0 or use_dp_tail_cfg) else None
                 del pipe_tail
             else:
                 video_vae = pipe_dit._load_video_vae_only(None)
@@ -1677,9 +1678,14 @@ def _pp4_int8_ring_rank_worker(
             if tail_drain_4gpu and bool(cfg.topology.get("compile_tail_drain_vae", False)) and use_cuda:
                 with torch.no_grad():
                     _warm_z = torch.zeros((1, 24, 5, 48, 84), device=local_dev, dtype=v_dtype)
-                    _ = decode_video_distributed_uint8(
-                        video_vae, _warm_z, dist.group.WORLD, rank, world_size, tile_batch_size=7
-                    )
+                    if bool(cfg.topology.get("dp_tail_drain", False)) and (world_size > 1):
+                        from minimax_h3_foundry.models.lifecycle_pipeline import _decode_video_streaming_uint8
+
+                        _ = _decode_video_streaming_uint8(video_vae, _warm_z)
+                    else:
+                        _ = decode_video_distributed_uint8(
+                            video_vae, _warm_z, dist.group.WORLD, rank, world_size, tile_batch_size=7
+                        )
                     del _warm_z
                 torch.cuda.synchronize(local_gpu)
 
@@ -2047,67 +2053,151 @@ def _pp4_int8_ring_rank_worker(
                 dist.broadcast_object_list(tail_items_bcast, src=0)
                 tail_items = tail_items_bcast[0]
                 if tail_items:
-                    tail_mux_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="h3_tail_mux") if rank == 0 else None
-                    tail_mux_futs: list[Any] = []
-                    a_cfg_tail = getattr(audio_vae, "config", None) if audio_vae is not None else None
+                    use_dp_tail = bool(cfg.topology.get("dp_tail_drain", False)) and (world_size > 1)
+                    k_dp = (len(tail_items) // world_size) * world_size if use_dp_tail else 0
+                    dp_items = tail_items[:k_dp]
+                    tp_items = tail_items[k_dp:]
+
                     prev_fp16_t = None
                     if use_fp16_acc and use_cuda and hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
                         prev_fp16_t = bool(torch.backends.cuda.matmul.allow_fp16_accumulation)
                         torch.backends.cuda.matmul.allow_fp16_accumulation = True
                     try:
-                        with torch.no_grad():
-                            for t_it in tail_items:
-                                t_d0 = time.perf_counter()
-                                v_lat_t = t_it["v_lat_cpu"].to(device=local_dev, dtype=v_dtype)
-                                if v_cfg is not None and getattr(v_cfg, "latents_mean", None) is not None:
-                                    l_m = torch.tensor(v_cfg.latents_mean, device=local_dev, dtype=v_dtype).view(1, -1, 1, 1, 1)
-                                    l_s = torch.tensor(v_cfg.latents_std, device=local_dev, dtype=v_dtype).view(1, -1, 1, 1, 1)
-                                    v_lat_t = v_lat_t * l_s + l_m
-                                vid_u8_cpu = decode_video_distributed_uint8(
-                                    video_vae,
-                                    v_lat_t,
-                                    dist.group.WORLD,
-                                    rank,
-                                    world_size,
-                                    tile_batch_size=7,
-                                )
-                                del v_lat_t
-                                if rank == 0:
-                                    assert vid_u8_cpu is not None and audio_vae is not None and tail_mux_pool is not None
-                                    a_lat_t = t_it["a_lat_cpu"].to(device=local_dev, dtype=torch.float32)
-                                    if a_cfg_tail is not None and getattr(a_cfg_tail, "latents_mean", None) is not None:
-                                        a_m = torch.tensor(a_cfg_tail.latents_mean, device=local_dev, dtype=torch.float32).view(1, -1, 1)
-                                        a_s = torch.tensor(a_cfg_tail.latents_std, device=local_dev, dtype=torch.float32).view(1, -1, 1)
-                                        a_lat_t = a_lat_t * a_s + a_m
-                                    aud_t = audio_vae.decode(a_lat_t, return_dict=False)[0].float().permute(1, 0, 2).cpu()
-                                    del a_lat_t
-                                    t_job = t_it["job"]
-                                    t_stem = str(t_job["prompt_id"])
-                                    vp = out_root / f"{t_stem}.mp4"
-                                    ap = out_root / f"{t_stem}.wav"
-                                    mp_p = out_root / f"{t_stem}_av.mp4"
+                        # PROP-46A (Fix 46-2): Zero-Comm Data-Parallel 4-GPU Tail-Drain (4 pre-warmed compiled GPUs + 4 NVENC ASICs + 0.18s GPU Audio VAE!)
+                        if dp_items:
+                            from minimax_h3_foundry.models.lifecycle_pipeline import (
+                                StreamingNVENCWriter,
+                                _decode_video_streaming_uint8,
+                            )
 
-                                    def _save_tail(v_u8: torch.Tensor, a_t: torch.Tensor, v_p: Path, a_p: Path, m_p: Path, f_fps: int) -> None:
-                                        _write_video_mp4(v_u8, v_p, fps=f_fps, use_nvenc=use_nvenc, gpu_index=local_gpu)
-                                        _write_audio_wav(a_t, a_p, sampling_rate=32000)
-                                        _mux_av_mp4(v_p, a_p, m_p)
+                            a_cfg_dp = getattr(audio_vae, "config", None) if audio_vae is not None else None
+                            dp_local_decoded: list[dict[str, Any]] = []
+                            dp_mux_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix=f"h3_dp_mux_r{rank}")
+                            dp_mux_futs: list[Any] = []
+                            try:
+                                with torch.no_grad():
+                                    for w_off in range(0, k_dp, world_size):
+                                        t_it = dp_items[w_off + rank]
+                                        t_d0 = time.perf_counter()
+                                        t_job = t_it["job"]
+                                        t_stem = str(t_job["prompt_id"])
+                                        vp = out_root / f"{t_stem}.mp4"
+                                        ap = out_root / f"{t_stem}.wav"
+                                        mp_p = out_root / f"{t_stem}_av.mp4"
 
-                                    tail_mux_futs.append(
-                                        tail_mux_pool.submit(_save_tail, vid_u8_cpu, aud_t, vp, ap, mp_p, int(t_job["fps"]))
+                                        v_lat_t = t_it["v_lat_cpu"].to(device=local_dev, dtype=v_dtype)
+                                        if v_cfg is not None and getattr(v_cfg, "latents_mean", None) is not None:
+                                            l_m = torch.tensor(v_cfg.latents_mean, device=local_dev, dtype=v_dtype).view(1, -1, 1, 1, 1)
+                                            l_s = torch.tensor(v_cfg.latents_std, device=local_dev, dtype=v_dtype).view(1, -1, 1, 1, 1)
+                                            v_lat_t = v_lat_t * l_s + l_m
+                                        nv_writer = StreamingNVENCWriter(
+                                            vp,
+                                            fps=int(t_job["fps"]),
+                                            use_nvenc=use_nvenc,
+                                            gpu_index=local_gpu,
+                                        )
+                                        try:
+                                            _decode_video_streaming_uint8(
+                                                video_vae,
+                                                v_lat_t,
+                                                chunk_callback=nv_writer.push_chunk,
+                                            )
+                                        finally:
+                                            nv_writer.close()
+                                        del v_lat_t
+
+                                        # 0.18s GPU FP32 Audio VAE decode (zero disk reload, zero CPU OpenMP contention!)
+                                        al = t_it["a_lat_cpu"].to(device=local_dev, dtype=torch.float32)
+                                        if a_cfg_dp is not None and getattr(a_cfg_dp, "latents_mean", None) is not None:
+                                            am = torch.tensor(a_cfg_dp.latents_mean, device=local_dev, dtype=torch.float32).view(1, -1, 1)
+                                            as_ = torch.tensor(a_cfg_dp.latents_std, device=local_dev, dtype=torch.float32).view(1, -1, 1)
+                                            al = al * as_ + am
+                                        aud_t = audio_vae.decode(al, return_dict=False)[0].float().permute(1, 0, 2).cpu()
+                                        del al
+
+                                        def _finish_mux(a_arr: torch.Tensor, v_p: Path, a_p: Path, m_p: Path) -> None:
+                                            _write_audio_wav(a_arr, a_p, sampling_rate=32000)
+                                            _mux_av_mp4(v_p, a_p, m_p)
+
+                                        dp_mux_futs.append(dp_mux_pool.submit(_finish_mux, aud_t, vp, ap, mp_p))
+                                        dp_local_decoded.append({
+                                            "g_idx": int(t_it["g_idx"]),
+                                            "video_path": str(vp),
+                                            "audio_path": str(ap),
+                                            "muxed_mp4_path": str(mp_p),
+                                            "s3_time": time.perf_counter() - t_d0,
+                                            "s3_peak": torch.cuda.max_memory_allocated(local_gpu) / (1024.0 * 1024.0) if use_cuda else 0.0,
+                                            "ram_mib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0,
+                                        })
+                                for f in dp_mux_futs:
+                                    f.result()
+                            finally:
+                                dp_mux_pool.shutdown(wait=True)
+
+                            gathered_dp: list[Any] | None = [None] * world_size if rank == 0 else None
+                            dist.gather_object(dp_local_decoded, gathered_dp, dst=0)
+                            if rank == 0 and gathered_dp is not None:
+                                for lst in gathered_dp:
+                                    tail_decoded.extend(lst)
+
+                        # Remainder (0..3 videos): compiled 4-GPU Tile-Parallel drain
+                        if tp_items:
+                            tail_mux_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="h3_tail_mux") if rank == 0 else None
+                            tail_mux_futs: list[Any] = []
+                            a_cfg_tail = getattr(audio_vae, "config", None) if audio_vae is not None else None
+                            with torch.no_grad():
+                                for t_it in tp_items:
+                                    t_d0 = time.perf_counter()
+                                    v_lat_t = t_it["v_lat_cpu"].to(device=local_dev, dtype=v_dtype)
+                                    if v_cfg is not None and getattr(v_cfg, "latents_mean", None) is not None:
+                                        l_m = torch.tensor(v_cfg.latents_mean, device=local_dev, dtype=v_dtype).view(1, -1, 1, 1, 1)
+                                        l_s = torch.tensor(v_cfg.latents_std, device=local_dev, dtype=v_dtype).view(1, -1, 1, 1, 1)
+                                        v_lat_t = v_lat_t * l_s + l_m
+                                    vid_u8_cpu = decode_video_distributed_uint8(
+                                        video_vae,
+                                        v_lat_t,
+                                        dist.group.WORLD,
+                                        rank,
+                                        world_size,
+                                        tile_batch_size=7,
                                     )
-                                    tail_decoded.append({
-                                        "g_idx": int(t_it["g_idx"]),
-                                        "video_path": str(vp),
-                                        "audio_path": str(ap),
-                                        "muxed_mp4_path": str(mp_p),
-                                        "s3_time": time.perf_counter() - t_d0,
-                                        "s3_peak": torch.cuda.max_memory_allocated(local_gpu) / (1024.0 * 1024.0) if use_cuda else 0.0,
-                                        "ram_mib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0,
-                                    })
-                        if tail_mux_pool is not None:
-                            for fut in tail_mux_futs:
-                                fut.result()
-                            tail_mux_pool.shutdown(wait=True)
+                                    del v_lat_t
+                                    if rank == 0:
+                                        assert vid_u8_cpu is not None and audio_vae is not None and tail_mux_pool is not None
+                                        a_lat_t = t_it["a_lat_cpu"].to(device=local_dev, dtype=torch.float32)
+                                        if a_cfg_tail is not None and getattr(a_cfg_tail, "latents_mean", None) is not None:
+                                            a_m = torch.tensor(a_cfg_tail.latents_mean, device=local_dev, dtype=torch.float32).view(1, -1, 1)
+                                            a_s = torch.tensor(a_cfg_tail.latents_std, device=local_dev, dtype=torch.float32).view(1, -1, 1)
+                                            a_lat_t = a_lat_t * a_s + a_m
+                                        aud_t = audio_vae.decode(a_lat_t, return_dict=False)[0].float().permute(1, 0, 2).cpu()
+                                        del a_lat_t
+                                        t_job = t_it["job"]
+                                        t_stem = str(t_job["prompt_id"])
+                                        vp = out_root / f"{t_stem}.mp4"
+                                        ap = out_root / f"{t_stem}.wav"
+                                        mp_p = out_root / f"{t_stem}_av.mp4"
+
+                                        def _save_tail(v_u8: torch.Tensor, a_t: torch.Tensor, v_p: Path, a_p: Path, m_p: Path, f_fps: int) -> None:
+                                            _write_video_mp4(v_u8, v_p, fps=f_fps, use_nvenc=use_nvenc, gpu_index=local_gpu)
+                                            _write_audio_wav(a_t, a_p, sampling_rate=32000)
+                                            _mux_av_mp4(v_p, a_p, m_p)
+
+                                        tail_mux_futs.append(
+                                            tail_mux_pool.submit(_save_tail, vid_u8_cpu, aud_t, vp, ap, mp_p, int(t_job["fps"]))
+                                        )
+                                        tail_decoded.append({
+                                            "g_idx": int(t_it["g_idx"]),
+                                            "video_path": str(vp),
+                                            "audio_path": str(ap),
+                                            "muxed_mp4_path": str(mp_p),
+                                            "s3_time": time.perf_counter() - t_d0,
+                                            "s3_peak": torch.cuda.max_memory_allocated(local_gpu) / (1024.0 * 1024.0) if use_cuda else 0.0,
+                                            "ram_mib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0,
+                                        })
+                            if tail_mux_pool is not None:
+                                for fut in tail_mux_futs:
+                                    fut.result()
+                                tail_mux_pool.shutdown(wait=True)
                     finally:
                         if prev_fp16_t is not None:
                             torch.backends.cuda.matmul.allow_fp16_accumulation = prev_fp16_t

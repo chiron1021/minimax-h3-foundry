@@ -2353,6 +2353,8 @@ class LifecycleConfig:
     fused_adaln: bool = True
     host_ram_mode: str = "ring_buffer"
     ring_archive_manifest: Path | str | None = None
+    as_svd_override_checkpoint: Path | str | None = None
+    lora_b_override_checkpoint: Path | str | None = None
     use_nvenc: bool = True
     streaming_nvenc: bool = False
     audio_velocity_gain_schedule: tuple[float, ...] = ()
@@ -2396,6 +2398,7 @@ class BlockSwapManager:
         host_ram_mode: str = "ring_buffer",
         disk_ring_manifest: dict[str, Any] | None = None,
         disk_ring_bin_path: Path | str | None = None,
+        disk_ring_overrides: dict[tuple[int, str, str], torch.Tensor] | None = None,
         evict_page_cache: bool = True,
     ) -> None:
         self.num_resident_blocks = max(0, int(num_resident_blocks))
@@ -2403,11 +2406,12 @@ class BlockSwapManager:
         self.host_ram_mode = str(host_ram_mode or "ring_buffer")
         self._disk_ring_manifest = disk_ring_manifest
         self._disk_ring_bin_path = Path(disk_ring_bin_path) if disk_ring_bin_path is not None else None
+        self._disk_ring_overrides: dict[tuple[int, str, str], torch.Tensor] = dict(disk_ring_overrides or {})
         self._evict_page_cache = bool(evict_page_cache)
         self._disk_fd: int | None = None
         self._disk_ring_enabled: bool = False
         self._disk_block_records: dict[int, dict[str, Any]] = {}
-        self._disk_block_targets: dict[int, list[tuple[Any, torch.dtype, tuple[int, ...], int, int]]] = {}
+        self._disk_block_targets: dict[int, list[tuple[Any, torch.dtype, tuple[int, ...], int, int, torch.Tensor | None]]] = {}
         self._ring_slot_mvs: list[memoryview] = []
         self._handles: list[Any] = []
         self._offloaded_indices: list[int] = []
@@ -2464,8 +2468,10 @@ class BlockSwapManager:
         targets = self._disk_block_targets[idx]
         with torch.cuda.device(self.execution_device):
             with torch.cuda.stream(self._copy_stream):
-                for obj, dt, shape, rel_off, t_nbytes in targets:
-                    if t_nbytes == 0:
+                for obj, dt, shape, rel_off, t_nbytes, ov_t in targets:
+                    if ov_t is not None:
+                        obj.data = ov_t.to(device=self.execution_device, dtype=dt, non_blocking=True)
+                    elif t_nbytes == 0:
                         obj.data = torch.empty(shape, dtype=dt, device=self.execution_device)
                     else:
                         pin_view = ring_u8[rel_off : rel_off + t_nbytes].view(dt).view(shape)
@@ -2608,18 +2614,21 @@ class BlockSwapManager:
                 sub_lookup = dict(blk.named_modules())
                 p_map: dict[tuple[int, str], torch.Tensor] = {}
                 b_map: dict[tuple[int, str], torch.Tensor] = {}
-                targets: list[tuple[Any, torch.dtype, tuple[int, ...], int, int]] = []
+                targets: list[tuple[Any, torch.dtype, tuple[int, ...], int, int, torch.Tensor | None]] = []
                 for ent in rec["entries"]:
                     submod = sub_lookup[ent["sub"]]
                     dt = name_to_dtype[ent["dtype"]]
                     shape = tuple(int(s) for s in ent["shape"])
+                    ov_t = self._disk_ring_overrides.get((idx, ent["sub"], ent["attr"]))
+                    if ov_t is not None:
+                        shape = tuple(ov_t.shape)
                     stub = torch.empty(0, dtype=dt, device="cpu")
                     mid = id(submod)
                     if ent["is_param"]:
                         p_new = nn.Parameter(torch.empty(0, dtype=dt, device="cpu"), requires_grad=False)
                         setattr(submod, ent["attr"], p_new)
                         p_map[(mid, ent["attr"])] = stub
-                        targets.append((p_new, dt, shape, int(ent["rel_off"]), int(ent["nbytes"])))
+                        targets.append((p_new, dt, shape, int(ent["rel_off"]), int(ent["nbytes"]), ov_t))
                     else:
                         # Must use distinct Tensor object from `stub` so `b_new.data = gpu_t` never mutates `stub`!
                         b_holder = torch.empty(0, dtype=dt, device="cpu")
@@ -2630,7 +2639,7 @@ class BlockSwapManager:
                         )
                         b_new = getattr(submod, ent["attr"])
                         b_map[(mid, ent["attr"])] = stub
-                        targets.append((b_new, dt, shape, int(ent["rel_off"]), int(ent["nbytes"])))
+                        targets.append((b_new, dt, shape, int(ent["rel_off"]), int(ent["nbytes"]), ov_t))
                 self._cpu_shadows[idx] = (p_map, b_map)
                 self._disk_block_targets[idx] = targets
                 max_block_bytes = max(max_block_bytes, int(rec["nbytes"]))
@@ -3013,6 +3022,10 @@ class LifecyclePipeline:
                 cfg.decoder_only_vae_checkpoint = lc.get("decoder_only_vae_checkpoint") or mod.get("decoder_only_vae_checkpoint")
             if lc.get("ring_archive_manifest") is not None or mod.get("ring_archive_manifest") is not None:
                 cfg.ring_archive_manifest = lc.get("ring_archive_manifest") or mod.get("ring_archive_manifest")
+            if (mod.get("as_svd_override_checkpoint") or acc.get("as_svd_override_checkpoint")) is not None:
+                cfg.as_svd_override_checkpoint = mod.get("as_svd_override_checkpoint") or acc.get("as_svd_override_checkpoint")
+            if (mod.get("lora_b_override_checkpoint") or acc.get("lora_b_override_checkpoint")) is not None:
+                cfg.lora_b_override_checkpoint = mod.get("lora_b_override_checkpoint") or acc.get("lora_b_override_checkpoint")
             if lc.get("host_ram_mode") is not None:
                 cfg.host_ram_mode = str(lc["host_ram_mode"])
             if lc.get("use_nvenc") is not None:
@@ -3076,6 +3089,8 @@ class LifecyclePipeline:
                 fused_adaln=bool(lc.get("fused_adaln", True)),
                 host_ram_mode=str(lc.get("host_ram_mode", "ring_buffer")),
                 ring_archive_manifest=lc.get("ring_archive_manifest") or mod.get("ring_archive_manifest"),
+                as_svd_override_checkpoint=mod.get("as_svd_override_checkpoint") or acc.get("as_svd_override_checkpoint"),
+                lora_b_override_checkpoint=mod.get("lora_b_override_checkpoint") or acc.get("lora_b_override_checkpoint"),
                 use_nvenc=bool(lc.get("use_nvenc", True)),
                 streaming_nvenc=bool(lc.get("streaming_nvenc", False)),
                 audio_velocity_gain_schedule=tuple(float(g) for g in acc.get("audio_velocity_gain_schedule") or ()),
@@ -3303,6 +3318,32 @@ class LifecyclePipeline:
         if hasattr(torch, "float8_e4m3fn"):
             name_to_dtype["float8_e4m3fn"] = torch.float8_e4m3fn
 
+        # PROP-45 (Fix 45-2): Optional zero-copy override checkpoints (`as_svd_override_checkpoint` / `lora_b_override_checkpoint`)
+        ring_overrides: dict[tuple[int, str, str], torch.Tensor] = {}
+        as_ov_p = self._resolve_model_path(self.config.as_svd_override_checkpoint)
+        if as_ov_p is not None and as_ov_p.exists():
+            raw_as = torch.load(str(as_ov_p), map_location="cpu", weights_only=True)
+            as_layers = raw_as.get("layers", raw_as) if isinstance(raw_as, dict) else {}
+            for full_k, uv in as_layers.items():
+                if not isinstance(uv, dict) or not full_k.startswith("transformer_blocks."):
+                    continue
+                parts = full_k.split(".", 2)
+                if len(parts) == 3 and parts[1].isdigit():
+                    b_i, sub_k = int(parts[1]), parts[2]
+                    if "u" in uv and "v" in uv:
+                        ring_overrides[(b_i, sub_k, "as_svd_u")] = uv["u"].detach().cpu().contiguous()
+                        ring_overrides[(b_i, sub_k, "as_svd_v")] = uv["v"].detach().cpu().contiguous()
+        lb_ov_p = self._resolve_model_path(self.config.lora_b_override_checkpoint)
+        if lb_ov_p is not None and lb_ov_p.exists():
+            raw_lb = torch.load(str(lb_ov_p), map_location="cpu", weights_only=True)
+            lb_layers = raw_lb.get("layers", raw_lb) if isinstance(raw_lb, dict) else {}
+            for full_k, lb_t in lb_layers.items():
+                if not isinstance(lb_t, torch.Tensor) or not full_k.startswith("transformer_blocks."):
+                    continue
+                parts = full_k.split(".", 2)
+                if len(parts) == 3 and parts[1].isdigit():
+                    ring_overrides[(int(parts[1]), parts[2], "lora_b_buf")] = lb_t.detach().cpu().contiguous()
+
         if load_indices:
             max_b = (int(manifest.get("max_block_bytes", 0)) + 4095) & ~4095
             tmp_slot = torch.empty((max_b,), dtype=torch.uint8, pin_memory=(self.device.type == "cuda"))
@@ -3319,7 +3360,10 @@ class LifecyclePipeline:
                         dt = name_to_dtype[ent["dtype"]]
                         shape = tuple(int(s) for s in ent["shape"])
                         t_nbytes = int(ent["nbytes"])
-                        if t_nbytes == 0:
+                        ov_t = ring_overrides.get((idx, ent["sub"], ent["attr"]))
+                        if ov_t is not None:
+                            gpu_t = ov_t.to(device=self.device, dtype=dt)
+                        elif t_nbytes == 0:
                             gpu_t = torch.empty(shape, dtype=dt, device=self.device)
                         else:
                             rel_off = int(ent["rel_off"])
@@ -3340,6 +3384,7 @@ class LifecyclePipeline:
                 host_ram_mode="disk_ring_buffer",
                 disk_ring_manifest=manifest,
                 disk_ring_bin_path=bin_path,
+                disk_ring_overrides=ring_overrides,
             )
             self._block_swap_mgr.attach(model)
         _trim_host_heap()

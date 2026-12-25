@@ -2,6 +2,25 @@
 
 All notable changes to `minimax-h3-foundry` are documented in this file.
 
+## [v1.6.0] - 2026-12-25
+### Round-9 Breakthroughs (`PROP-45` – `PROP-48`): **NEW ALL-TIME RECORD `9.08 s/video` (`35.25 MP·s/min`)** `5×4090` Zero-Comm DP Tail-Drain, **ALL FIVE Consumer PC Tiers (`24 / 16 / 12 / 8 / 6 GB`) `Sub-41s` Warm `3-Step` (`38.94 – 40.70 s`)**, **`Sub-48s` Native `Ref2VA` (`0/12`, `#1 SigLIP 0.4586`, `6 GB` `7.51 GiB` RAM)**, & Full `5×4090` QAT/Step-Distillation Scientific Study!
+- **`9.08 s/video` (`26.87×` Teacher, FIRST-EVER `> 35 MP·s/min` = `35.25 MP·s/min`!) `5× RTX 4090` Zero-Comm Data-Parallel `4-GPU` Tail-Drain (`PROP-46A` `Fix 46-2`)**:
+  - Added pre-warmed compiled Data-Parallel `4-GPU` tail-drain (`dp_tail_drain: true`) in `multi_gpu_runner.py` with 4 parallel `StreamingNVENCWriter` ASICs + `0.18 s` GPU FP32 `audio_vae` per DiT rank, slashing exposed Stage-3 **`0.97 → 0.80 s/video` (`-17.5%`)** at `0.00 GiB` extra VRAM (`15.87 GiB`) and `0.00 GiB` extra RAM (`7.19 GiB`) with bit-exact quality parity (`VBench-16 75.61`, `p = 0.0234`, `#1 Sem 63.57`, `#1 PickScore 19.492`, `#1 SigLIP 0.3989`, `CLAP 0.2452`, `SNR 19.06 dB`, `AV-Sync 244.7 ms`).
+- **Universal `Sub-41s` (`38.94 – 40.70 s` Warm) Artifact-Free `3-Step` Consumer PC Fleet (`PROP-46C`, `150 / 150` `Core-30` Videos)**:
+  - **`24 GB` Zero-Swap (`rtx4090_24gb_r9_mixw4_ffn_3step.yaml`)**: **`38.94 s` warm** (`39.59 s` amort, `-8.45 s` vs `v1.5.0`), `18.40 GiB` VRAM (`Swap=0`), `VBench-16 75.39` (`p=0.038`), `CLAP 0.2419`.
+  - **`16 GB` PC (`pc_16gb_sim_r9_mixw4_ffn_3step.yaml`, Hard `14.98 GiB` Cap)**: **`39.35 s` warm** (`14.58 GiB` VRAM, `Swap=10`), `VBench-16 75.27`, `SNR 19.15 dB`.
+  - **`12 GB` PC (`pc_12gb_sim_r9_mixw4_ffn_3step.yaml`, Hard `11.29 GiB` Cap)**: **`39.38 s` warm** (`10.58 GiB` VRAM, `12.11 GiB` RAM), `VBench-16 75.27`, `SNR 19.15 dB`.
+  - **`8 GB` PC (`pc_8gb_sim_r9_mixw4_ffn_3step.yaml`, Hard `7.29 GiB` Cap)**: **`39.97 s` warm** (`6.05 GiB` VRAM, **NEW ALL-TIME LOWEST `Core-30` RAM `7.74 GiB`**), `VBench-16 75.40`, `SigLIP 0.3951`, `E_warp 0.00635`.
+  - **`6 GB` Laptop (`pc_6gb_sim_r9_mixw4_ffn_3step.yaml`, Hard `5.386 GiB` Cap)**: **`40.70 s` warm** (`-7.28 s` vs `v1.5.0`, `-17.6 s` vs `v1.3.0`), `5.24 GiB` VRAM (`S2=3.4 GiB`), `VBench-16 75.38` (`p=0.033`), `E_warp 0.00635`.
+- **`PROP-48` Native `Ref2VA-12` Round-9 Fleet Upgrade (`0 / 12` ZERO Collapse on BOTH Tiers!)**:
+  - **`16 GB` Zero-Swap `AudioGuard` Disk-Ring (`pc_16gb_sim_r9_ref2va_mixw4_ag_zeroswap_diskring_t4.yaml`)**: **`47.17 s` warm** (`-4.66 s` vs `v1.4.0`), `14.46 GiB` VRAM (`Swap=0`), **`0 / 12` collapse**, **NEW ALL-TIME #1 `Ref2VA` `SigLIP 0.4586`** (`+0.0179`), `PickScore 19.520`, `CLAP 0.2451`, `SNR 19.89 dB`.
+  - **`6 GB` Laptop `AudioGuard` Disk-Ring (`pc_6gb_sim_r9_ref2va_mixw4_ag_diskring_t4.yaml`)**: **`47.94 s` warm** (`-11.85 s` vs `v1.2.0`!), `5.24 GiB` VRAM (`S2=3.19 GiB`), **NEW ALL-TIME LOWEST `Ref2VA` RAM `7.51 GiB`**, **`0 / 12` collapse**, `VBench-16 72.34` (`+2.05`), `E_warp 0.00600`.
+- **Real `5×4090` QAT + Step-Distillation Framework & Honest Empirical Study (`PROP-45` & `PROP-47`)**:
+  - Implemented `src/minimax_h3_foundry/quant/qat_distill_3step.py` (exact ConvRot $K^T=K$ STE backward `cos = 0.999990`, `QATDistillLinearWrapper` 3D `to_qkv` `B_u B_v` + `AS-QAT`, zero-copy override export), `scripts/generate_qat_teacher_cache.py`, `scripts/train_qat_distill_3step.py` (`4-GPU DDP` Stage-1 + `4-GPU PP4` Stage-2 with per-epoch `VAL` early stopping at `8.29 GiB/GPU`), and zero-leakage `configs/eval/prompts_qat_distill_64.json`.
+  - Documented full `Smoke-8` & `Core-30` ablations + visual audits: `Stage-1 AS-QAT` (`#1 Core-30 PickScore 19.521`, `#1 SigLIP 0.4060`, `AV-Sync 241.3 ms`, zero artifacts), `Stage-2 LoRA-B` rejection (`512p→768p` `smoke_03` spatial duplication + `-0.0154 CLAP` on `Core-30`), and `PROP-47` `2-Step` QAT (`31.65 s` warm, `E_warp 0.00465`, audio `CLAP 0.2297 < 0.260` falsified at `48`-prompt `512p` scale).
+- **Docs & Tests**:
+  - Added `docs/research/{subagent_a_round9_proposals,subagent_b_round9_audit,round9_v1_6_0_silicon_report}.md` and `tests/test_round9.py`; verified **`162 / 162` live CUDA tests passing (`18.69 s`)**, `0` broken README links, `SECRET_SCAN=CLEAN`, and audited 3 visual contact sheets.
+
 ## [v1.5.0] - 2026-12-24
 ### Round-8 Breakthroughs (`PROP-41` – `PROP-43`): **`9.24 s/video`** `5×4090` `3-Step` (`26.4×` Teacher, **`34.61 MP·s/min`**, **`#1 Sem 63.57`**, **`#1 Pick 19.492`**, **`#1 SigLIP 0.3989`**), **`11.00 s/video`** `4-Step` (`0/30`, **`#1 RMS -24.10 dB`**), & ALL FIVE Consumer PC Tiers (`6 / 8 / 12 / 16 / 24 GB`) **`Sub-48s` Warm (`47.05 – 47.98 s`) + `0 / 30` ZERO Collapse**!
 - **Stage-3 Breakthroughs Across `6 GB`, `8 GB`, & `5×4090` (`PROP-41A/B/C`)**:

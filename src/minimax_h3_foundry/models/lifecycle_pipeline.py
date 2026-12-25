@@ -234,21 +234,61 @@ def compute_turbo8_3step_tail_sigmas(
 def compute_turbo8_2v4a_sigmas(
     video_shift: float = 12.0,
     audio_shift: float = 3.0,
+    v_mid_idx: int = 4,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """PROP-49: Asymmetric 2-Step Video + 4-Step Audio exact Turbo-8 knots.
+    """PROP-49 / PROP-54B: Asymmetric 2-Step Video + 4-Step Audio exact Turbo-8 knots.
 
-    Video executes full joint steps 0..1 on exact 2-step knots `[0, 4, 8]` (`sigma_v = [1.0, 0.9231, 0.0]`),
-    while Audio executes 4 steps on exact Turbo-8@4 `tail_b` knots `[0, 2, 5, 7, 8]` (`sigma_a = [1.0, 0.900, 0.643, 0.300, 0.0]`).
+    Video executes full joint steps 0..1 on exact 2-step knots `[0, v_mid_idx, 8]` (default `v_mid_idx=4 -> sigma_v1=0.9231`;
+    `v_mid_idx=5 -> 0.8780`; `v_mid_idx=6 -> 0.8000`), while Audio executes 4 steps on exact Turbo-8@4 `tail_b` knots `[0, 2, 5, 7, 8]`.
     Returns `(vid_sigmas, vid_timesteps, aud_sigmas, aud_timesteps, vid_ref_timesteps_for_text)`.
     """
     sig_v8, _ = compute_shifted_sigmas(8, video_shift)
     sig_a8, _ = compute_shifted_sigmas(8, audio_shift)
-    v_idx = [0, 4, 8, 8, 8]
+    vm = max(1, min(7, int(v_mid_idx)))
+    v_idx = [0, vm, 8, 8, 8]
     a_idx = [0, 2, 5, 7, 8]
     vid_sigmas = sig_v8[v_idx].contiguous()
     aud_sigmas = sig_a8[a_idx].contiguous()
     # Fix 49-2: Exact in-distribution video timestep corresponding to each audio knot `a_idx[:-1]` for Text AdaLN
     vid_ref_t = (1.0 - sig_v8[a_idx[:-1]]).contiguous()
+    return vid_sigmas, 1.0 - vid_sigmas[:-1], aud_sigmas, 1.0 - aud_sigmas[:-1], vid_ref_t
+
+
+def compute_turbo4_ref2va_2v4a_sigmas(
+    video_shift: float = 12.0,
+    audio_shift: float = 3.0,
+    v_mid_idx: int = 2,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """PROP-56 (Fix 56-2): Native Ref2VA Turbo-4 Asymmetric `2V + 4A` exact knots.
+
+    Audio runs all 4 native `Turbo-4` knots (`[1.0, 0.9000, 0.7500, 0.5000, 0.0]`), while Video runs
+    exact 2-step knots `[0, v_mid_idx, 4]` (`v_mid_idx=2 -> 0.9231`, `v_mid_idx=3 -> 0.8000`).
+    """
+    sig_v4, _ = compute_shifted_sigmas(4, video_shift)
+    sig_a4, _ = compute_shifted_sigmas(4, audio_shift)
+    vm = max(1, min(3, int(v_mid_idx)))
+    v_idx = [0, vm, 4, 4, 4]
+    vid_sigmas = sig_v4[v_idx].contiguous()
+    aud_sigmas = sig_a4.contiguous()
+    vid_ref_t = (1.0 - sig_v4[:-1]).contiguous()
+    return vid_sigmas, 1.0 - vid_sigmas[:-1], aud_sigmas, 1.0 - aud_sigmas[:-1], vid_ref_t
+
+
+def compute_turbo4_ref2va_3v4a_sigmas(
+    video_shift: float = 12.0,
+    audio_shift: float = 3.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """PROP-56B: Native Ref2VA Turbo-4 Asymmetric `3V + 4A` exact knots (`[1.0, 0.9231, 0.8000, 0.0]` V / all 4 native A).
+
+    Preserves the critical `sigma_v = 0.8000` sharpening knot of the 4-step Ref2VA LoRA (eliminating 2V blur!)
+    while running Step 3 as an Audio-Only `LogM-KV` micro-step (`-6 to -8 s` faster than 4-Step!).
+    """
+    sig_v4, _ = compute_shifted_sigmas(4, video_shift)
+    sig_a4, _ = compute_shifted_sigmas(4, audio_shift)
+    v_idx = [0, 2, 3, 4, 4]
+    vid_sigmas = sig_v4[v_idx].contiguous()
+    aud_sigmas = sig_a4.contiguous()
+    vid_ref_t = (1.0 - sig_v4[:-1]).contiguous()
     return vid_sigmas, 1.0 - vid_sigmas[:-1], aud_sigmas, 1.0 - aud_sigmas[:-1], vid_ref_t
 
 
@@ -319,7 +359,10 @@ def pool_vid_kv_logm(
 
 
 class LogMKVCache:
-    """PROP-49: Compact per-block spatially-pooled Video KV cache (`1.18 GiB` BF16 or `0.60 GiB` INT8)."""
+    """PROP-49 + PROP-56 (Fix 56-1): Compact per-block spatially-pooled Video KV cache (`1.18 GiB` BF16 or `0.60 GiB` INT8).
+
+    Supports both contiguous FL2VA (`n_cond_frames == 0`) and non-contiguous Ref2VA (`[Text | Cond-Ref-Video | Audio | Target-Video]`).
+    """
 
     def __init__(
         self,
@@ -332,28 +375,28 @@ class LogMKVCache:
         storage_dtype: str = "bf16",
         offload_cpu: bool = False,
         use_logm_bias: bool = True,
+        n_cond_frames: int = 0,
+        cond_start: int = 0,
+        aud_start: int = 0,
+        vid_start: int = 0,
     ) -> None:
         self.t_frames = int(t_frames)
+        self.n_cond_frames = max(0, int(n_cond_frames))
+        self.cond_start = int(cond_start)
+        self.aud_start = int(aud_start)
+        self.vid_start = int(vid_start)
         self.h_p = int(h_p)
         self.w_p = int(w_p)
         self.g_h, self.g_w, log_m_frame = compute_logm_spatial_grid(h_p, w_p, target_ph, target_pw)
-        self.n_vid_pool = int(self.t_frames * self.g_h * self.g_w)
-        self.log_m_vid = log_m_frame.repeat(self.t_frames) if use_logm_bias else torch.zeros((self.n_vid_pool,), dtype=torch.float32)
+        total_frames = self.n_cond_frames + self.t_frames
+        self.n_vid_pool = int(total_frames * self.g_h * self.g_w)
+        self.log_m_vid = log_m_frame.repeat(total_frames) if use_logm_bias else torch.zeros((self.n_vid_pool,), dtype=torch.float32)
         self.storage_dtype = str(storage_dtype or "bf16").lower()
         self.offload_cpu = bool(offload_cpu)
         self.use_logm_bias = bool(use_logm_bias)
         self.blocks: dict[int, tuple[Any, ...]] = {}
 
-    def store_block(self, blk_idx: int, k_vid_hnd: torch.Tensor, v_vid_hnd: torch.Tensor) -> None:
-        k_p, v_p = pool_vid_kv_logm(
-            k_vid_hnd,
-            v_vid_hnd,
-            t_frames=self.t_frames,
-            h_p=self.h_p,
-            w_p=self.w_p,
-            g_h=self.g_h,
-            g_w=self.g_w,
-        )
+    def _pack_pooled(self, blk_idx: int, k_p: torch.Tensor, v_p: torch.Tensor) -> None:
         if self.storage_dtype == "int8":
             ks = (k_p.float().abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-6).to(torch.float16)
             vs = (v_p.float().abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-6).to(torch.float16)
@@ -370,6 +413,44 @@ class LogMKVCache:
                 self.blocks[blk_idx] = (kb.cpu().pin_memory(), vb.cpu().pin_memory())
             else:
                 self.blocks[blk_idx] = (kb, vb)
+
+    def store_block(self, blk_idx: int, k_vid_hnd: torch.Tensor, v_vid_hnd: torch.Tensor) -> None:
+        k_p, v_p = pool_vid_kv_logm(
+            k_vid_hnd,
+            v_vid_hnd,
+            t_frames=self.t_frames,
+            h_p=self.h_p,
+            w_p=self.w_p,
+            g_h=self.g_h,
+            g_w=self.g_w,
+        )
+        self._pack_pooled(blk_idx, k_p, v_p)
+
+    def store_block_from_packed(self, blk_idx: int, k_hnd: torch.Tensor, v_hnd: torch.Tensor, fallback_ta_len: int = 0) -> None:
+        """PROP-56 (Fix 56-1): Pool both optional Cond-Ref-Video and Target-Video slices from full packed `[B, H, S, D]`."""
+        v_s = self.vid_start if self.vid_start > 0 else int(fallback_ta_len)
+        k_vp, v_vp = pool_vid_kv_logm(
+            k_hnd[:, :, v_s:],
+            v_hnd[:, :, v_s:],
+            t_frames=self.t_frames,
+            h_p=self.h_p,
+            w_p=self.w_p,
+            g_h=self.g_h,
+            g_w=self.g_w,
+        )
+        if self.n_cond_frames > 0 and self.aud_start > self.cond_start:
+            k_cp, v_cp = pool_vid_kv_logm(
+                k_hnd[:, :, self.cond_start : self.aud_start],
+                v_hnd[:, :, self.cond_start : self.aud_start],
+                t_frames=self.n_cond_frames,
+                h_p=self.h_p,
+                w_p=self.w_p,
+                g_h=self.g_h,
+                g_w=self.g_w,
+            )
+            k_vp = torch.cat([k_cp, k_vp], dim=2)
+            v_vp = torch.cat([v_cp, v_vp], dim=2)
+        self._pack_pooled(blk_idx, k_vp, v_vp)
 
     def fetch_block(self, blk_idx: int, device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
         rec = self.blocks[blk_idx]
@@ -508,6 +589,9 @@ def build_packed_sequence_layout(
         "text_indices": text_indices.to(device=dev),
         "num_condition_video_rows": num_condition_video_rows,
         "num_condition_audio_rows": num_condition_audio_rows,
+        "condition_start": int(condition_start),
+        "audio_start": int(audio_start),
+        "video_start": int(video_start),
     }
 
 
@@ -740,9 +824,9 @@ def _install_veda_attention_processors(
                         skip_b1 = True
                     out_dtype = q_hnd.dtype
                     logm_cap = getattr(attn, "_foundry_logm_kv_capture", None)
-                    if logm_cap is not None and ta_len > 0:
+                    if logm_cap is not None:
                         logm_cache_obj, blk_i_cap = logm_cap
-                        logm_cache_obj.store_block(blk_i_cap, k_hnd[:, :, ta_len:], v_hnd[:, :, ta_len:])
+                        logm_cache_obj.store_block_from_packed(blk_i_cap, k_hnd, v_hnd, fallback_ta_len=ta_len)
                     k_mult = float(getattr(attn, "_foundry_sparge_keep_mult", 1.0))
                     # PROP-40D: Reuse dead `q_hnd` in-place as output (-516.6 MiB!) instead of allocating `out_buf`!
                     out = veda(
@@ -817,9 +901,9 @@ def _install_veda_attention_processors(
                 del qkv
                 out_dtype = q_hnd.dtype
                 logm_cap = getattr(attn, "_foundry_logm_kv_capture", None)
-                if logm_cap is not None and ta_len > 0:
+                if logm_cap is not None:
                     logm_cache_obj, blk_i_cap = logm_cap
-                    logm_cache_obj.store_block(blk_i_cap, k_hnd[:, :, ta_len:], v_hnd[:, :, ta_len:])
+                    logm_cache_obj.store_block_from_packed(blk_i_cap, k_hnd, v_hnd, fallback_ta_len=ta_len)
                 k_mult = float(getattr(attn, "_foundry_sparge_keep_mult", 1.0))
                 out = veda(
                     q_hnd,
@@ -2656,18 +2740,39 @@ class BlockSwapManager:
         self._prefetched_idx: int | None = None
         self._blocks_ref: Any = None
         self._prev_done_event: Any = None
-        # PROP-22 Fix 22-1: 2-slot pinned ring buffer state
+        # PROP-22 Fix 22-1 + PROP-55A: 2-slot pinned CPU + GPU byte ring buffers + 8-slice intra-block parallel preadv
         self._ring_enabled: bool = False
         self._ring_slots: list[torch.Tensor] = []
+        self._gpu_ring_slots: list[torch.Tensor] = []
         self._slot_h2d_done: list[Any] = []
         self._prefetch_executor: Any = None
+        self._io_executor: Any = None
+        self._io_slices: int = 8
         self._prefetch_future: Any = None
         self._block_items: dict[int, list[tuple[Any, bool, str, torch.Tensor]]] = {}
 
     @staticmethod
-    def _preadv_exact(fd: int, buf_mv: memoryview, file_off: int, nbytes: int) -> None:
-        """PROP-26B (Fix 26-2): Zero-copy `os.preadv` loop directly into pinned `ring_u8` (0 bytes allocated)."""
+    def _preadv_exact(fd: int, buf_mv: memoryview, file_off: int, nbytes: int, io_executor: Any = None, n_slices: int = 8) -> None:
+        """PROP-26B + PROP-55A: Zero-copy parallel intra-block `os.preadv` directly into pinned `ring_u8` (`25.9 GiB/s` on ZFS, `0 MiB` extra RAM!)."""
         import os
+
+        if io_executor is not None and n_slices > 1 and nbytes >= 16 * 1024 * 1024:
+            chunk = ((nbytes + n_slices - 1) // n_slices + 4095) & ~4095
+            ranges = [(s, min(nbytes, s + chunk)) for s in range(0, nbytes, chunk)]
+
+            def _read_slice(se: tuple[int, int]) -> None:
+                s, e = se
+                got = s
+                while got < e:
+                    n = os.preadv(fd, [buf_mv[got:e]], file_off + got)
+                    if n <= 0:
+                        raise EOFError(f"Short preadv at offset {file_off + got}: expected {e}, got {got}")
+                    got += n
+
+            futs = [io_executor.submit(_read_slice, r) for r in ranges]
+            for f in futs:
+                f.result()
+            return
 
         got = 0
         while got < nbytes:
@@ -2677,7 +2782,7 @@ class BlockSwapManager:
             got += n
 
     def _stage_block_via_disk_ring_slot(self, idx: int, slot: int) -> None:
-        """PROP-26B: Stream block `idx` straight from NVMe/disk into `pinned_slot[slot]` -> GPU on `_copy_stream`."""
+        """PROP-26B + PROP-55A: 8-slice parallel `preadv` -> `pinned_slot[slot]` -> single contiguous DMA `gpu_ring_slot[slot]`!"""
         import os
 
         ev = self._slot_h2d_done[slot]
@@ -2690,7 +2795,7 @@ class BlockSwapManager:
         file_off = int(rec["file_off"])
         nbytes = int(rec["nbytes"])
         ring_u8 = self._ring_slots[slot]
-        self._preadv_exact(self._disk_fd, self._ring_slot_mvs[slot], file_off, nbytes)
+        self._preadv_exact(self._disk_fd, self._ring_slot_mvs[slot], file_off, nbytes, io_executor=self._io_executor, n_slices=self._io_slices)
 
         if self._evict_page_cache and hasattr(os, "posix_fadvise"):
             try:
@@ -2704,14 +2809,25 @@ class BlockSwapManager:
         targets = self._disk_block_targets[idx]
         with torch.cuda.device(self.execution_device):
             with torch.cuda.stream(self._copy_stream):
-                for obj, dt, shape, rel_off, t_nbytes, ov_t in targets:
-                    if ov_t is not None:
-                        obj.data = ov_t.to(device=self.execution_device, dtype=dt, non_blocking=True)
-                    elif t_nbytes == 0:
-                        obj.data = torch.empty(shape, dtype=dt, device=self.execution_device)
-                    else:
-                        pin_view = ring_u8[rel_off : rel_off + t_nbytes].view(dt).view(shape)
-                        obj.data = pin_view.to(self.execution_device, non_blocking=True)
+                gpu_u8 = self._gpu_ring_slots[slot] if len(self._gpu_ring_slots) > slot else None
+                if gpu_u8 is not None:
+                    gpu_u8[:nbytes].copy_(ring_u8[:nbytes], non_blocking=True)
+                    for obj, dt, shape, rel_off, t_nbytes, ov_t in targets:
+                        if ov_t is not None:
+                            obj.data = ov_t.to(device=self.execution_device, dtype=dt, non_blocking=True)
+                        elif t_nbytes == 0:
+                            obj.data = torch.empty(shape, dtype=dt, device=self.execution_device)
+                        else:
+                            obj.data = gpu_u8[rel_off : rel_off + t_nbytes].view(dt).view(shape)
+                else:
+                    for obj, dt, shape, rel_off, t_nbytes, ov_t in targets:
+                        if ov_t is not None:
+                            obj.data = ov_t.to(device=self.execution_device, dtype=dt, non_blocking=True)
+                        elif t_nbytes == 0:
+                            obj.data = torch.empty(shape, dtype=dt, device=self.execution_device)
+                        else:
+                            pin_view = ring_u8[rel_off : rel_off + t_nbytes].view(dt).view(shape)
+                            obj.data = pin_view.to(self.execution_device, non_blocking=True)
                 done_ev = torch.cuda.Event()
                 done_ev.record(self._copy_stream)
                 self._slot_h2d_done[slot] = done_ev
@@ -2925,6 +3041,13 @@ class BlockSwapManager:
                 torch.empty((aligned_cap,), dtype=torch.uint8, pin_memory=True),
             ]
             self._ring_slot_mvs = [memoryview(s.numpy()) for s in self._ring_slots]
+            if use_disk_ring:
+                with torch.cuda.device(self.execution_device):
+                    self._gpu_ring_slots = [
+                        torch.empty((aligned_cap,), dtype=torch.uint8, device=self.execution_device),
+                        torch.empty((aligned_cap,), dtype=torch.uint8, device=self.execution_device),
+                    ]
+                self._io_executor = ThreadPoolExecutor(max_workers=self._io_slices, thread_name_prefix="h3_io")
             self._slot_h2d_done = [None, None]
             self._prefetch_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3_swap")
             self._prefetch_future = None
@@ -3033,6 +3156,12 @@ class BlockSwapManager:
             except Exception:
                 pass
             self._prefetch_executor = None
+        if self._io_executor is not None:
+            try:
+                self._io_executor.shutdown(wait=True)
+            except Exception:
+                pass
+            self._io_executor = None
         if self._copy_stream is not None and torch.cuda.is_available():
             try:
                 self._copy_stream.synchronize()
@@ -3052,6 +3181,7 @@ class BlockSwapManager:
         self._disk_block_targets.clear()
         self._ring_slot_mvs.clear()
         self._ring_slots.clear()
+        self._gpu_ring_slots.clear()
         self._slot_h2d_done.clear()
         if self._disk_fd is not None:
             import os
@@ -4271,17 +4401,48 @@ class LifecyclePipeline:
                 self.config.video_shift, self.config.audio_shift
             )
             vid_ref_timesteps_for_text: torch.Tensor | None = None
-        elif schedule_preset in ("turbo8_2v4a", "turbo8_2v3a"):
-            exp_steps = 4 if schedule_preset == "turbo8_2v4a" else 3
+        elif schedule_preset in (
+            "turbo8_2v4a",
+            "turbo8_2v4a_k5",
+            "turbo8_2v4a_k6",
+            "turbo8_2v3a",
+            "turbo4_ref2va_2v4a",
+            "turbo4_ref2va_2v4a_k3",
+            "turbo4_ref2va_3v4a",
+        ):
+            exp_steps = 3 if schedule_preset == "turbo8_2v3a" else 4
             if steps != exp_steps:
                 raise ValueError(f"schedule_preset={schedule_preset!r} requires num_inference_steps={exp_steps}, got {steps}")
             lora_p = str((dit_cfg or {}).get("lora_checkpoint") or self.config.lora_checkpoint or "")
-            if lora_p and "8step" not in lora_p.lower():
+            if schedule_preset.startswith("turbo4_ref2va"):
+                if lora_p and "4step" not in lora_p.lower():
+                    raise ValueError(f"schedule_preset={schedule_preset!r} requires 4-step Ref2VA Turbo LoRA, got {lora_p!r}")
+            elif lora_p and "8step" not in lora_p.lower():
                 raise ValueError(
                     f"schedule_preset={schedule_preset!r} requires 8-step Turbo LoRA, got {lora_p!r}"
                 )
             if schedule_preset == "turbo8_2v4a":
                 vid_sigmas, vid_timesteps, aud_sigmas, aud_timesteps, vid_ref_timesteps_for_text = compute_turbo8_2v4a_sigmas(
+                    self.config.video_shift, self.config.audio_shift, v_mid_idx=4
+                )
+            elif schedule_preset == "turbo8_2v4a_k5":
+                vid_sigmas, vid_timesteps, aud_sigmas, aud_timesteps, vid_ref_timesteps_for_text = compute_turbo8_2v4a_sigmas(
+                    self.config.video_shift, self.config.audio_shift, v_mid_idx=5
+                )
+            elif schedule_preset == "turbo8_2v4a_k6":
+                vid_sigmas, vid_timesteps, aud_sigmas, aud_timesteps, vid_ref_timesteps_for_text = compute_turbo8_2v4a_sigmas(
+                    self.config.video_shift, self.config.audio_shift, v_mid_idx=6
+                )
+            elif schedule_preset == "turbo4_ref2va_2v4a":
+                vid_sigmas, vid_timesteps, aud_sigmas, aud_timesteps, vid_ref_timesteps_for_text = compute_turbo4_ref2va_2v4a_sigmas(
+                    self.config.video_shift, self.config.audio_shift, v_mid_idx=2
+                )
+            elif schedule_preset == "turbo4_ref2va_2v4a_k3":
+                vid_sigmas, vid_timesteps, aud_sigmas, aud_timesteps, vid_ref_timesteps_for_text = compute_turbo4_ref2va_2v4a_sigmas(
+                    self.config.video_shift, self.config.audio_shift, v_mid_idx=3
+                )
+            elif schedule_preset == "turbo4_ref2va_3v4a":
+                vid_sigmas, vid_timesteps, aud_sigmas, aud_timesteps, vid_ref_timesteps_for_text = compute_turbo4_ref2va_3v4a_sigmas(
                     self.config.video_shift, self.config.audio_shift
                 )
             else:
@@ -4611,7 +4772,16 @@ class LifecyclePipeline:
                     prev_x0_v: torch.Tensor | None = None
                     ms_beta = float(self.config.video_multistep_beta)
                     nyq_lam = float(self.config.video_nyquist_damp_lambda)
-                    is_asymmetric_logm = schedule_preset in ("turbo8_2v4a", "turbo8_2v3a")
+                    is_asymmetric_logm = schedule_preset in (
+                        "turbo8_2v4a",
+                        "turbo8_2v4a_k5",
+                        "turbo8_2v4a_k6",
+                        "turbo8_2v3a",
+                        "turbo4_ref2va_2v4a",
+                        "turbo4_ref2va_2v4a_k3",
+                        "turbo4_ref2va_3v4a",
+                    )
+                    logm_full_vid_steps = 3 if schedule_preset == "turbo4_ref2va_3v4a" else 2
                     logm_kv_cache: LogMKVCache | None = None
                     logm_cfg = dict(self.config.logm_kv_cfg or {})
                     if is_asymmetric_logm and blocks_list is not None:
@@ -4623,9 +4793,11 @@ class LifecyclePipeline:
                             p_w_sz = int(patch_size)
                         h_p_lat = latent_h // p_h_sz
                         w_p_lat = latent_w // p_w_sz
-                        t_vid_tot = int(v_idx.numel()) // max(1, h_p_lat * w_p_lat)
+                        rows_per_f = max(1, h_p_lat * w_p_lat)
+                        n_cond_f = int(num_cond_vid) // rows_per_f
+                        t_vid_target = max(1, (int(v_idx.numel()) - int(num_cond_vid)) // rows_per_f)
                         logm_kv_cache = LogMKVCache(
-                            t_frames=t_vid_tot,
+                            t_frames=t_vid_target,
                             h_p=h_p_lat,
                             w_p=w_p_lat,
                             target_ph=int(logm_cfg.get("target_ph", 6)),
@@ -4633,6 +4805,10 @@ class LifecyclePipeline:
                             storage_dtype=str(logm_cfg.get("storage_dtype", "bf16")),
                             offload_cpu=bool(logm_cfg.get("offload_cpu", self.config.vram_cap_mib <= 16000 and self.config.stage2_block_swap_blocks == 0)),
                             use_logm_bias=bool(logm_cfg.get("use_logm_bias", True)),
+                            n_cond_frames=n_cond_f,
+                            cond_start=int(layout.get("condition_start", 0)),
+                            aud_start=int(layout.get("audio_start", 0)),
+                            vid_start=int(layout.get("video_start", 0)),
                         )
                     logm_text_t_mode = str(logm_cfg.get("text_t_mode", "vid_ref"))
 
@@ -4693,7 +4869,7 @@ class LifecyclePipeline:
                         action = cache_mgr.decide_step_action(i) if cache_mgr is not None else "full_compute"
                         executed_action = "full_compute"
                         skip_video_euler = False
-                        if is_asymmetric_logm and i >= 2 and logm_kv_cache is not None:
+                        if is_asymmetric_logm and i >= logm_full_vid_steps and logm_kv_cache is not None:
                             executed_action = "audio_only_logm"
                             skip_video_euler = True
                             t_text_i = (
@@ -4772,7 +4948,7 @@ class LifecyclePipeline:
                                 else:
                                     sparge_ctx = nullcontext()
 
-                                capture_logm_now = bool(is_asymmetric_logm and i == 1 and logm_kv_cache is not None and blocks_list is not None)
+                                capture_logm_now = bool(is_asymmetric_logm and i == (logm_full_vid_steps - 1) and logm_kv_cache is not None and blocks_list is not None)
                                 if capture_logm_now:
                                     assert logm_kv_cache is not None and blocks_list is not None
                                     logm_kv_cache.clear()

@@ -228,6 +228,13 @@ def _benchmark_shard_worker(gpu_id: int, shard: list[dict[str, Any]]) -> list[di
     enforce_home_env()
     if not shard:
         return []
+    try:
+        import torch
+
+        if torch.cuda.is_available() and int(gpu_id) >= 0:
+            torch.cuda.set_device(int(gpu_id))
+    except Exception:
+        pass
     if len(shard) == 1:
         return [_execute_single_benchmark_item(shard[0], gpu_id)]
 

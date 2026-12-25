@@ -2,6 +2,24 @@
 
 All notable changes to `minimax-h3-foundry` are documented in this file.
 
+## [v1.8.0] - 2026-12-25
+### Round-11 Breakthroughs (`PROP-53` – `PROP-56B`): **NEW ALL-TIME RECORD `7.47 s/video` (`42.85 MP·s/min`, `6.95 GiB` RAM!)**, `25.9 GiB/s` `PROP-55A` 8-Slice `preadv` + GPU Slabs, **Universal `0 / 180` ZERO-Collapse FULL `2V + 4A` Fleet (`6 GB` Laptop `36.58 s`!)**, & Razor-Sharp `41.13 / 42.31 s` `0/12` `Ref2VA` `3V + 4A`!
+- **`7.47 s/video` (`42.85 MP·s/min`, `32.68×` Teacher, `6.95 GiB` RAM, `0 / 30` ZERO Collapse!) `5× RTX 4090` (`PROP-53A/B`)**:
+  - **`PROP-53B` (`Fix 51-2`)**: Unified spawned `GPU 0` Stage-1→Stage-3 worker encodes all `30` prompts concurrently while `GPUs 1..4` load `ring.bin` + DP Tail-Drain VAEs (`< 512 MiB` unload assert), slashing exposed Stage-1 **`0.34 → 0.035 s/video` (`-89.6%`)**!
+  - **`PROP-53A`**: Wave-packed `bs = 4` exact `BF16` `LogM-KV` audio micro-steps + grouped `dist.batch_isend_irecv` cut `S2 6.43 → 6.32 s/vid` while lifting `CLAP 0.2578 → 0.2584` and improving `AV-Sync 258.3 → 253.7 ms` (`VBench 75.89`, `p = 0.0155`, `#1 Sem 63.97`, `#1 SigLIP 0.4131`, `E_warp 0.00610`).
+- **`PROP-55A` (`25.89 GiB/s` 8-Slice Intra-Block Parallel `os.preadv` + 2-Slot GPU Byte Slabs) -> ALL FIVE Consumer PC Tiers Unified on FULL `2V + 4A` with `0 / 150` ZERO Collapse (`Sub-37s`!)**:
+  - `8`-slice intra-block parallel `os.preadv` (`13.1×` ZFS speedup `1.98 → 25.89 GiB/s`, `0 MiB` extra RAM!) + 2-slot persistent GPU byte slabs (`1` contiguous DMA/block) + `BF16` CPU-pinned `LogM-KV`:
+  - **`6 GB` Laptop (`pc_6gb_sim_r11_mixw4_ffn_2v4a_logm.yaml`, `Swap=46`)**: **`36.58 s` warm** (`-0.52 s` faster than `v1.7.0`'s `2V+3A` while running a FULL 4th audio step!), `5.24 GiB` VRAM, **`0 / 30` collapse** *(was `1/30`!)*, **`CLAP 0.2602` (`+0.0369`!)**, **`SNR 21.97 dB` (`+3.12 dB`!)**, `VBench 75.70` (`p = 0.0310`).
+  - **`8 GB` PC (`pc_8gb_sim_r11_mixw4_ffn_2v4a_logm.yaml`, `Swap=40`)**: **`35.58 s` warm** (`-0.87 s` faster than `v1.7.0`'s `2V+3A`!), `6.29 GiB` VRAM, **`0 / 30` collapse** *(was `1/30`!)*, **#1 `2V+4A` `CLAP 0.2607` (`+0.0372`!)**, **`SNR 21.97 dB` (`+3.12 dB`!)**.
+  - **`12 GB` PC (`pc_12gb_sim_r11_mixw4_ffn_2v4a_logm.yaml`, `Swap=26`)**: **`34.83 s` warm** (`-1.20 s` vs `v1.7.0`!), **`10.29 GiB` VRAM** (`-0.44 GiB`!), **`0 / 30` collapse**, **#1 `CLAP 0.2607`**, `SNR 21.97 dB`.
+  - **`16 GB` PC (`pc_16gb_sim_r11_mixw4_ffn_swap12_2v4a_logm.yaml`, `Swap=12`)**: **`34.07 s` warm**, **`14.29 GiB` VRAM**, **`0 / 30` collapse**, **cures `AudioGuard` `AV-Sync` anomaly (`324.3 → 266.0 ms`, `-58.3 ms`!)**, **#1 `CLAP 0.2607`**, `SNR 21.97 dB`.
+- **`PROP-56B` Razor-Sharp Native `Ref2VA` `3V + 4A` `LogM-KV` (`0 / 12` ZERO Collapse on BOTH Tiers!)**:
+  - Extended `LogMKVCache.store_block_from_packed()` (`Fix 56-1`) for non-contiguous `[Text | Cond-Ref-Video | Audio | Target-Video]` layouts + added `compute_turbo4_ref2va_3v4a_sigmas` after visual audit caught `2V` blur on `ref_01`:
+  - **`16 GB` Zero-Swap (`pc_16gb_sim_r11_ref2va_mixw4_ag_zeroswap_3v4a_logm.yaml`)**: **`41.13 s` warm** (`-6.04 s` vs `v1.6.0`!), `14.46 GiB` VRAM (`Swap=0`), **`0 / 12` collapse**, **NEW #1 `Ref2VA` `PickScore 19.530`**, **#1 `E_warp 0.00458` (`-30.8%`!)**, `CLAP 0.2564`, `SNR 21.18 dB`.
+  - **`6 GB` Laptop (`pc_6gb_sim_r11_ref2va_mixw4_ag_3v4a_logm.yaml`)**: **`42.31 s` warm** (`-5.63 s` vs `v1.6.0`!), `5.24 GiB` VRAM, `9.55 GiB` RAM, **`0 / 12` collapse**, `PickScore 19.475`, `SigLIP 0.4429`, `E_warp 0.00489`, `CLAP 0.2517`, `SNR 20.83 dB`.
+- **Falsifications, Fixes, Tests & Docs**:
+  - Fixed multi-GPU Triton device binding in `benchmark_suite.py` (`torch.cuda.set_device(int(gpu_id))`); honestly documented & reverted killed `PROP-53C` (`Direct-INT8 fc1/qkv/out LoRA`), `54A-1`, `54B-1` knot sweep, and blurry `Ref2VA 2V`; added `tests/test_round11.py` & `docs/research/{subagent_a_round11_proposals,subagent_b_round11_audit,round11_v1_8_0_silicon_report}.md`; verified **`171 / 171` live CUDA tests passing (`21.56 s`)**, `0` broken README links, `SECRET_SCAN=CLEAN`, and audited 3 visual contact sheets.
+
 ## [v1.7.0] - 2026-12-25
 ### Round-10 Breakthroughs (`PROP-49` – `PROP-51`): **NEW ALL-TIME WORLD RECORD `7.85 s/video` (`40.74 MP·s/min`, `31.1×` Teacher, `0/30` ZERO Collapse!)** via Asymmetric-NFE `LogM-KV` (`2V+4A`) + Minimax DP Tail-Drain V2, & **ALL FIVE Consumer PC Tiers `Sub-38s` (`32.41 – 37.10 s`, `16 GB` Zero-Swap `#1 VBench 76.02 / #1 E_warp 0.00579 / #1 SNR 23.26 dB`!)**
 - **`PROP-49` (`Asymmetric-NFE Modality-Decoupled Serving` via `LogM-KV` Spatially-Pooled Video Context — Zero Training!)**:

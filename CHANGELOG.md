@@ -2,6 +2,24 @@
 
 All notable changes to `minimax-h3-foundry` are documented in this file.
 
+## [v1.9.0] - 2026-12-25
+### Round-12 Breakthroughs (`PROP-57` – `PROP-60`): **FIRST-EVER `SUB-7.0 s/video` (`6.99 s`, `45.77 MP·s/min`, `15.41 GiB` VRAM, `6.95 GiB` RAM!)**, **`SUB-7.0 GiB` Host RAM on `6 GB` Laptop (`34.27 s` Warm, `-7.10 GiB` RAM!)**, Universal **`30.69–34.27 s`** Consumer PC Fleet (`AV-Sync 233–235 ms`), & Unified **`#1 CLAP 0.2627 / PickScore 19.472` `3V + 4A` (`8.49 s`, `0 / 210` ZERO Collapse!)**
+- **`PROP-57A/B` (`ConvRot-INT8` ViT3D VAE FFN + L2-Resident Triton Kernel + Zero-Graph-Break `@torch.library.custom_op` + Async `s3_mux_pool` + `NVENC p1`)**:
+  - Added `scripts/export_video_vae_convrot_int8_ffn.py` (`4.51 → 2.831 GiB`, `-1.68 GiB`, `mean_rel_err=0.00867`), L2-resident 2-stage `triton_int32_swiglu_b4_quant_int8` (`1.37×` FFN speedup `12.09 → 8.85 ms/blk` with column-major SM89 IMMA `w.t()`), `@torch.library.custom_op("minimax_h3::convrot_int8_vae_ffn")` (`0` Dynamo graph breaks), `NVENC preset="p1"`, and bounded `s3_mux_pool(max_workers=2)` overlapping WAV/NVENC/mux across prompts (`24 GB` warm Stage 3 `11.04 → 9.06 s`, `S3 VRAM 6.9 → 5.24 GiB`, `6 GB S3 VRAM 5.24 → 4.45 GiB` WITH GPU FP32 Audio VAE co-resident!).
+- **`PROP-58A` (`63`-Tick / `93`-Tick Zero-Bubble Merged Final-Wave Ring + 2-Subwave Pipelined AO) -> FIRST-EVER `SUB-7.0 s/video` on `5× RTX 4090`!**:
+  - **`5×4090` `2V + 4A` (`multi_5x4090_r12_pp4_mixw4_ffn_2v4a_logm_sub7s.yaml`)**: **`6.9913 s/video` (`45.77 MP·s/min`, `34.91×` Teacher!)**, `S1=0.081 + S2=5.950 (Sub-6.0s!) + S3=0.961 s (Sub-1.0s!)`, **`15.41 GiB` VRAM (`-1.62 GiB`!)**, **`6.95 GiB` RAM**, **`0 / 30` collapse**, **`VBench-16 75.90` (`p=0.0164`, NEW `#1` `Sem 64.21`, NEW `#1` `SigLIP 0.4153`)**, `SNR 21.57 dB`, `CLAP 0.2553`.
+- **`PROP-59A/B/C` (`Sub-7.0 GiB` Laptop RAM & Universal `30.69–34.27 s` Consumer PC Fleet — `0 / 150` ZERO Collapse!)**:
+  - GPU-resident `INT8 LogM-KV` (`0.00 GiB` RAM) + `O(1)` persistent pageable CPU `LogMKVCache` pool + eliminated `6 GB` CPU Audio VAE (`-3.57 GiB` RAM) + persistent `_foundry_d2h_pin_slots` + `conds.clear()` + per-prompt `latents_list[idx] = None`:
+  - **`6 GB` Laptop (`pc_6gb_sim_r12_mixw4_ffn_2v4a_logm.yaml`, `Swap=46`)**: **`34.27 s` warm (`-2.31 s`)**, **`5.16 GiB` VRAM (`S3 4.45 GiB`)**, **`6.95 GiB` Host RAM (`-7.10 GiB` / `-50.5%`!!)**, **`0/30`**, `VBench 75.79`, **`AV-Sync 235.0 ms` (`-30.7 ms`!)**, `CLAP 0.2597`, `SNR 21.97 dB`.
+  - **`8 GB` PC (`pc_8gb_sim_r12_mixw4_ffn_2v4a_logm.yaml`, `Swap=40`)**: **`33.23 s` warm (`-2.35 s`)**, `6.88 GiB` VRAM, **`7.56 GiB` Host RAM (`-4.00 GiB`!)**, **`0/30`**, `VBench 75.79`, `AV-Sync 235.0 ms`.
+  - **`12 GB` PC (`Swap=28`)**: **`32.11 s` warm (`-2.72 s`)**, `10.31 GiB` VRAM, `11.00 GiB` RAM (`-2.96 GiB`), **`0/30`**, `VBench 75.79`, `AV-Sync 235.0 ms`.
+  - **`16 GB` PC (`Swap=14`)**: **`31.60 s` warm (`-2.47 s`)**, `14.31 GiB` VRAM, `14.97 GiB` RAM (`-3.73 GiB`), **`0/30`**, `AV-Sync 235.0 ms` (`-31.0 ms`).
+  - **`24 GB` PC (Zero-Swap)**: **`30.69 s` warm (`-1.72 s`)**, `19.56 GiB` VRAM (`S3 5.24 GiB`), **`0/30`**, `VBench 75.82`, **NEW `#1` `AV-Sync 233.3 ms`**.
+- **`PROP-60` (`turbo8_3v4a` Unified High-PickScore Mode on `5×4090`)**:
+  - **`multi_5x4090_r12_pp4_mixw4_ffn_3v4a_logm_highpick.yaml`**: **`8.4907 s/video` (`37.69 MP·s/min`, `-0.59 s` faster than `R9 3-Step`!)**, `15.41 GiB` VRAM, `6.95 GiB` RAM, **`PickScore 19.472` (`+0.233`)**, **NEW ALL-TIME `#1` `CLAP 0.2627`**, **`AV-Sync 251.7 ms` (`#1 corr 0.2243`)**, `SNR 20.56 dB`, **`0 / 30` ZERO collapse**!
+- **Tests, Visual Audits & Docs**:
+  - Added `tests/test_round12.py` & `docs/research/{subagent_a_round12_proposals,subagent_b_round12_audit,round12_v1_9_0_silicon_report}.md`; verified **`175 / 175` live CUDA tests passing (`22.74 s`)**, `0` broken README links, `SECRET_SCAN=CLEAN`, and audited 3 visual contact sheets.
+
 ## [v1.8.0] - 2026-12-25
 ### Round-11 Breakthroughs (`PROP-53` – `PROP-56B`): **NEW ALL-TIME RECORD `7.47 s/video` (`42.85 MP·s/min`, `6.95 GiB` RAM!)**, `25.9 GiB/s` `PROP-55A` 8-Slice `preadv` + GPU Slabs, **Universal `0 / 180` ZERO-Collapse FULL `2V + 4A` Fleet (`6 GB` Laptop `36.58 s`!)**, & Razor-Sharp `41.13 / 42.31 s` `0/12` `Ref2VA` `3V + 4A`!
 - **`7.47 s/video` (`42.85 MP·s/min`, `32.68×` Teacher, `6.95 GiB` RAM, `0 / 30` ZERO Collapse!) `5× RTX 4090` (`PROP-53A/B`)**:

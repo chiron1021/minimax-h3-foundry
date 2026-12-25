@@ -616,14 +616,27 @@ class SingleGPURunner:
             if pipe._block_swap_mgr is not None:
                 pipe._block_swap_mgr.detach()
                 pipe._block_swap_mgr = None
+            if hasattr(pipe, "_persistent_logm_cpu_pool"):
+                pipe._persistent_logm_cpu_pool.clear()
+            conds.clear()
             release_stage_memory(pipe.components, ("transformer",), device=pipe.device)
             gc.collect()
+            try:
+                from minimax_h3_foundry.models.lifecycle_pipeline import _trim_host_heap
+
+                _trim_host_heap()
+            except Exception:
+                pass
             if torch is not None and torch.cuda.is_available():
                 torch.cuda.empty_cache()
                 check_stage_released(self.device_index, max_allowed_allocated_mib=512.0, strict=True)
 
-        # Phase 3: Batch Stage-3 decoding (load VAEs ONCE across shard!)
+        # Phase 3: Batch Stage-3 decoding (load VAEs ONCE + PROP-57B async s3_mux_pool + PROP-59C release!)
+        from concurrent.futures import ThreadPoolExecutor
+
         av_outs = []
+        mux_futs: list[Any] = []
+        s3_mux_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="h3_s3_mux")
         try:
             for idx, (it, lat) in enumerate(zip(prompt_items, latents_list)):
                 pid = str(it.get("id", f"sample_{idx:02d}"))
@@ -640,11 +653,26 @@ class SingleGPURunner:
                         "fps": fps,
                     },
                     unload_after=False,
+                    mux_executor=s3_mux_pool,
+                    pending_mux_futures=mux_futs,
                 )
                 s3_times[idx] = time.perf_counter() - t0
                 s3_peaks[idx] = _get_peak_gib()
                 av_outs.append(av_out)
+                # PROP-59C (Fix 59-2): Release prompt latents immediately after decode (-378 MiB across N=30!)
+                latents_list[idx] = None  # type: ignore[call-overload]
+            t_drain0 = time.perf_counter()
+            while mux_futs:
+                mux_futs.pop(0).result()
+            if n > 0:
+                s3_times[-1] += time.perf_counter() - t_drain0
         finally:
+            while mux_futs:
+                try:
+                    mux_futs.pop(0).result()
+                except Exception:
+                    pass
+            s3_mux_pool.shutdown(wait=True)
             release_stage_memory(pipe.components, ("video_vae", "audio_vae"), device=pipe.device)
             gc.collect()
             if torch is not None and torch.cuda.is_available():

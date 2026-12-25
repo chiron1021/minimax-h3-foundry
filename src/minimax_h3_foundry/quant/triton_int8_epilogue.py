@@ -175,6 +175,77 @@ if HAS_TRITON:
             tl.store(Q_ptr + row * stride_qm + off_k + offs, q)
 
     @triton.jit
+    def _int32_swiglu_b4_fp16_amax_kernel(
+        Acc_ptr,
+        XS_ptr,
+        WS_ptr,
+        Bias_ptr,
+        Rot_ptr,
+        OutS_ptr,
+        stride_am,
+        stride_rm,
+        M_orig,
+        K_mid,
+        HAS_BIAS: tl.constexpr,
+    ):
+        """PROP-57A (Fix 57-1 Stage 1): Single-read Int32 -> FP32 SwiGLU [h * silu(g)] -> B4^{⊗4} -> L2 FP16 + row scale."""
+        row = tl.program_id(0)
+        offs = tl.arange(0, 256)
+        if row >= M_orig:
+            tl.store(OutS_ptr + row, 1.0)
+            return
+
+        xs = tl.load(XS_ptr + row).to(tl.float32)
+        acc_row = Acc_ptr + row * stride_am
+        rot_row = Rot_ptr + row * stride_rm
+        row_max = 0.0
+        for off_k in range(0, K_mid, 256):
+            cols_h = off_k + offs
+            cols_g = K_mid + cols_h
+            ah = tl.load(acc_row + cols_h).to(tl.float32)
+            ag = tl.load(acc_row + cols_g).to(tl.float32)
+            wsh = tl.load(WS_ptr + cols_h).to(tl.float32)
+            wsg = tl.load(WS_ptr + cols_g).to(tl.float32)
+            h = ah * xs * wsh
+            g = ag * xs * wsg
+            if HAS_BIAS:
+                h = h + tl.load(Bias_ptr + cols_h).to(tl.float32)
+                g = g + tl.load(Bias_ptr + cols_g).to(tl.float32)
+            mid = h * (g * tl.sigmoid(g))
+            y = _b4_256_butterfly(mid)
+            row_max = tl.maximum(row_max, tl.max(tl.abs(y), axis=0))
+            tl.store(rot_row + cols_h, y.to(tl.float16))
+
+        scale = tl.maximum(row_max, 1e-6) / 127.0
+        tl.store(OutS_ptr + row, scale)
+
+    @triton.jit
+    def _quant_fp16_with_scale_kernel(
+        Rot_ptr,
+        S_ptr,
+        Q_ptr,
+        stride_rm,
+        stride_qm,
+        M_orig,
+        K_mid,
+        BLOCK_K: tl.constexpr,
+    ):
+        """PROP-57A (Fix 57-1 Stage 2): Coalesced L2-resident FP16 -> INT8 quantization using precomputed row scale."""
+        row = tl.program_id(0)
+        pid_k = tl.program_id(1)
+        cols = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+        mask = cols < K_mid
+        if row >= M_orig:
+            tl.store(Q_ptr + row * stride_qm + cols, tl.zeros([BLOCK_K], dtype=tl.int8), mask=mask)
+            return
+        scale = tl.load(S_ptr + row).to(tl.float32)
+        inv_scale = 1.0 / scale
+        y = tl.load(Rot_ptr + row * stride_rm + cols, mask=mask, other=0.0).to(tl.float32)
+        q = tl.extra.cuda.libdevice.rint(y * inv_scale)
+        q = tl.minimum(tl.maximum(q, -127.0), 127.0).to(tl.int8)
+        tl.store(Q_ptr + row * stride_qm + cols, q, mask=mask)
+
+    @triton.jit
     def _int32_rescale_epilogue_kernel(
         Acc_ptr,
         XS_ptr,
@@ -815,3 +886,66 @@ def triton_qkv_qknorm_rope_hnd_fwd(
         num_warps=4,
     )
     return q_out, k_out, v_out
+
+
+def triton_int32_swiglu_b4_quant_int8(
+    acc_i32: torch.Tensor,
+    x_scale: torch.Tensor,
+    w_scale: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    m_orig: int | None = None,
+    rot_buf: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """PROP-57A (Fix 57-1): L2-resident 2-stage fused Int32 -> SwiGLU -> B4^{⊗4} -> INT8 quant.
+
+    Reads `acc_i32` (`[M_pad, 2 * K_mid]`, int32) ONCE, computes `h * silu(g)` + exact `B4^{⊗4}`
+    in FP32 registers, stages rotated FP16 (`32 MiB` for `chunk_m=2048`, 100% L2-resident on RTX 4090)
+    with on-the-fly `row_amax`, and quantizes to `int8` `[M_pad, K_mid]` + `float32` `[M_pad]`.
+    """
+    m_pad, n_full = int(acc_i32.shape[0]), int(acc_i32.shape[1])
+    if n_full % 512 != 0:
+        raise ValueError(f"triton_int32_swiglu_b4_quant_int8 requires N % 512 == 0, got {n_full}")
+    k_mid = n_full // 2
+    m_valid = m_pad if m_orig is None else int(m_orig)
+    xs = x_scale.reshape(-1).contiguous()
+    ws = w_scale.reshape(-1).contiguous()
+    has_bias = bias is not None
+    b_ptr = bias.reshape(-1).contiguous() if has_bias else ws
+
+    if rot_buf is None or rot_buf.shape[0] < m_pad or rot_buf.shape[1] != k_mid or rot_buf.device != acc_i32.device:
+        rot_fp16 = torch.empty((m_pad, k_mid), dtype=torch.float16, device=acc_i32.device)
+    else:
+        rot_fp16 = rot_buf[:m_pad]
+
+    q_out = torch.empty((m_pad, k_mid), dtype=torch.int8, device=acc_i32.device)
+    s_out = torch.empty((m_pad,), dtype=torch.float32, device=acc_i32.device)
+
+    _int32_swiglu_b4_fp16_amax_kernel[(m_pad,)](
+        acc_i32,
+        xs,
+        ws,
+        b_ptr,
+        rot_fp16,
+        s_out,
+        acc_i32.stride(0),
+        rot_fp16.stride(0),
+        m_valid,
+        k_mid,
+        HAS_BIAS=has_bias,
+        num_warps=4,
+    )
+    block_k = 1024
+    _quant_fp16_with_scale_kernel[(m_pad, triton.cdiv(k_mid, block_k))](
+        rot_fp16,
+        s_out,
+        q_out,
+        rot_fp16.stride(0),
+        q_out.stride(0),
+        m_valid,
+        k_mid,
+        BLOCK_K=block_k,
+        num_warps=4,
+    )
+    return q_out, s_out
+

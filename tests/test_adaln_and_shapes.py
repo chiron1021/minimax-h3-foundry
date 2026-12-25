@@ -392,7 +392,7 @@ def test_20_nfe_single_pass_no_cfg_contract() -> None:
                 assert steps == 4 and "8step" in str(lora).lower()
             elif preset == "turbo8_3step_tail":
                 assert steps == 3 and "8step" in str(lora).lower()
-            elif preset in ("turbo8_2v4a", "turbo8_2v4a_k5", "turbo8_2v4a_k6"):
+            elif preset in ("turbo8_2v4a", "turbo8_2v4a_k5", "turbo8_2v4a_k6", "turbo8_3v4a"):
                 assert steps == 4 and "8step" in str(lora).lower()
             elif preset in ("turbo4_ref2va_2v4a", "turbo4_ref2va_2v4a_k3", "turbo4_ref2va_3v4a"):
                 assert steps == 4 and "4step" in str(lora).lower()

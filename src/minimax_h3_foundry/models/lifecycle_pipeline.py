@@ -307,6 +307,26 @@ def compute_turbo8_2v3a_sigmas(
     return vid_sigmas, 1.0 - vid_sigmas[:-1], aud_sigmas, 1.0 - aud_sigmas[:-1], vid_ref_t
 
 
+def compute_turbo8_3v4a_sigmas(
+    video_shift: float = 12.0,
+    audio_shift: float = 3.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """PROP-60: Unified High-PickScore Asymmetric `3V-Sparse + 4A` exact Turbo-8 knots.
+
+    Video executes 3 full joint steps on `[0, 4, 7, 8]` (`sigma_v = [1.0, 0.9231, 0.6316, 0.0]`, exact match
+    to R9 3-Step's `#1 PickScore 19.492` trajectory), while Audio executes 4 steps on `[0, 2, 5, 7, 8]`
+    (with only 1 Audio-Only `LogM-KV` step captured at cleaner `sigma_v = 0.6316`).
+    """
+    sig_v8, _ = compute_shifted_sigmas(8, video_shift)
+    sig_a8, _ = compute_shifted_sigmas(8, audio_shift)
+    v_idx = [0, 4, 7, 8, 8]
+    a_idx = [0, 2, 5, 7, 8]
+    vid_sigmas = sig_v8[v_idx].contiguous()
+    aud_sigmas = sig_a8[a_idx].contiguous()
+    vid_ref_t = (1.0 - sig_v8[a_idx[:-1]]).contiguous()
+    return vid_sigmas, 1.0 - vid_sigmas[:-1], aud_sigmas, 1.0 - aud_sigmas[:-1], vid_ref_t
+
+
 def compute_logm_spatial_grid(h_p: int, w_p: int, target_ph: int = 6, target_pw: int = 7) -> tuple[int, int, torch.Tensor]:
     """PROP-49 (Fix 49-1): Dynamic adaptive spatial grid `(g_h, g_w)` & exact per-cell log-multiplicity bias `ln(M_j)`."""
     g_h = min(int(h_p), max(1, int(round(float(h_p) / float(target_ph)))))
@@ -379,6 +399,7 @@ class LogMKVCache:
         cond_start: int = 0,
         aud_start: int = 0,
         vid_start: int = 0,
+        cpu_pool: dict[str, Any] | None = None,
     ) -> None:
         self.t_frames = int(t_frames)
         self.n_cond_frames = max(0, int(n_cond_frames))
@@ -394,7 +415,30 @@ class LogMKVCache:
         self.storage_dtype = str(storage_dtype or "bf16").lower()
         self.offload_cpu = bool(offload_cpu)
         self.use_logm_bias = bool(use_logm_bias)
+        self.cpu_pool = cpu_pool
         self.blocks: dict[int, tuple[Any, ...]] = {}
+
+    def _copy_to_persistent_cpu(self, key: str, src: torch.Tensor) -> torch.Tensor:
+        """PROP-59A (Fix 59-1): O(1) persistent pageable CPU buffer (ZERO per-prompt `cudaHostAlloc` churn!)."""
+        assert self.cpu_pool is not None
+        store = self.cpu_pool.setdefault("tensors", {})
+        dst = store.get(key)
+        if dst is None or tuple(dst.shape) != tuple(src.shape) or dst.dtype != src.dtype:
+            dst = torch.empty(src.shape, dtype=src.dtype, device="cpu", pin_memory=False)
+            store[key] = dst
+        if src.is_cuda:
+            # Reuse ONE tiny pinned bounce buffer per dtype/shape so D2H is fast without pinning 50 blocks!
+            b_key = (tuple(src.shape), src.dtype)
+            b_store = self.cpu_pool.setdefault("bounce", {})
+            bounce = b_store.get(b_key)
+            if bounce is None:
+                bounce = torch.empty(src.shape, dtype=src.dtype, device="cpu", pin_memory=True)
+                b_store[b_key] = bounce
+            bounce.copy_(src, non_blocking=False)
+            dst.copy_(bounce)
+        else:
+            dst.copy_(src)
+        return dst
 
     def _pack_pooled(self, blk_idx: int, k_p: torch.Tensor, v_p: torch.Tensor) -> None:
         if self.storage_dtype == "int8":
@@ -403,14 +447,28 @@ class LogMKVCache:
             kq = torch.clamp(torch.round(k_p.float() / ks.float()), -127, 127).to(torch.int8)
             vq = torch.clamp(torch.round(v_p.float() / vs.float()), -127, 127).to(torch.int8)
             if self.offload_cpu:
-                self.blocks[blk_idx] = (kq.cpu().pin_memory(), ks.cpu().pin_memory(), vq.cpu().pin_memory(), vs.cpu().pin_memory())
+                if self.cpu_pool is not None:
+                    self.blocks[blk_idx] = (
+                        self._copy_to_persistent_cpu(f"kq_{blk_idx}", kq),
+                        self._copy_to_persistent_cpu(f"ks_{blk_idx}", ks),
+                        self._copy_to_persistent_cpu(f"vq_{blk_idx}", vq),
+                        self._copy_to_persistent_cpu(f"vs_{blk_idx}", vs),
+                    )
+                else:
+                    self.blocks[blk_idx] = (kq.cpu(), ks.cpu(), vq.cpu(), vs.cpu())
             else:
                 self.blocks[blk_idx] = (kq, ks, vq, vs)
         else:
             kb = k_p.to(torch.bfloat16)
             vb = v_p.to(torch.bfloat16)
             if self.offload_cpu:
-                self.blocks[blk_idx] = (kb.cpu().pin_memory(), vb.cpu().pin_memory())
+                if self.cpu_pool is not None:
+                    self.blocks[blk_idx] = (
+                        self._copy_to_persistent_cpu(f"kb_{blk_idx}", kb),
+                        self._copy_to_persistent_cpu(f"vb_{blk_idx}", vb),
+                    )
+                else:
+                    self.blocks[blk_idx] = (kb.cpu(), vb.cpu())
             else:
                 self.blocks[blk_idx] = (kb, vb)
 
@@ -1868,7 +1926,7 @@ class StreamingNVENCWriter:
                 stream = container.add_stream("h264_nvenc", rate=self.fps)
                 stream.height, stream.width = h, w
                 stream.pix_fmt = "yuv420p"
-                stream.options = {"preset": "p4", "cq": "19", "gpu": str(self.gpu_index)}
+                stream.options = {"preset": "p1", "cq": "19", "gpu": str(self.gpu_index)}
                 return stream
             except Exception:
                 pass
@@ -2058,7 +2116,15 @@ def _decode_video_streaming_uint8(
     # PROP-41B (Fix 41-2): 2-slot pinned async D2H stream ring overlapping chunk D2H with next _decode_clip!
     use_async_d2h = z.is_cuda and torch.cuda.is_available()
     d2h_stream = torch.cuda.Stream(device=z.device) if use_async_d2h else None
-    pin_slots: list[torch.Tensor | None] = [None, None]
+    # PROP-59C: Hoist persistent D2H pinned staging slots onto `video_vae` (136 MiB O(1) across all N prompts!)
+    pin_slots_cached = getattr(video_vae, "_foundry_d2h_pin_slots", None)
+    if pin_slots_cached is None or not isinstance(pin_slots_cached, list) or len(pin_slots_cached) != 2:
+        pin_slots_cached = [None, None]
+        try:
+            video_vae._foundry_d2h_pin_slots = pin_slots_cached
+        except Exception:
+            pass
+    pin_slots: list[torch.Tensor | None] = pin_slots_cached
     slot_events: list[torch.cuda.Event | None] = [None, None]
     pending_slot: list[tuple[int, int] | None] = [None]  # (slot_idx, n_frames)
     next_slot_idx = 0
@@ -2103,7 +2169,7 @@ def _decode_video_streaming_uint8(
             _flush_pending()
             s_idx = next_slot_idx
             next_slot_idx ^= 1
-            shape_need = (n_f, int(u8_dev.shape[1]), int(u8_dev.shape[2]), int(u8_dev.shape[3]))
+            shape_need = (max(22, n_f), int(u8_dev.shape[1]), int(u8_dev.shape[2]), int(u8_dev.shape[3]))
             cur_slot = pin_slots[s_idx]
             if cur_slot is None or cur_slot.shape[0] < n_f or cur_slot.shape[1:] != shape_need[1:]:
                 pin_slots[s_idx] = torch.empty(shape_need, dtype=torch.uint8, pin_memory=True)
@@ -2436,6 +2502,184 @@ def _install_fp8_video_vae_decoder_weights(video_vae: nn.Module, sd: dict[str, t
     return installed
 
 
+_VAE_FFN_ROT_BUF_CACHE: dict[tuple[int, int, int], torch.Tensor] = {}
+
+
+def _convrot_int8_vae_ffn_impl(
+    x: torch.Tensor,
+    w1_q: torch.Tensor,
+    w1_scale: torch.Tensor,
+    b1: torch.Tensor | None,
+    w2_q: torch.Tensor,
+    w2_scale: torch.Tensor,
+    b2: torch.Tensor | None,
+    chunk_m: int,
+) -> torch.Tensor:
+    """PROP-57A (Fix 57-1): Chunked L2-resident ConvRot-INT8 (B4, bs=256) ViT3D VAE FFN."""
+    orig_shape = x.shape
+    k_in = int(orig_shape[-1])
+    x_2d = x.reshape(-1, k_in)
+    m_total = int(x_2d.shape[0])
+    k_mid = int(w2_q.shape[1])
+
+    from minimax_h3_foundry.quant.triton_int8_epilogue import (
+        HAS_TRITON,
+        triton_fused_b4_quant_int8,
+        triton_int32_rescale_epilogue,
+        triton_int32_swiglu_b4_quant_int8,
+    )
+
+    if x_2d.is_cuda and HAS_TRITON:
+        # Column-major views (`t()`, NOT `.contiguous()`) unlock SM89 565 TOPS IMMA cuBLASLt!
+        w1_t = w1_q.t()
+        w2_t = w2_q.t()
+        cm = max(256, int(chunk_m))
+        cm = (cm + 7) // 8 * 8
+        dev_idx = int(x_2d.device.index or 0)
+        buf_key = (dev_idx, cm, k_mid)
+        rot_buf = _VAE_FFN_ROT_BUF_CACHE.get(buf_key)
+        if rot_buf is None or rot_buf.device != x_2d.device:
+            rot_buf = torch.empty((cm, k_mid), dtype=torch.float16, device=x_2d.device)
+            _VAE_FFN_ROT_BUF_CACHE[buf_key] = rot_buf
+        out_2d = torch.empty((m_total, k_in), dtype=x_2d.dtype, device=x_2d.device)
+        for s in range(0, m_total, cm):
+            e = min(s + cm, m_total)
+            m_cur = e - s
+            qx1, s1 = triton_fused_b4_quant_int8(x_2d[s:e])
+            acc1 = torch._int_mm(qx1, w1_t)
+            qx2, s2 = triton_int32_swiglu_b4_quant_int8(acc1, s1, w1_scale, b1, m_orig=m_cur, rot_buf=rot_buf)
+            acc2 = torch._int_mm(qx2, w2_t)
+            triton_int32_rescale_epilogue(acc2, s2, w2_scale, b2, out_buf=out_2d[s:e], m_valid=m_cur)
+        return out_2d.view(orig_shape)
+
+    # Exact CPU/fallback reference path
+    from minimax_h3_foundry.quant.convrot import comfy_b4_kronecker_matrix
+
+    b4 = comfy_b4_kronecker_matrix(256, dtype=torch.float32, device=x_2d.device)
+    x_rot = (x_2d.float().reshape(m_total, k_in // 256, 256) @ b4).reshape(m_total, k_in)
+    w1_deq = w1_q.float() * w1_scale.float().unsqueeze(1)
+    fc1 = torch.nn.functional.linear(x_rot, w1_deq, b1.float() if b1 is not None else None)
+    h, g = fc1.chunk(2, dim=-1)
+    mid = h * torch.nn.functional.silu(g)
+    mid_rot = (mid.reshape(m_total, k_mid // 256, 256) @ b4).reshape(m_total, k_mid)
+    w2_deq = w2_q.float() * w2_scale.float().unsqueeze(1)
+    out = torch.nn.functional.linear(mid_rot, w2_deq, b2.float() if b2 is not None else None)
+    return out.to(x.dtype).view(orig_shape)
+
+
+_HAS_CONVROT_VAE_CUSTOM_OP = False
+if hasattr(torch, "library") and hasattr(torch.library, "custom_op"):
+    try:
+
+        @torch.library.custom_op("minimax_h3::convrot_int8_vae_ffn", mutates_args=())
+        def _convrot_int8_vae_ffn_op(
+            x: torch.Tensor,
+            w1_q: torch.Tensor,
+            w1_scale: torch.Tensor,
+            b1: torch.Tensor | None,
+            w2_q: torch.Tensor,
+            w2_scale: torch.Tensor,
+            b2: torch.Tensor | None,
+            chunk_m: int,
+        ) -> torch.Tensor:
+            return _convrot_int8_vae_ffn_impl(x, w1_q, w1_scale, b1, w2_q, w2_scale, b2, chunk_m)
+
+        @_convrot_int8_vae_ffn_op.register_fake
+        def _convrot_int8_vae_ffn_fake(
+            x: torch.Tensor,
+            w1_q: torch.Tensor,
+            w1_scale: torch.Tensor,
+            b1: torch.Tensor | None,
+            w2_q: torch.Tensor,
+            w2_scale: torch.Tensor,
+            b2: torch.Tensor | None,
+            chunk_m: int,
+        ) -> torch.Tensor:
+            return torch.empty_like(x)
+
+        _HAS_CONVROT_VAE_CUSTOM_OP = True
+    except Exception:
+        _HAS_CONVROT_VAE_CUSTOM_OP = False
+
+
+class _ConvRotInt8VAEFFN(nn.Module):
+    """PROP-57A (Fix 57-1/57-2): Zero-graph-break ConvRot-INT8 (B4, bs=256) ViT3D VAE FFN module."""
+
+    def __init__(
+        self,
+        w1_q: torch.Tensor,
+        w1_scale: torch.Tensor,
+        b1: torch.Tensor | None,
+        w2_q: torch.Tensor,
+        w2_scale: torch.Tensor,
+        b2: torch.Tensor | None,
+        *,
+        chunk_m: int = 4096,
+    ) -> None:
+        super().__init__()
+        self.register_buffer("w1_q", w1_q.contiguous())
+        self.register_buffer("w1_scale", w1_scale.to(torch.float32).contiguous())
+        self.register_buffer("b1", b1.to(torch.float32).contiguous() if b1 is not None else None)
+        self.register_buffer("w2_q", w2_q.contiguous())
+        self.register_buffer("w2_scale", w2_scale.to(torch.float32).contiguous())
+        self.register_buffer("b2", b2.to(torch.float32).contiguous() if b2 is not None else None)
+        self.chunk_m = int(chunk_m)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if _HAS_CONVROT_VAE_CUSTOM_OP:
+            return torch.ops.minimax_h3.convrot_int8_vae_ffn(
+                x, self.w1_q, self.w1_scale, self.b1, self.w2_q, self.w2_scale, self.b2, self.chunk_m
+            )
+        return _convrot_int8_vae_ffn_impl(
+            x, self.w1_q, self.w1_scale, self.b1, self.w2_q, self.w2_scale, self.b2, self.chunk_m
+        )
+
+
+def _install_convrot_int8_vae_ffn(
+    video_vae: nn.Module, sd: dict[str, torch.Tensor], *, chunk_m: int = 4096
+) -> int:
+    """PROP-57A: Install pre-exported ConvRot-INT8 FFN weights into `video_vae.decoder.transformer_blocks`."""
+    ffn_prefixes: set[str] = set()
+    for k in sd.keys():
+        if k.endswith(".ff.net.0.proj.__convrot_int8_scale__"):
+            ffn_prefixes.add(k[: -len(".ff.net.0.proj.__convrot_int8_scale__")])
+
+    skip_keys: set[str] = set()
+    for pref in ffn_prefixes:
+        for suf in (
+            ".ff.net.0.proj.weight",
+            ".ff.net.0.proj.__convrot_int8_scale__",
+            ".ff.net.0.proj.bias",
+            ".ff.net.2.weight",
+            ".ff.net.2.__convrot_int8_scale__",
+            ".ff.net.2.bias",
+        ):
+            skip_keys.add(pref + suf)
+
+    non_ffn_sd = {k: v for k, v in sd.items() if k not in skip_keys}
+    video_vae.load_state_dict(non_ffn_sd, strict=False, assign=True)
+
+    installed = 0
+    for pref in sorted(ffn_prefixes):
+        parts = pref.split(".")
+        blk_mod: nn.Module = video_vae
+        for p in parts:
+            blk_mod = getattr(blk_mod, p)
+        ff_mod = _ConvRotInt8VAEFFN(
+            sd[f"{pref}.ff.net.0.proj.weight"],
+            sd[f"{pref}.ff.net.0.proj.__convrot_int8_scale__"],
+            sd.get(f"{pref}.ff.net.0.proj.bias"),
+            sd[f"{pref}.ff.net.2.weight"],
+            sd[f"{pref}.ff.net.2.__convrot_int8_scale__"],
+            sd.get(f"{pref}.ff.net.2.bias"),
+            chunk_m=chunk_m,
+        )
+        setattr(blk_mod, "ff", ff_mod)
+        installed += 1
+    video_vae._foundry_has_convrot_int8_ffn = installed > 0
+    return installed
+
+
 def _write_video_mp4(
     frames_tchw_01: torch.Tensor | np.ndarray,
     video_path: Path,
@@ -2474,7 +2718,7 @@ def _write_video_mp4(
                 stream = container.add_stream("h264_nvenc", rate=fps)
                 stream.height, stream.width = h, w
                 stream.pix_fmt = "yuv420p"
-                stream.options = {"preset": "p4", "cq": "19", "gpu": str(int(gpu_index))}
+                stream.options = {"preset": "p1", "cq": "19", "gpu": str(int(gpu_index))}
                 for frame_np in frames_u8:
                     frame = av.VideoFrame.from_ndarray(frame_np, format="rgb24")
                     for packet in stream.encode(frame):
@@ -4001,7 +4245,10 @@ class LifecyclePipeline:
             except Exception:
                 video_vae = AutoencoderKLMiniMaxH3.from_config(vae_cfg_dict)
             sd = load_file(str(dec_ckpt), device="cpu")
-            if any(k.endswith(".__fp8_scale__") for k in sd.keys()):
+            if any(k.endswith(".__convrot_int8_scale__") for k in sd.keys()):
+                vae_ffn_cm = 1024 if self.config.vram_cap_mib <= 6400 else 4096
+                _install_convrot_int8_vae_ffn(video_vae, sd, chunk_m=vae_ffn_cm)
+            elif any(k.endswith(".__fp8_scale__") for k in sd.keys()):
                 _install_fp8_video_vae_decoder_weights(video_vae, sd)
             else:
                 video_vae.load_state_dict(sd, strict=False, assign=True)
@@ -4406,6 +4653,7 @@ class LifecyclePipeline:
             "turbo8_2v4a_k5",
             "turbo8_2v4a_k6",
             "turbo8_2v3a",
+            "turbo8_3v4a",
             "turbo4_ref2va_2v4a",
             "turbo4_ref2va_2v4a_k3",
             "turbo4_ref2va_3v4a",
@@ -4432,6 +4680,10 @@ class LifecyclePipeline:
             elif schedule_preset == "turbo8_2v4a_k6":
                 vid_sigmas, vid_timesteps, aud_sigmas, aud_timesteps, vid_ref_timesteps_for_text = compute_turbo8_2v4a_sigmas(
                     self.config.video_shift, self.config.audio_shift, v_mid_idx=6
+                )
+            elif schedule_preset == "turbo8_3v4a":
+                vid_sigmas, vid_timesteps, aud_sigmas, aud_timesteps, vid_ref_timesteps_for_text = compute_turbo8_3v4a_sigmas(
+                    self.config.video_shift, self.config.audio_shift
                 )
             elif schedule_preset == "turbo4_ref2va_2v4a":
                 vid_sigmas, vid_timesteps, aud_sigmas, aud_timesteps, vid_ref_timesteps_for_text = compute_turbo4_ref2va_2v4a_sigmas(
@@ -4777,11 +5029,12 @@ class LifecyclePipeline:
                         "turbo8_2v4a_k5",
                         "turbo8_2v4a_k6",
                         "turbo8_2v3a",
+                        "turbo8_3v4a",
                         "turbo4_ref2va_2v4a",
                         "turbo4_ref2va_2v4a_k3",
                         "turbo4_ref2va_3v4a",
                     )
-                    logm_full_vid_steps = 3 if schedule_preset == "turbo4_ref2va_3v4a" else 2
+                    logm_full_vid_steps = 3 if schedule_preset in ("turbo4_ref2va_3v4a", "turbo8_3v4a") else 2
                     logm_kv_cache: LogMKVCache | None = None
                     logm_cfg = dict(self.config.logm_kv_cfg or {})
                     if is_asymmetric_logm and blocks_list is not None:
@@ -4796,6 +5049,8 @@ class LifecyclePipeline:
                         rows_per_f = max(1, h_p_lat * w_p_lat)
                         n_cond_f = int(num_cond_vid) // rows_per_f
                         t_vid_target = max(1, (int(v_idx.numel()) - int(num_cond_vid)) // rows_per_f)
+                        if not hasattr(self, "_persistent_logm_cpu_pool"):
+                            self._persistent_logm_cpu_pool: dict[str, Any] = {}
                         logm_kv_cache = LogMKVCache(
                             t_frames=t_vid_target,
                             h_p=h_p_lat,
@@ -4809,6 +5064,7 @@ class LifecyclePipeline:
                             cond_start=int(layout.get("condition_start", 0)),
                             aud_start=int(layout.get("audio_start", 0)),
                             vid_start=int(layout.get("video_start", 0)),
+                            cpu_pool=self._persistent_logm_cpu_pool,
                         )
                     logm_text_t_mode = str(logm_cfg.get("text_t_mode", "vid_ref"))
 
@@ -5134,39 +5390,46 @@ class LifecyclePipeline:
         vae_cfg: dict[str, Any] | None = None,
         output_stem: str | None = None,
         unload_after: bool = True,
+        mux_executor: Any | None = None,
+        pending_mux_futures: list[Any] | None = None,
     ) -> AVOutput:
         """Stage 3: Latent/pixel normalization + Tiled Visual VAE + strict FP32 Audio VAE + media write.
 
-        PROP-41A (Fix 41-1):
-        - On `8 GB` (`6400 < vram_cap_mib <= 9000`): keeps compiled `tile_bsz=2` `video_vae` + FP32 `audio_vae`
-          permanently GPU-resident across prompts when `unload_after=False` (`~5.6 GiB <= 7.29 GiB`, `-7.8 s`!).
-        - On `6 GB` (`vram_cap_mib <= 6400`): keeps compiled `tile_bsz=2` `video_vae` permanently GPU-resident
-          (`5.246 GiB <= 5.386 GiB`, `8.99 s`) while executing FP32 `audio_vae` on CPU in a background thread
-          overlapped with GPU video decode (`0.00 s` exposed audio latency, `0.00 MiB` extra VRAM, `-9.5 s`!).
+        PROP-41A (Fix 41-1) + PROP-57A/B + PROP-59B:
+        - With `ConvRot-INT8` VAE FFN (`-1.68 GiB` VRAM), even `6 GB` Laptop (`<= 5.386 GiB`) keeps compiled
+          Video VAE + GPU FP32 Audio VAE co-resident (`~4.5 GiB`, eliminating `+3.57 GiB` CPU Audio VAE RAM!).
+        - When `mux_executor` is supplied (single-GPU batched Phase 3), WAV write + NVENC flush + MP4 mux
+          run asynchronously overlapped with the next prompt's GPU Video VAE decode (`-0.7 to -0.9 s/vid`!).
         """
-        cpu_parallel_audio = self.config.vram_cap_mib <= 6400 and self.device.type == "cuda"
         video_vae = self.components.get("video_vae")
         audio_vae = self.components.get("audio_vae")
 
         has_cfg_vaes = bool(vae_cfg or (self.model_paths.get("video_vae_dir") and self.model_paths.get("audio_vae_dir")))
 
-        if (video_vae is None or audio_vae is None) and has_cfg_vaes:
+        if video_vae is None and has_cfg_vaes:
             try:
-                if video_vae is None:
-                    video_vae = self._load_video_vae_only(vae_cfg)
-                    self.components["video_vae"] = video_vae
-                if audio_vae is None:
-                    if cpu_parallel_audio:
-                        # Fix 41-1: Load FP32 Audio VAE directly on CPU (0 MiB GPU VRAM!)
-                        prev_dev = self.device
-                        self.device = torch.device("cpu")
-                        try:
-                            audio_vae = self._load_audio_vae_only(vae_cfg)
-                        finally:
-                            self.device = prev_dev
-                    else:
+                video_vae = self._load_video_vae_only(vae_cfg)
+                self.components["video_vae"] = video_vae
+            except FileNotFoundError:
+                if not self.config.allow_synthetic_fallback:
+                    raise
+
+        has_int8_vae_ffn = bool(getattr(video_vae, "_foundry_has_convrot_int8_ffn", False)) if video_vae is not None else False
+        cpu_parallel_audio = (self.config.vram_cap_mib <= 6400) and (self.device.type == "cuda") and (not has_int8_vae_ffn)
+
+        if audio_vae is None and has_cfg_vaes:
+            try:
+                if cpu_parallel_audio:
+                    # Fix 41-1: Load FP32 Audio VAE directly on CPU (0 MiB GPU VRAM!)
+                    prev_dev = self.device
+                    self.device = torch.device("cpu")
+                    try:
                         audio_vae = self._load_audio_vae_only(vae_cfg)
-                    self.components["audio_vae"] = audio_vae
+                    finally:
+                        self.device = prev_dev
+                else:
+                    audio_vae = self._load_audio_vae_only(vae_cfg)
+                self.components["audio_vae"] = audio_vae
             except FileNotFoundError:
                 if not self.config.allow_synthetic_fallback:
                     raise
@@ -5348,20 +5611,62 @@ class LifecyclePipeline:
                 audio_tensor = aud.float().permute(1, 0, 2).cpu()
                 del a_lat, aud
 
-        try:
-            if out_dir is not None and output_stem and audio_tensor is not None:
-                audio_path = out_dir / f"{output_stem}.wav"
-                _write_audio_wav(audio_tensor, audio_path, sampling_rate=32000)
-            if stream_writer is not None:
-                stream_writer.close()
-            if nvenc_future is not None:
-                nvenc_future.result()
-            if out_dir is not None and output_stem and video_path is not None and audio_path is not None:
-                muxed_path = out_dir / f"{output_stem}_av.mp4"
-                _mux_av_mp4(video_path, audio_path, muxed_path)
-        finally:
-            if nvenc_executor is not None:
-                nvenc_executor.shutdown(wait=True)
+        if out_dir is not None and output_stem and audio_tensor is not None:
+            audio_path = out_dir / f"{output_stem}.wav"
+        if out_dir is not None and output_stem and video_path is not None and audio_path is not None:
+            muxed_path = out_dir / f"{output_stem}_av.mp4"
+
+        def _finish_stage3_io(
+            _aud_t: torch.Tensor | None,
+            _aud_p: Path | None,
+            _sw: StreamingNVENCWriter | None,
+            _nv_fut: Any,
+            _nv_exec: Any,
+            _vid_p: Path | None,
+            _mux_p: Path | None,
+        ) -> None:
+            try:
+                if _aud_p is not None and _aud_t is not None:
+                    _write_audio_wav(_aud_t, _aud_p, sampling_rate=32000)
+                if _sw is not None:
+                    _sw.close()
+                if _nv_fut is not None:
+                    _nv_fut.result()
+                if _vid_p is not None and _aud_p is not None and _mux_p is not None:
+                    _mux_av_mp4(_vid_p, _aud_p, _mux_p)
+            finally:
+                if _nv_exec is not None:
+                    _nv_exec.shutdown(wait=True)
+
+        if mux_executor is not None and not unload_after and out_dir is not None and output_stem:
+            # PROP-57B (Fix 57-4): Bound to <= 2 in-flight NVENC/mux futures so prompt i+1 GPU decode overlaps I/O!
+            if pending_mux_futures is not None:
+                while len(pending_mux_futures) >= 2:
+                    pending_mux_futures.pop(0).result()
+            fut = mux_executor.submit(
+                _finish_stage3_io,
+                audio_tensor,
+                audio_path,
+                stream_writer,
+                nvenc_future,
+                nvenc_executor,
+                video_path,
+                muxed_path,
+            )
+            if pending_mux_futures is not None:
+                pending_mux_futures.append(fut)
+            else:
+                fut.result()
+        else:
+            _finish_stage3_io(
+                audio_tensor,
+                audio_path,
+                stream_writer,
+                nvenc_future,
+                nvenc_executor,
+                video_path,
+                muxed_path,
+            )
 
         if unload_after:
             if self._vae_block_swap_mgr is not None:

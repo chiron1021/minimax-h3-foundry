@@ -1859,10 +1859,11 @@ def _pp4_int8_ring_rank_worker(
         elif preset == "turbo8_3step_tail":
             vid_sigmas, vid_timesteps, aud_sigmas, aud_timesteps = compute_turbo8_3step_tail_sigmas(v_shift, a_shift)
             vid_ref_t_text = None
-        elif preset in ("turbo8_2v4a", "turbo8_2v4a_k5", "turbo8_2v4a_k6", "turbo8_2v3a"):
+        elif preset in ("turbo8_2v4a", "turbo8_2v4a_k5", "turbo8_2v4a_k6", "turbo8_2v3a", "turbo8_3v4a"):
             from minimax_h3_foundry.models.lifecycle_pipeline import (
                 compute_turbo8_2v3a_sigmas,
                 compute_turbo8_2v4a_sigmas,
+                compute_turbo8_3v4a_sigmas,
             )
 
             if preset == "turbo8_2v4a":
@@ -1871,6 +1872,8 @@ def _pp4_int8_ring_rank_worker(
                 vid_sigmas, vid_timesteps, aud_sigmas, aud_timesteps, vid_ref_t_text = compute_turbo8_2v4a_sigmas(v_shift, a_shift, v_mid_idx=5)
             elif preset == "turbo8_2v4a_k6":
                 vid_sigmas, vid_timesteps, aud_sigmas, aud_timesteps, vid_ref_t_text = compute_turbo8_2v4a_sigmas(v_shift, a_shift, v_mid_idx=6)
+            elif preset == "turbo8_3v4a":
+                vid_sigmas, vid_timesteps, aud_sigmas, aud_timesteps, vid_ref_t_text = compute_turbo8_3v4a_sigmas(v_shift, a_shift)
             else:
                 vid_sigmas, vid_timesteps, aud_sigmas, aud_timesteps, vid_ref_t_text = compute_turbo8_2v3a_sigmas(v_shift, a_shift)
         else:
@@ -2002,29 +2005,43 @@ def _pp4_int8_ring_rank_worker(
                     per_m.append((unique_t, t_idx, adaln_idx))
                 step_meta.append(per_m)
 
-            is_asymmetric_logm = preset in ("turbo8_2v4a", "turbo8_2v4a_k5", "turbo8_2v4a_k6", "turbo8_2v3a")
-            full_steps = 2 if is_asymmetric_logm else steps
+            is_asymmetric_logm = preset in ("turbo8_2v4a", "turbo8_2v4a_k5", "turbo8_2v4a_k6", "turbo8_2v3a", "turbo8_3v4a")
+            full_steps = 3 if preset == "turbo8_3v4a" else (2 if is_asymmetric_logm else steps)
+            sparge_step_sched_pp4 = tuple(float(x) for x in (cfg.acceleration.get("sparge_step_schedule") or ()))
             logm_cfg_pp4 = dict(cfg.acceleration.get("logm_kv") or {})
             logm_text_t_mode_pp4 = str(logm_cfg_pp4.get("text_t_mode", "audio"))
             local_logm_caches: dict[int, Any] = {}
             pending_ao_prompts: list[int] = []
 
-            num_groups = (n_jobs + world_size - 1) // world_size
-            group_span = full_steps * world_size
-            last_g = (n_jobs - 1) // world_size
-            last_slot = (n_jobs - 1) % world_size
-            num_ticks = last_g * group_span + (full_steps - 1) * world_size + last_slot + world_size
+            # PROP-58A (Fix 58-2) + PROP-60 (Fix 60-2): Merged final-wave zero-bubble ring schedule!
+            # For any N >= world_size with rem = N % world_size > 0, merges the last (world_size + rem) prompts
+            # into one wave (gap = world_size + rem > world_size), achieving theoretical minimum
+            # `num_ticks = full_steps * N + world_size - 1` (e.g., 65->63 for N=30 2V, 97->93 for N=30 3V!).
+            ring_u_list: list[tuple[int, int] | None] = []
+            if n_jobs <= world_size:
+                for si_u in range(full_steps):
+                    for slot_u in range(world_size):
+                        ring_u_list.append((si_u, slot_u) if slot_u < n_jobs else None)
+                while ring_u_list and ring_u_list[-1] is None:
+                    ring_u_list.pop()
+            else:
+                rem_u = n_jobs % world_size
+                if rem_u == 0:
+                    wave_groups = [list(range(g_u * world_size, (g_u + 1) * world_size)) for g_u in range(n_jobs // world_size)]
+                else:
+                    n_full_g = (n_jobs // world_size) - 1
+                    wave_groups = [list(range(g_u * world_size, (g_u + 1) * world_size)) for g_u in range(n_full_g)]
+                    wave_groups.append(list(range(n_full_g * world_size, n_jobs)))
+                for grp_u in wave_groups:
+                    for si_u in range(full_steps):
+                        for p_u in grp_u:
+                            ring_u_list.append((si_u, p_u))
+            num_ticks = len(ring_u_list) + world_size - 1
 
             def _item_at_cont(tau_val: int, r_val: int) -> tuple[int, int] | None:
                 u = tau_val - r_val
-                if 0 <= u < num_groups * group_span:
-                    g = u // group_span
-                    rem = u % group_span
-                    si = rem // world_size
-                    slot = rem % world_size
-                    p_idx = g * world_size + slot
-                    if p_idx < n_jobs:
-                        return si, p_idx
+                if 0 <= u < len(ring_u_list):
+                    return ring_u_list[u]
                 return None
 
             if use_cuda:
@@ -2055,7 +2072,10 @@ def _pp4_int8_ring_rank_worker(
                         sm = static_mb[m_i]
                         unique_t, t_idx, adaln_idx = step_meta[s_i][m_i]
                         tags_box[0] = sm["tags"]
-                        step_keep = sparge_step0 if s_i == 0 else sparge_keep
+                        if sparge_step_sched_pp4 and s_i < len(sparge_step_sched_pp4):
+                            step_keep = float(sparge_step_sched_pp4[s_i])
+                        else:
+                            step_keep = sparge_step0 if s_i == 0 else sparge_keep
                         with active_sparge_keep_ratio_context(step_keep):
                             if rank == 0:
                                 mb = mb_states[m_i]
@@ -2199,129 +2219,208 @@ def _pp4_int8_ring_rank_worker(
                     if flush_ao_wave:
                         ao_batch = list(pending_ao_prompts)
                         pending_ao_prompts.clear()
-                        lc_list = [local_logm_caches.pop(m_ao) for m_ao in ao_batch]
-                        ta_lens: list[int] = []
-                        aud_lens: list[int] = []
-                        ta_tags_parts: list[torch.Tensor] = []
-                        rope_cos_parts: list[torch.Tensor] = []
-                        rope_sin_parts: list[torch.Tensor] = []
-                        aud_in_cat_parts: list[torch.Tensor] = []
-                        per_m_ta_meta: list[tuple[int, int, torch.Tensor, torch.Tensor]] = []
-                        cat_off = 0
-                        for m_ao in ao_batch:
-                            sm_ao = static_mb[m_ao]
-                            ta_idx_m = torch.nonzero(sm_ao["tags"] != 0, as_tuple=False).flatten()
-                            ta_tags_m = sm_ao["tags"][ta_idx_m]
-                            ta_len_m = int(ta_idx_m.numel())
-                            ta_lookup_m = torch.full((sm_ao["seq_len"],), -1, dtype=torch.long, device=local_dev)
-                            ta_lookup_m[ta_idx_m] = torch.arange(ta_len_m, device=local_dev)
-                            aud_in_m = ta_lookup_m[sm_ao["aud_idx"]]
-                            ta_lens.append(ta_len_m)
-                            aud_lens.append(int(sm_ao["n_aud_rows"]))
-                            ta_tags_parts.append(ta_tags_m)
-                            rope_cos_parts.append(sm_ao["rope"][0][ta_idx_m])
-                            rope_sin_parts.append(sm_ao["rope"][1][ta_idx_m])
-                            aud_in_cat_parts.append(aud_in_m + cat_off)
-                            per_m_ta_meta.append((m_ao, ta_len_m, ta_lookup_m, aud_in_m))
-                            cat_off += ta_len_m
+                        # PROP-58A (Fix 58-1): Split into 2 pipelined sub-waves with step_stride=max(world_size, n_sub)
+                        # and grouped batch_isend_irecv so GPUs 1..4 overlap Audio-Only LogM-KV steps!
+                        if len(ao_batch) >= 2 and world_size > 1:
+                            mid_ao = (len(ao_batch) + 1) // 2
+                            sub_batches = [ao_batch[:mid_ao], ao_batch[mid_ao:]]
+                        else:
+                            sub_batches = [ao_batch]
 
-                        tot_ta_len = cat_off
-                        ta_tags_cat = torch.cat(ta_tags_parts, dim=0)
-                        ta_rope_cat = (torch.cat(rope_cos_parts, dim=0), torch.cat(rope_sin_parts, dim=0))
-                        aud_in_cat = torch.cat(aud_in_cat_parts, dim=0)
-                        tot_aud_rows = sum(aud_lens)
+                        sub_meta_list: list[dict[str, Any]] = []
+                        all_lc_flush: list[Any] = []
+                        for sub_b in sub_batches:
+                            lc_sub = [local_logm_caches.pop(m_ao) for m_ao in sub_b]
+                            all_lc_flush.extend(lc_sub)
+                            ta_lens_s: list[int] = []
+                            aud_lens_s: list[int] = []
+                            ta_tags_parts_s: list[torch.Tensor] = []
+                            rope_cos_parts_s: list[torch.Tensor] = []
+                            rope_sin_parts_s: list[torch.Tensor] = []
+                            aud_in_cat_parts_s: list[torch.Tensor] = []
+                            per_m_ta_meta_s: list[tuple[int, int, torch.Tensor, torch.Tensor]] = []
+                            cat_off_s = 0
+                            for m_ao in sub_b:
+                                sm_ao = static_mb[m_ao]
+                                ta_idx_m = torch.nonzero(sm_ao["tags"] != 0, as_tuple=False).flatten()
+                                ta_tags_m = sm_ao["tags"][ta_idx_m]
+                                ta_len_m = int(ta_idx_m.numel())
+                                ta_lookup_m = torch.full((sm_ao["seq_len"],), -1, dtype=torch.long, device=local_dev)
+                                ta_lookup_m[ta_idx_m] = torch.arange(ta_len_m, device=local_dev)
+                                aud_in_m = ta_lookup_m[sm_ao["aud_idx"]]
+                                ta_lens_s.append(ta_len_m)
+                                aud_lens_s.append(int(sm_ao["n_aud_rows"]))
+                                ta_tags_parts_s.append(ta_tags_m)
+                                rope_cos_parts_s.append(sm_ao["rope"][0][ta_idx_m])
+                                rope_sin_parts_s.append(sm_ao["rope"][1][ta_idx_m])
+                                aud_in_cat_parts_s.append(aud_in_m + cat_off_s)
+                                per_m_ta_meta_s.append((m_ao, ta_len_m, ta_lookup_m, aud_in_m))
+                                cat_off_s += ta_len_m
+                            sub_meta_list.append({
+                                "ao_batch": sub_b,
+                                "lc_list": lc_sub,
+                                "ta_lens": ta_lens_s,
+                                "aud_lens": aud_lens_s,
+                                "tot_ta_len": cat_off_s,
+                                "tot_aud_rows": sum(aud_lens_s),
+                                "ta_tags_cat": torch.cat(ta_tags_parts_s, dim=0),
+                                "ta_rope_cat": (torch.cat(rope_cos_parts_s, dim=0), torch.cat(rope_sin_parts_s, dim=0)),
+                                "aud_in_cat": torch.cat(aud_in_cat_parts_s, dim=0),
+                                "per_m_ta_meta": per_m_ta_meta_s,
+                            })
 
-                        for s_ao in range(full_steps, steps):
-                            t_a_ao = float(aud_timesteps[s_ao].item())
-                            t_txt_ao = (
-                                float(vid_ref_t_text[s_ao].item())
-                                if (logm_text_t_mode_pp4 == "vid_ref" and vid_ref_t_text is not None)
-                                else t_a_ao
-                            )
-                            row_t_cat = torch.full((tot_ta_len,), t_txt_ao, dtype=torch.float32, device=local_dev)
-                            row_t_cat[aud_in_cat] = t_a_ao
-                            uniq_t_ao, tidx_cat = torch.unique(row_t_cat, sorted=True, return_inverse=True)
-                            adaln_cat = tidx_cat * 3 + ta_tags_cat
-                            tags_box[0] = ta_tags_cat
+                        n_sub = len(sub_meta_list)
+                        k_ao = steps - full_steps
+                        step_stride_ao = max(world_size, n_sub)
+                        ao_ticks = (k_ao - 1) * step_stride_ao + (n_sub - 1) + world_size
 
-                            if rank == 0:
-                                h_parts: list[torch.Tensor] = []
-                                a_in_dt = _param_dtype(shard.audio_proj_in, torch.bfloat16)
-                                for m_ao, ta_len_m, ta_lookup_m, aud_in_m in per_m_ta_meta:
-                                    mb_ao = mb_states[m_ao]
-                                    r_txt_ao = mb_ao["refined_text"]
-                                    a_emb_ao = shard.audio_proj_in(mb_ao["a_rows"].to(a_in_dt))
-                                    h_m = r_txt_ao.new_zeros((r_txt_ao.shape[0], ta_len_m, r_txt_ao.shape[-1]))
-                                    h_m = h_m.index_copy(1, ta_lookup_m[mb_ao["txt_idx"]], r_txt_ao)
-                                    h_m = h_m.index_copy(1, aud_in_m, a_emb_ao.to(r_txt_ao.dtype))
-                                    h_parts.append(h_m)
-                                h_ao = torch.cat(h_parts, dim=1) if len(h_parts) > 1 else h_parts[0]
-                                temb_ao_in = shard.time_proj(uniq_t_ao)
-                                if hasattr(shard.time_embedder, "capture_timestep"):
-                                    shard.time_embedder.capture_timestep(uniq_t_ao)
-                                temb_ao = shard.time_embedder(temb_ao_in.to(_param_dtype(shard.time_embedder, torch.float32)))
-                            else:
-                                h_ao = torch.empty((1, tot_ta_len, d_hidden), dtype=torch.bfloat16, device=local_dev)
-                                for rq in dist.batch_isend_irecv([dist.P2POp(dist.irecv, h_ao, rank - 1)]):
-                                    rq.wait()
-                                temb_ao = uniq_t_ao
+                        def _ao_item_at(t_val: int, r_val: int) -> tuple[int, int] | None:
+                            u_ao = t_val - r_val
+                            if u_ao < 0:
+                                return None
+                            s_off = u_ao // step_stride_ao
+                            sub_i = u_ao % step_stride_ao
+                            if 0 <= s_off < k_ao and 0 <= sub_i < n_sub:
+                                return full_steps + s_off, sub_i
+                            return None
 
-                            for b_i, blk_r in enumerate(shard.blocks):
-                                blk_r.attn._foundry_logm_kv_read = (lc_list, b_i, ta_tags_cat, ta_lens)
-                            try:
-                                h_ao = pp4_run_local_blocks(
-                                    shard,
-                                    hidden_states=h_ao,
-                                    temb=temb_ao,
-                                    adaln_indices=adaln_cat,
-                                    rotary_emb=ta_rope_cat,
-                                    timestep=uniq_t_ao,
-                                    token_tags=ta_tags_cat,
+                        h_ao_cur: torch.Tensor | None = None
+                        for t_ao in range(ao_ticks):
+                            cur_ao = _ao_item_at(t_ao, rank)
+                            h_ao_out: torch.Tensor | None = None
+                            a_pred_out_ao: torch.Tensor | None = None
+
+                            if cur_ao is not None:
+                                s_ao, sub_i = cur_ao
+                                sb = sub_meta_list[sub_i]
+                                t_a_ao = float(aud_timesteps[s_ao].item())
+                                t_txt_ao = (
+                                    float(vid_ref_t_text[s_ao].item())
+                                    if (logm_text_t_mode_pp4 == "vid_ref" and vid_ref_t_text is not None)
+                                    else t_a_ao
                                 )
-                            finally:
-                                for blk_r in shard.blocks:
-                                    blk_r.attn._foundry_logm_kv_read = None
+                                row_t_cat = torch.full((sb["tot_ta_len"],), t_txt_ao, dtype=torch.float32, device=local_dev)
+                                row_t_cat[sb["aud_in_cat"]] = t_a_ao
+                                uniq_t_ao, tidx_cat = torch.unique(row_t_cat, sorted=True, return_inverse=True)
+                                adaln_cat = tidx_cat * 3 + sb["ta_tags_cat"]
+                                tags_box[0] = sb["ta_tags_cat"]
 
-                            if rank < world_size - 1:
-                                for rq in dist.batch_isend_irecv([dist.P2POp(dist.isend, h_ao.to(torch.bfloat16).contiguous(), rank + 1)]):
-                                    rq.wait()
                                 if rank == 0:
-                                    a_pred_cat = torch.empty((1, tot_aud_rows, 32), dtype=torch.float32, device=local_dev)
-                                    for rq in dist.batch_isend_irecv([dist.P2POp(dist.irecv, a_pred_cat, world_size - 1)]):
-                                        rq.wait()
-                                    dt_a_ao = float(aud_sigmas[s_ao].item() - aud_sigmas[s_ao + 1].item())
-                                    a_off = 0
-                                    for m_ao, a_len_m in zip(ao_batch, aud_lens):
+                                    h_parts: list[torch.Tensor] = []
+                                    a_in_dt = _param_dtype(shard.audio_proj_in, torch.bfloat16)
+                                    for m_ao, ta_len_m, ta_lookup_m, aud_in_m in sb["per_m_ta_meta"]:
                                         mb_ao = mb_states[m_ao]
-                                        a_v_ao = a_pred_cat[:, a_off : a_off + a_len_m, :]
-                                        a_off += a_len_m
-                                        if (audio_gains and s_ao < len(audio_gains)) or audio_ada_cfg:
-                                            from minimax_h3_foundry.models.lifecycle_pipeline import apply_adaptive_silence_repulsion
+                                        r_txt_ao = mb_ao["refined_text"]
+                                        a_emb_ao = shard.audio_proj_in(mb_ao["a_rows"].to(a_in_dt))
+                                        h_m = r_txt_ao.new_zeros((r_txt_ao.shape[0], ta_len_m, r_txt_ao.shape[-1]))
+                                        h_m = h_m.index_copy(1, ta_lookup_m[mb_ao["txt_idx"]], r_txt_ao)
+                                        h_m = h_m.index_copy(1, aud_in_m, a_emb_ao.to(r_txt_ao.dtype))
+                                        h_parts.append(h_m)
+                                    h_ao_in = torch.cat(h_parts, dim=1) if len(h_parts) > 1 else h_parts[0]
+                                    temb_ao_in = shard.time_proj(uniq_t_ao)
+                                    if hasattr(shard.time_embedder, "capture_timestep"):
+                                        shard.time_embedder.capture_timestep(uniq_t_ao)
+                                    temb_ao = shard.time_embedder(temb_ao_in.to(_param_dtype(shard.time_embedder, torch.float32)))
+                                else:
+                                    assert h_ao_cur is not None
+                                    h_ao_in = h_ao_cur
+                                    h_ao_cur = None
+                                    temb_ao = uniq_t_ao
 
-                                            g_ao = float(audio_gains[s_ao]) if (audio_gains and s_ao < len(audio_gains)) else 1.0
-                                            a_v_ao = apply_adaptive_silence_repulsion(
-                                                a_v_ao,
-                                                mb_ao["a_rows"],
-                                                float(aud_sigmas[s_ao].item()),
-                                                g_ao,
-                                                mu_sil_dev,
-                                                s_ao,
-                                                adaptive_cfg=audio_ada_cfg,
-                                            )
-                                        mb_ao["a_rows"] = mb_ao["a_rows"] + dt_a_ao * a_v_ao
-                                        if s_ao == steps - 1 and audio_floor_cfg and mu_sil_dev is not None:
-                                            from minimax_h3_foundry.models.lifecycle_pipeline import apply_post_euler_silence_floor
+                                for b_i, blk_r in enumerate(shard.blocks):
+                                    blk_r.attn._foundry_logm_kv_read = (sb["lc_list"], b_i, sb["ta_tags_cat"], sb["ta_lens"])
+                                try:
+                                    h_ao_mid = pp4_run_local_blocks(
+                                        shard,
+                                        hidden_states=h_ao_in,
+                                        temb=temb_ao,
+                                        adaln_indices=adaln_cat,
+                                        rotary_emb=sb["ta_rope_cat"],
+                                        timestep=uniq_t_ao,
+                                        token_tags=sb["ta_tags_cat"],
+                                    )
+                                finally:
+                                    for blk_r in shard.blocks:
+                                        blk_r.attn._foundry_logm_kv_read = None
+                                del h_ao_in
 
-                                            mb_ao["a_rows"] = apply_post_euler_silence_floor(mb_ao["a_rows"], mu_sil_dev, audio_floor_cfg)
-                            else:
-                                assert shard.norm_out is not None and shard.audio_proj_out is not None
-                                if hasattr(shard.norm_out, "capture_timestep"):
-                                    shard.norm_out.capture_timestep(uniq_t_ao)
-                                h_ao_n = shard.norm_out(h_ao, temb_ao, tidx_cat).to(_param_dtype(shard.audio_proj_out, torch.bfloat16))
-                                a_pred_cat = shard.audio_proj_out(h_ao_n).index_select(1, aud_in_cat).to(torch.float32).contiguous()
-                                for rq in dist.batch_isend_irecv([dist.P2POp(dist.isend, a_pred_cat, 0)]):
+                                if rank < world_size - 1:
+                                    h_ao_out = h_ao_mid.to(torch.bfloat16).contiguous()
+                                else:
+                                    assert shard.norm_out is not None and shard.audio_proj_out is not None
+                                    if hasattr(shard.norm_out, "capture_timestep"):
+                                        shard.norm_out.capture_timestep(uniq_t_ao)
+                                    h_ao_n = shard.norm_out(h_ao_mid, temb_ao, tidx_cat).to(_param_dtype(shard.audio_proj_out, torch.bfloat16))
+                                    a_pred_out_ao = shard.audio_proj_out(h_ao_n).index_select(1, sb["aud_in_cat"]).to(torch.float32).contiguous()
+                                del h_ao_mid
+
+                            ao_ops: list[Any] = []
+                            h_ao_next: torch.Tensor | None = None
+                            a_pred_recv_ao: torch.Tensor | None = None
+                            done_ao = _ao_item_at(t_ao, world_size - 1) if rank == 0 else None
+                            next_ao = _ao_item_at(t_ao + 1, rank) if rank > 0 else None
+
+                            if rank < world_size - 1 and h_ao_out is not None:
+                                ao_ops.append(dist.P2POp(dist.isend, h_ao_out, rank + 1))
+                            if rank > 0 and next_ao is not None:
+                                _, sub_next = next_ao
+                                h_ao_next = torch.empty(
+                                    (1, sub_meta_list[sub_next]["tot_ta_len"], d_hidden),
+                                    dtype=torch.bfloat16,
+                                    device=local_dev,
+                                )
+                                ao_ops.append(dist.P2POp(dist.irecv, h_ao_next, rank - 1))
+                            if world_size > 1:
+                                if rank == world_size - 1 and a_pred_out_ao is not None:
+                                    ao_ops.append(dist.P2POp(dist.isend, a_pred_out_ao, 0))
+                                if rank == 0 and done_ao is not None:
+                                    _, sub_done = done_ao
+                                    a_pred_recv_ao = torch.empty(
+                                        (1, sub_meta_list[sub_done]["tot_aud_rows"], 32),
+                                        dtype=torch.float32,
+                                        device=local_dev,
+                                    )
+                                    ao_ops.append(dist.P2POp(dist.irecv, a_pred_recv_ao, world_size - 1))
+                            elif rank == 0 and a_pred_out_ao is not None:
+                                a_pred_recv_ao = a_pred_out_ao
+
+                            if ao_ops:
+                                for rq in dist.batch_isend_irecv(ao_ops):
                                     rq.wait()
-                        for lc_m in lc_list:
+                            h_ao_cur = h_ao_next
+                            del h_ao_out, a_pred_out_ao
+
+                            if rank == 0 and done_ao is not None:
+                                s_ao_d, sub_d = done_ao
+                                sb_d = sub_meta_list[sub_d]
+                                assert a_pred_recv_ao is not None
+                                dt_a_ao = float(aud_sigmas[s_ao_d].item() - aud_sigmas[s_ao_d + 1].item())
+                                a_off = 0
+                                for m_ao, a_len_m in zip(sb_d["ao_batch"], sb_d["aud_lens"]):
+                                    mb_ao = mb_states[m_ao]
+                                    a_v_ao = a_pred_recv_ao[:, a_off : a_off + a_len_m, :]
+                                    a_off += a_len_m
+                                    if (audio_gains and s_ao_d < len(audio_gains)) or audio_ada_cfg:
+                                        from minimax_h3_foundry.models.lifecycle_pipeline import apply_adaptive_silence_repulsion
+
+                                        g_ao = float(audio_gains[s_ao_d]) if (audio_gains and s_ao_d < len(audio_gains)) else 1.0
+                                        a_v_ao = apply_adaptive_silence_repulsion(
+                                            a_v_ao,
+                                            mb_ao["a_rows"],
+                                            float(aud_sigmas[s_ao_d].item()),
+                                            g_ao,
+                                            mu_sil_dev,
+                                            s_ao_d,
+                                            adaptive_cfg=audio_ada_cfg,
+                                        )
+                                    mb_ao["a_rows"] = mb_ao["a_rows"] + dt_a_ao * a_v_ao
+                                    if s_ao_d == steps - 1 and audio_floor_cfg and mu_sil_dev is not None:
+                                        from minimax_h3_foundry.models.lifecycle_pipeline import apply_post_euler_silence_floor
+
+                                        mb_ao["a_rows"] = apply_post_euler_silence_floor(mb_ao["a_rows"], mu_sil_dev, audio_floor_cfg)
+                                del a_pred_recv_ao
+
+                        for lc_m in all_lc_flush:
                             lc_m.clear()
 
                         if rank == 0:
@@ -2782,7 +2881,10 @@ def _pp4_int8_ring_rank_worker(
                         sm = static_mb[m_i]
                         unique_t, t_idx, adaln_idx = step_meta[s_i][m_i]
                         tags_box[0] = sm["tags"]
-                        step_keep = sparge_step0 if s_i == 0 else sparge_keep
+                        if sparge_step_sched_pp4 and s_i < len(sparge_step_sched_pp4):
+                            step_keep = float(sparge_step_sched_pp4[s_i])
+                        else:
+                            step_keep = sparge_step0 if s_i == 0 else sparge_keep
                         with active_sparge_keep_ratio_context(step_keep):
                             if rank == 0:
                                 mb = mb_states[m_i]

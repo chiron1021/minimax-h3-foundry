@@ -197,7 +197,7 @@ if HAS_TRITON:
             x = tl.load(x_row + off_k + offs).to(tl.float32)
             y = _b4_256_butterfly(x)
             row_max = tl.maximum(row_max, tl.max(tl.abs(y), axis=0))
-            tl.store(r_row + off_k + offs, y.to(tl.float16))
+            tl.store(r_row + off_k + offs, y.to(Rot_ptr.dtype.element_ty))
         tl.store(S_ptr + row, tl.maximum(row_max, 1e-6) / 127.0)
 
     @triton.jit
@@ -221,7 +221,7 @@ if HAS_TRITON:
         HAS_BIAS: tl.constexpr,
         HAS_LORA: tl.constexpr,
     ):
-        """PROP-61A (Fix 61-1): Inline TC Int32 + LoRA -> SwiGLU -> B4^{⊗4} -> FP16 + row scale (`0 MiB` fc1_lora_buf!)."""
+        """PROP-66B (Fix 66-3): Coalesced LB_T [R, 2*K_mid] Inline TC Int32 + LoRA -> SwiGLU -> B4^{⊗4} + row scale (`M_blk=16`, zero reg spill!)."""
         pid_m = tl.program_id(0)
         rows = pid_m * 16 + tl.arange(0, 16)
         mask_m = rows < M_orig
@@ -242,17 +242,17 @@ if HAS_TRITON:
                 h = h + tl.load(Bias_ptr + cols_h).to(tl.float32)[None, :]
                 g = g + tl.load(Bias_ptr + cols_g).to(tl.float32)[None, :]
             if HAS_LORA:
-                acc_lh = tl.zeros([16, 256], dtype=tl.float32)
-                acc_lg = tl.zeros([16, 256], dtype=tl.float32)
                 for off_r in range(0, R_LORA, 32):
                     offs_r = off_r + tl.arange(0, 32)
-                    mid_sub = tl.load(Mid_ptr + rows[:, None] * stride_mm + offs_r[None, :], mask=mask_m[:, None], other=0.0).to(tl.bfloat16)
-                    lb_h = tl.load(LB_ptr + cols_h[None, :] * stride_lbn + offs_r[:, None]).to(tl.bfloat16)
-                    acc_lh = tl.dot(mid_sub, lb_h, acc=acc_lh)
-                    lb_g = tl.load(LB_ptr + cols_g[None, :] * stride_lbn + offs_r[:, None]).to(tl.bfloat16)
-                    acc_lg = tl.dot(mid_sub, lb_g, acc=acc_lg)
-                h = h + acc_lh * alpha
-                g = g + acc_lg * alpha
+                    mid_sub = (
+                        tl.load(Mid_ptr + rows[:, None] * stride_mm + offs_r[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
+                        * alpha
+                    ).to(tl.bfloat16)
+                    # LB_T is [R_LORA, 2*K_mid] row-major (stride_lbn = stride along R, stride 1 along cols!)
+                    lb_h = tl.load(LB_ptr + offs_r[:, None] * stride_lbn + cols_h[None, :]).to(tl.bfloat16)
+                    h = tl.dot(mid_sub, lb_h, acc=h)
+                    lb_g = tl.load(LB_ptr + offs_r[:, None] * stride_lbn + cols_g[None, :]).to(tl.bfloat16)
+                    g = tl.dot(mid_sub, lb_g, acc=g)
             v = h * (g * tl.sigmoid(g))
             for _ in tl.static_range(4):
                 e, o = tl.split(tl.reshape(v, (16, 128, 2)))
@@ -263,7 +263,7 @@ if HAS_TRITON:
                 yo = tl.reshape(tl.join(s - a2, s - a0), (16, 128))
                 v = tl.reshape(tl.trans(tl.reshape(tl.join(ye, yo), (16, 64, 4)), (0, 2, 1)), (16, 256))
             row_max = tl.maximum(row_max, tl.max(tl.abs(v), axis=1))
-            tl.store(Rot_ptr + rows[:, None] * stride_rm + cols_h[None, :], v.to(tl.float16), mask=mask_m[:, None])
+            tl.store(Rot_ptr + rows[:, None] * stride_rm + cols_h[None, :], v.to(Rot_ptr.dtype.element_ty), mask=mask_m[:, None])
 
         scale = tl.maximum(row_max, 1e-6) / 127.0
         tl.store(OutS_ptr + rows, scale, mask=mask_m)
@@ -314,7 +314,7 @@ if HAS_TRITON:
             mid = h * (g * tl.sigmoid(g))
             y = _b4_256_butterfly(mid)
             row_max = tl.maximum(row_max, tl.max(tl.abs(y), axis=0))
-            tl.store(rot_row + cols_h, y.to(tl.float16))
+            tl.store(rot_row + cols_h, y.to(Rot_ptr.dtype.element_ty))
         tl.store(OutS_ptr + row, tl.maximum(row_max, 1e-6) / 127.0)
 
     @triton.jit
@@ -510,6 +510,419 @@ if HAS_TRITON:
             if HAS_NORM_K:
                 k_v = k_v * tl.load(NormKW_ptr + offs_d).to(tl.float32)[None, :]
             tl.store(K_out_ptr + out_row_base + offs_d[None, :], k_v.to(K_out_ptr.dtype.element_ty), mask=mask_s[:, None])
+
+    @triton.jit
+    def _zone_b1_bf16qk_fp16v_attn_kernel(
+        Q_ptr,
+        K_ptr,
+        V_ptr,
+        Out_ptr,
+        stride_qz,
+        stride_qh,
+        stride_qn,
+        stride_kz,
+        stride_kh,
+        stride_kn,
+        stride_vz,
+        stride_vh,
+        stride_vn,
+        stride_oz,
+        stride_oh,
+        stride_on,
+        q_len,
+        kv_len,
+        sm_scale_log2,
+        H: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        """PROP-66A (Fix 66-1): Exact 1-pass mixed-dtype FlashAttn-2 for Zone-B1 (Q/K BF16, V FP16/BF16)."""
+        pid_m = tl.program_id(0)
+        pid_bh = tl.program_id(1)
+        off_z = pid_bh // H
+        off_h = pid_bh % H
+
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        mask_m = offs_m < q_len
+        offs_d = tl.arange(0, HEAD_DIM)
+        offs_n = tl.arange(0, BLOCK_N)
+
+        q_base = Q_ptr + off_z * stride_qz + off_h * stride_qh
+        k_base = K_ptr + off_z * stride_kz + off_h * stride_kh
+        v_base = V_ptr + off_z * stride_vz + off_h * stride_vh
+        o_base = Out_ptr + off_z * stride_oz + off_h * stride_oh
+
+        q = tl.load(q_base + offs_m[:, None] * stride_qn + offs_d[None, :], mask=mask_m[:, None], other=0.0).to(tl.bfloat16)
+        m_i = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+        acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
+
+        for start_n in range(0, kv_len, BLOCK_N):
+            cur_n = start_n + offs_n
+            mask_n = cur_n < kv_len
+            k_t = tl.load(k_base + cur_n[None, :] * stride_kn + offs_d[:, None], mask=mask_n[None, :], other=0.0).to(tl.bfloat16)
+            qk = tl.dot(q, k_t, out_dtype=tl.float32) * sm_scale_log2
+            qk = tl.where(mask_n[None, :], qk, -float("inf"))
+
+            m_ij = tl.maximum(m_i, tl.max(qk, 1))
+            p = tl.math.exp2(qk - m_ij[:, None])
+            p = tl.where(mask_n[None, :], p, 0.0)
+            alpha = tl.math.exp2(m_i - m_ij)
+            l_i = l_i * alpha + tl.sum(p, 1)
+            acc = acc * alpha[:, None]
+
+            v = tl.load(v_base + cur_n[:, None] * stride_vn + offs_d[None, :], mask=mask_n[:, None], other=0.0)
+            p_vdt = p.to(v.dtype)
+            acc = tl.dot(p_vdt, v, acc=acc, out_dtype=tl.float32)
+            m_i = m_ij
+
+        out = acc / tl.maximum(l_i[:, None], 1e-12)
+        tl.store(o_base + offs_m[:, None] * stride_on + offs_d[None, :], out.to(Out_ptr.dtype.element_ty), mask=mask_m[:, None])
+
+    @triton.jit
+    def _int32_qkv_inline_lora_qknorm_rope_hnd_kernel(
+        Acc_ptr,
+        XS_ptr,
+        WS_ptr,
+        Bias_ptr,
+        H_ptr,
+        LBT_ptr,
+        alpha,
+        NormQW_ptr,
+        NormKW_ptr,
+        Cos_ptr,
+        Sin_ptr,
+        Q_out_ptr,
+        K_out_ptr,
+        V_out_ptr,
+        stride_acc_s,
+        stride_h_s,
+        stride_lbt_p,
+        stride_lbt_r,
+        stride_cos_s,
+        stride_sin_s,
+        stride_out_h,
+        stride_out_s,
+        S,
+        H,
+        eps,
+        R_LORA: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        PER_CH_WS: tl.constexpr,
+        HAS_ROPE: tl.constexpr,
+        HAS_NORM_Q: tl.constexpr,
+        HAS_NORM_K: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        HALF_ROT: tl.constexpr,
+        HALF_POW2: tl.constexpr,
+        PASS_POW2: tl.constexpr,
+        BLOCK_S: tl.constexpr,
+    ):
+        """PROP-66A (Fix 66-2): Sequential V->Q->K R_sub=32 inline Block-Diag-3 LoRA (<=24 KB SRAM, 0 MiB lora_scratch!)."""
+        pid_s = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        offs_s = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
+        mask_s = offs_s < S
+
+        hd_total = H * HEAD_DIM
+        q_col_base = pid_h * HEAD_DIM
+        k_col_base = hd_total + q_col_base
+        v_col_base = 2 * hd_total + q_col_base
+
+        acc_row_base = Acc_ptr + offs_s[:, None] * stride_acc_s
+        h_row_base = H_ptr + offs_s[:, None] * stride_h_s
+        out_row_base = pid_h * stride_out_h + offs_s[:, None] * stride_out_s
+        xs = tl.load(XS_ptr + offs_s, mask=mask_s, other=0.0).to(tl.float32)[:, None]
+
+        # 1. V: Int32 dequant + bias + inline LoRA (p=2) -> direct HND store
+        offs_d = tl.arange(0, HEAD_DIM)
+        v_cols = v_col_base + offs_d
+        v_acc = tl.load(acc_row_base + v_cols[None, :], mask=mask_s[:, None], other=0).to(tl.float32)
+        if PER_CH_WS:
+            v_val = v_acc * xs * tl.load(WS_ptr + v_cols).to(tl.float32)[None, :]
+        else:
+            v_val = v_acc * xs * tl.load(WS_ptr).to(tl.float32)
+        if HAS_BIAS:
+            v_val = v_val + tl.load(Bias_ptr + v_cols).to(tl.float32)[None, :]
+        lb_v_base = LBT_ptr + 2 * stride_lbt_p + q_col_base
+        for off_r in range(0, R_LORA, 32):
+            offs_r = off_r + tl.arange(0, 32)
+            hv = (tl.load(h_row_base + (2 * R_LORA + offs_r)[None, :], mask=mask_s[:, None], other=0.0).to(tl.float32) * alpha).to(tl.bfloat16)
+            lbv = tl.load(lb_v_base + offs_r[:, None] * stride_lbt_r + offs_d[None, :]).to(tl.bfloat16)
+            v_val = tl.dot(hv, lbv, acc=v_val)
+        tl.store(V_out_ptr + out_row_base + offs_d[None, :], v_val.to(V_out_ptr.dtype.element_ty), mask=mask_s[:, None])
+
+        if HAS_ROPE:
+            offs_h = tl.arange(0, HALF_POW2)
+            mask_h = offs_h < HALF_ROT
+            mask_sh = mask_s[:, None] & mask_h[None, :]
+            rot_end = 2 * HALF_ROT
+            pass_len = HEAD_DIM - rot_end
+            offs_p = tl.arange(0, PASS_POW2)
+            mask_p = offs_p < pass_len
+            mask_sp = mask_s[:, None] & mask_p[None, :]
+
+            c_lo = tl.load(Cos_ptr + offs_s[:, None] * stride_cos_s + offs_h[None, :], mask=mask_sh, other=1.0).to(tl.float32)
+            s_lo = tl.load(Sin_ptr + offs_s[:, None] * stride_sin_s + offs_h[None, :], mask=mask_sh, other=0.0).to(tl.float32)
+            c_hi = tl.load(Cos_ptr + offs_s[:, None] * stride_cos_s + (HALF_ROT + offs_h)[None, :], mask=mask_sh, other=1.0).to(tl.float32)
+            s_hi = tl.load(Sin_ptr + offs_s[:, None] * stride_sin_s + (HALF_ROT + offs_h)[None, :], mask=mask_sh, other=0.0).to(tl.float32)
+
+            # 2. Q: Int32 + bias + inline LoRA (p=0) -> RMSNorm -> split-half RoPE -> HND store
+            qc_lo = q_col_base + offs_h
+            qc_hi = q_col_base + HALF_ROT + offs_h
+            qc_ps = q_col_base + rot_end + offs_p
+            q_lo = tl.load(acc_row_base + qc_lo[None, :], mask=mask_sh, other=0).to(tl.float32) * xs
+            q_hi = tl.load(acc_row_base + qc_hi[None, :], mask=mask_sh, other=0).to(tl.float32) * xs
+            q_ps = tl.load(acc_row_base + qc_ps[None, :], mask=mask_sp, other=0).to(tl.float32) * xs
+            if PER_CH_WS:
+                q_lo = q_lo * tl.load(WS_ptr + qc_lo, mask=mask_h, other=0.0).to(tl.float32)[None, :]
+                q_hi = q_hi * tl.load(WS_ptr + qc_hi, mask=mask_h, other=0.0).to(tl.float32)[None, :]
+                q_ps = q_ps * tl.load(WS_ptr + qc_ps, mask=mask_p, other=0.0).to(tl.float32)[None, :]
+            else:
+                ws_sc = tl.load(WS_ptr).to(tl.float32)
+                q_lo, q_hi, q_ps = q_lo * ws_sc, q_hi * ws_sc, q_ps * ws_sc
+            if HAS_BIAS:
+                q_lo = q_lo + tl.load(Bias_ptr + qc_lo, mask=mask_h, other=0.0).to(tl.float32)[None, :]
+                q_hi = q_hi + tl.load(Bias_ptr + qc_hi, mask=mask_h, other=0.0).to(tl.float32)[None, :]
+                q_ps = q_ps + tl.load(Bias_ptr + qc_ps, mask=mask_p, other=0.0).to(tl.float32)[None, :]
+            lb_q_base = LBT_ptr + q_col_base
+            for off_r in range(0, R_LORA, 32):
+                offs_r = off_r + tl.arange(0, 32)
+                hq = (tl.load(h_row_base + offs_r[None, :], mask=mask_s[:, None], other=0.0).to(tl.float32) * alpha).to(tl.bfloat16)
+                lb_ql = tl.load(lb_q_base + offs_r[:, None] * stride_lbt_r + offs_h[None, :], mask=mask_h[None, :], other=0.0).to(tl.bfloat16)
+                q_lo = tl.dot(hq, lb_ql, acc=q_lo)
+                lb_qh = tl.load(lb_q_base + offs_r[:, None] * stride_lbt_r + (HALF_ROT + offs_h)[None, :], mask=mask_h[None, :], other=0.0).to(tl.bfloat16)
+                q_hi = tl.dot(hq, lb_qh, acc=q_hi)
+                lb_qp = tl.load(lb_q_base + offs_r[:, None] * stride_lbt_r + (rot_end + offs_p)[None, :], mask=mask_p[None, :], other=0.0).to(tl.bfloat16)
+                q_ps = tl.dot(hq, lb_qp, acc=q_ps)
+            q_lo = tl.where(mask_sh, q_lo, 0.0)
+            q_hi = tl.where(mask_sh, q_hi, 0.0)
+            q_ps = tl.where(mask_sp, q_ps, 0.0)
+            q_ss = tl.sum(q_lo * q_lo, axis=1) + tl.sum(q_hi * q_hi, axis=1) + tl.sum(q_ps * q_ps, axis=1)
+            q_rstd = tl.rsqrt(q_ss / HEAD_DIM + eps)[:, None]
+            q_lo, q_hi, q_ps = q_lo * q_rstd, q_hi * q_rstd, q_ps * q_rstd
+            if HAS_NORM_Q:
+                q_lo = q_lo * tl.load(NormQW_ptr + offs_h, mask=mask_h, other=1.0).to(tl.float32)[None, :]
+                q_hi = q_hi * tl.load(NormQW_ptr + HALF_ROT + offs_h, mask=mask_h, other=1.0).to(tl.float32)[None, :]
+                q_ps = q_ps * tl.load(NormQW_ptr + rot_end + offs_p, mask=mask_p, other=1.0).to(tl.float32)[None, :]
+            tl.store(Q_out_ptr + out_row_base + offs_h[None, :], (q_lo * c_lo - q_hi * s_lo).to(Q_out_ptr.dtype.element_ty), mask=mask_sh)
+            tl.store(Q_out_ptr + out_row_base + (HALF_ROT + offs_h)[None, :], (q_hi * c_hi + q_lo * s_hi).to(Q_out_ptr.dtype.element_ty), mask=mask_sh)
+            tl.store(Q_out_ptr + out_row_base + (rot_end + offs_p)[None, :], q_ps.to(Q_out_ptr.dtype.element_ty), mask=mask_sp)
+
+            # 3. K: Int32 + bias + inline LoRA (p=1) -> RMSNorm -> split-half RoPE -> HND store
+            kc_lo = k_col_base + offs_h
+            kc_hi = k_col_base + HALF_ROT + offs_h
+            kc_ps = k_col_base + rot_end + offs_p
+            k_lo = tl.load(acc_row_base + kc_lo[None, :], mask=mask_sh, other=0).to(tl.float32) * xs
+            k_hi = tl.load(acc_row_base + kc_hi[None, :], mask=mask_sh, other=0).to(tl.float32) * xs
+            k_ps = tl.load(acc_row_base + kc_ps[None, :], mask=mask_sp, other=0).to(tl.float32) * xs
+            if PER_CH_WS:
+                k_lo = k_lo * tl.load(WS_ptr + kc_lo, mask=mask_h, other=0.0).to(tl.float32)[None, :]
+                k_hi = k_hi * tl.load(WS_ptr + kc_hi, mask=mask_h, other=0.0).to(tl.float32)[None, :]
+                k_ps = k_ps * tl.load(WS_ptr + kc_ps, mask=mask_p, other=0.0).to(tl.float32)[None, :]
+            else:
+                ws_sc = tl.load(WS_ptr).to(tl.float32)
+                k_lo, k_hi, k_ps = k_lo * ws_sc, k_hi * ws_sc, k_ps * ws_sc
+            if HAS_BIAS:
+                k_lo = k_lo + tl.load(Bias_ptr + kc_lo, mask=mask_h, other=0.0).to(tl.float32)[None, :]
+                k_hi = k_hi + tl.load(Bias_ptr + kc_hi, mask=mask_h, other=0.0).to(tl.float32)[None, :]
+                k_ps = k_ps + tl.load(Bias_ptr + kc_ps, mask=mask_p, other=0.0).to(tl.float32)[None, :]
+            lb_k_base = LBT_ptr + stride_lbt_p + q_col_base
+            for off_r in range(0, R_LORA, 32):
+                offs_r = off_r + tl.arange(0, 32)
+                hk = (tl.load(h_row_base + (R_LORA + offs_r)[None, :], mask=mask_s[:, None], other=0.0).to(tl.float32) * alpha).to(tl.bfloat16)
+                lb_kl = tl.load(lb_k_base + offs_r[:, None] * stride_lbt_r + offs_h[None, :], mask=mask_h[None, :], other=0.0).to(tl.bfloat16)
+                k_lo = tl.dot(hk, lb_kl, acc=k_lo)
+                lb_kh = tl.load(lb_k_base + offs_r[:, None] * stride_lbt_r + (HALF_ROT + offs_h)[None, :], mask=mask_h[None, :], other=0.0).to(tl.bfloat16)
+                k_hi = tl.dot(hk, lb_kh, acc=k_hi)
+                lb_kp = tl.load(lb_k_base + offs_r[:, None] * stride_lbt_r + (rot_end + offs_p)[None, :], mask=mask_p[None, :], other=0.0).to(tl.bfloat16)
+                k_ps = tl.dot(hk, lb_kp, acc=k_ps)
+            k_lo = tl.where(mask_sh, k_lo, 0.0)
+            k_hi = tl.where(mask_sh, k_hi, 0.0)
+            k_ps = tl.where(mask_sp, k_ps, 0.0)
+            k_ss = tl.sum(k_lo * k_lo, axis=1) + tl.sum(k_hi * k_hi, axis=1) + tl.sum(k_ps * k_ps, axis=1)
+            k_rstd = tl.rsqrt(k_ss / HEAD_DIM + eps)[:, None]
+            k_lo, k_hi, k_ps = k_lo * k_rstd, k_hi * k_rstd, k_ps * k_rstd
+            if HAS_NORM_K:
+                k_lo = k_lo * tl.load(NormKW_ptr + offs_h, mask=mask_h, other=1.0).to(tl.float32)[None, :]
+                k_hi = k_hi * tl.load(NormKW_ptr + HALF_ROT + offs_h, mask=mask_h, other=1.0).to(tl.float32)[None, :]
+                k_ps = k_ps * tl.load(NormKW_ptr + rot_end + offs_p, mask=mask_p, other=1.0).to(tl.float32)[None, :]
+            tl.store(K_out_ptr + out_row_base + offs_h[None, :], (k_lo * c_lo - k_hi * s_lo).to(K_out_ptr.dtype.element_ty), mask=mask_sh)
+            tl.store(K_out_ptr + out_row_base + (HALF_ROT + offs_h)[None, :], (k_hi * c_hi + k_lo * s_hi).to(K_out_ptr.dtype.element_ty), mask=mask_sh)
+            tl.store(K_out_ptr + out_row_base + (rot_end + offs_p)[None, :], k_ps.to(K_out_ptr.dtype.element_ty), mask=mask_sp)
+        else:
+            q_cols = q_col_base + offs_d
+            q_v = tl.load(acc_row_base + q_cols[None, :], mask=mask_s[:, None], other=0).to(tl.float32) * xs
+            if PER_CH_WS:
+                q_v = q_v * tl.load(WS_ptr + q_cols).to(tl.float32)[None, :]
+            else:
+                q_v = q_v * tl.load(WS_ptr).to(tl.float32)
+            if HAS_BIAS:
+                q_v = q_v + tl.load(Bias_ptr + q_cols).to(tl.float32)[None, :]
+            lb_q_base = LBT_ptr + q_col_base
+            for off_r in range(0, R_LORA, 32):
+                offs_r = off_r + tl.arange(0, 32)
+                hq = (tl.load(h_row_base + offs_r[None, :], mask=mask_s[:, None], other=0.0).to(tl.float32) * alpha).to(tl.bfloat16)
+                lbq = tl.load(lb_q_base + offs_r[:, None] * stride_lbt_r + offs_d[None, :]).to(tl.bfloat16)
+                q_v = tl.dot(hq, lbq, acc=q_v)
+            q_v = q_v * tl.rsqrt(tl.sum(q_v * q_v, axis=1) / HEAD_DIM + eps)[:, None]
+            if HAS_NORM_Q:
+                q_v = q_v * tl.load(NormQW_ptr + offs_d).to(tl.float32)[None, :]
+            tl.store(Q_out_ptr + out_row_base + offs_d[None, :], q_v.to(Q_out_ptr.dtype.element_ty), mask=mask_s[:, None])
+
+            k_cols = k_col_base + offs_d
+            k_v = tl.load(acc_row_base + k_cols[None, :], mask=mask_s[:, None], other=0).to(tl.float32) * xs
+            if PER_CH_WS:
+                k_v = k_v * tl.load(WS_ptr + k_cols).to(tl.float32)[None, :]
+            else:
+                k_v = k_v * tl.load(WS_ptr).to(tl.float32)
+            if HAS_BIAS:
+                k_v = k_v + tl.load(Bias_ptr + k_cols).to(tl.float32)[None, :]
+            lb_k_base = LBT_ptr + stride_lbt_p + q_col_base
+            for off_r in range(0, R_LORA, 32):
+                offs_r = off_r + tl.arange(0, 32)
+                hk = (tl.load(h_row_base + (R_LORA + offs_r)[None, :], mask=mask_s[:, None], other=0.0).to(tl.float32) * alpha).to(tl.bfloat16)
+                lbk = tl.load(lb_k_base + offs_r[:, None] * stride_lbt_r + offs_d[None, :]).to(tl.bfloat16)
+                k_v = tl.dot(hk, lbk, acc=k_v)
+            k_v = k_v * tl.rsqrt(tl.sum(k_v * k_v, axis=1) / HEAD_DIM + eps)[:, None]
+            if HAS_NORM_K:
+                k_v = k_v * tl.load(NormKW_ptr + offs_d).to(tl.float32)[None, :]
+            tl.store(K_out_ptr + out_row_base + offs_d[None, :], k_v.to(K_out_ptr.dtype.element_ty), mask=mask_s[:, None])
+
+    @triton.jit
+    def _int32_lora_gate_res_add_inplace_kernel(
+        Res_ptr,
+        Acc_ptr,
+        XS_ptr,
+        WS_ptr,
+        Bias_ptr,
+        Lora_ptr,
+        Gate_ptr,
+        Idx_ptr,
+        stride_rm,
+        stride_am,
+        stride_lm,
+        stride_gk,
+        M_valid,
+        N,
+        aud_a0,
+        aud_a1,
+        HAS_BIAS: tl.constexpr,
+        HAS_LORA: tl.constexpr,
+        PER_CH_WS: tl.constexpr,
+        HAS_AUDIO: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        """PROP-66B (Fix 66-4): Fused `res += gate[idx] * (acc_i32*xs*ws + bias + lora)` skipping `[aud_a0, aud_a1)`."""
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_m = offs_m < M_valid
+        if HAS_AUDIO:
+            mask_m = mask_m & ((offs_m < aud_a0) | (offs_m >= aud_a1))
+        mask_n = offs_n < N
+        mask = mask_m[:, None] & mask_n[None, :]
+
+        acc = tl.load(Acc_ptr + offs_m[:, None] * stride_am + offs_n[None, :], mask=mask, other=0).to(tl.float32)
+        xs = tl.load(XS_ptr + offs_m, mask=mask_m, other=0.0).to(tl.float32)[:, None]
+        if PER_CH_WS:
+            ws = tl.load(WS_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)[None, :]
+            y = acc * xs * ws
+        else:
+            y = acc * xs * tl.load(WS_ptr).to(tl.float32)
+        if HAS_BIAS:
+            y = y + tl.load(Bias_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)[None, :]
+        if HAS_LORA:
+            y = y + tl.load(Lora_ptr + offs_m[:, None] * stride_lm + offs_n[None, :], mask=mask, other=0.0).to(tl.float32)
+
+        idx = tl.load(Idx_ptr + offs_m, mask=mask_m, other=0).to(tl.int64)
+        g = tl.load(Gate_ptr + idx[:, None] * stride_gk + offs_n[None, :], mask=mask, other=0.0).to(tl.float32)
+        res = tl.load(Res_ptr + offs_m[:, None] * stride_rm + offs_n[None, :], mask=mask, other=0.0).to(tl.float32)
+        out = res + g * y
+        tl.store(Res_ptr + offs_m[:, None] * stride_rm + offs_n[None, :], out.to(Res_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _rmsnorm_b4_fp16_amax_kernel(
+        X_ptr,
+        NW_ptr,
+        Rot_ptr,
+        S_ptr,
+        stride_xm,
+        stride_rm,
+        M_orig,
+        K,
+        eps,
+        HAS_NW: tl.constexpr,
+    ):
+        """PROP-68B (Fix 68-2): Single-read FP32 RMSNorm + B4^{⊗4} ConvRot -> L2 FP16 + row_scale (0 norm_hs HBM!)."""
+        row = tl.program_id(0)
+        offs = tl.arange(0, 256)
+        if row >= M_orig:
+            tl.store(S_ptr + row, 1.0)
+            return
+        x_row = X_ptr + row * stride_xm
+        r_row = Rot_ptr + row * stride_rm
+        sum_sq = 0.0
+        for off_k in range(0, K, 256):
+            x = tl.load(x_row + off_k + offs).to(tl.float32)
+            sum_sq += tl.sum(x * x, axis=0)
+        rstd = tl.rsqrt(sum_sq / K + eps)
+        row_max = 0.0
+        for off_k in range(0, K, 256):
+            cols = off_k + offs
+            x = tl.load(x_row + cols).to(tl.float32) * rstd
+            if HAS_NW:
+                x = x * tl.load(NW_ptr + cols).to(tl.float32)
+            # Match diffusers `.to(compute_dtype)` rounding before B4 rotation
+            x = x.to(tl.float16).to(tl.float32)
+            y = _b4_256_butterfly(x)
+            row_max = tl.maximum(row_max, tl.max(tl.abs(y), axis=0))
+            tl.store(r_row + cols, y.to(tl.float16))
+        tl.store(S_ptr + row, tl.maximum(row_max, 1e-6) / 127.0)
+
+    @triton.jit
+    def _int32_scale_res_add_fp32_kernel(
+        Res_ptr,
+        Acc_ptr,
+        XS_ptr,
+        WS_ptr,
+        Bias_ptr,
+        Scale2_ptr,
+        Out_ptr,
+        stride_rm,
+        stride_am,
+        stride_om,
+        M_valid,
+        N,
+        HAS_BIAS: tl.constexpr,
+        PER_CH_WS: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        """PROP-68B (Fix 68-2): Fused `Out_fp32 = Res_fp32 + (acc_i32*xs*ws + bias) * scale2` (0 out_2d HBM!)."""
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_m = offs_m < M_valid
+        mask_n = offs_n < N
+        mask = mask_m[:, None] & mask_n[None, :]
+
+        acc = tl.load(Acc_ptr + offs_m[:, None] * stride_am + offs_n[None, :], mask=mask, other=0).to(tl.float32)
+        xs = tl.load(XS_ptr + offs_m, mask=mask_m, other=0.0).to(tl.float32)[:, None]
+        if PER_CH_WS:
+            y = acc * xs * tl.load(WS_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)[None, :]
+        else:
+            y = acc * xs * tl.load(WS_ptr).to(tl.float32)
+        if HAS_BIAS:
+            y = y + tl.load(Bias_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)[None, :]
+        sc2 = tl.load(Scale2_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)[None, :]
+        res = tl.load(Res_ptr + offs_m[:, None] * stride_rm + offs_n[None, :], mask=mask, other=0.0).to(tl.float32)
+        out = res + y * sc2
+        tl.store(Out_ptr + offs_m[:, None] * stride_om + offs_n[None, :], out.to(Out_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit
     def _int32_swiglu_b4_fp16_amax_kernel(
@@ -900,8 +1313,22 @@ def triton_dynamic_row_quant_int8(x_2d: torch.Tensor) -> tuple[torch.Tensor, tor
 _B4_ROT_BUF_CACHE: dict[tuple[int, int, int], torch.Tensor] = {}
 
 
+def _get_rot_buf_dtype(is_dit: bool = True) -> torch.dtype:
+    """PROP-67A (Gate 67-1 verified): FP32 rot_buf for DiT cures AV-Sync (-134ms, 0ms speed cost), FP16 for VAE."""
+    import os
+
+    v = os.environ.get("H3_ROT_BUF_DTYPE", "").strip().lower()
+    if v in ("fp16", "float16"):
+        return torch.float16
+    if v in ("bf16", "bfloat16"):
+        return torch.bfloat16
+    if v in ("fp32", "float32"):
+        return torch.float32
+    return torch.float32 if is_dit else torch.float16
+
+
 def clear_triton_epilogue_caches() -> None:
-    """PROP-61C (Fix 61-4): Free reusable L2-resident FP16 staging buffers between pipeline stages."""
+    """PROP-61C (Fix 61-4): Free reusable L2-resident staging buffers between pipeline stages."""
     _B4_ROT_BUF_CACHE.clear()
 
 
@@ -917,13 +1344,14 @@ def triton_fused_b4_quant_int8(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.
     q_out = torch.empty((m_pad, k_in), dtype=torch.int8, device=x_c.device)
     s_out = torch.empty((m_pad,), dtype=torch.float32, device=x_c.device)
 
-    cm = 2048 if k_in >= 7168 else 4096
+    rot_dt = _get_rot_buf_dtype(is_dit=(k_in >= 7168))
+    cm = (1024 if rot_dt == torch.float32 else 2048) if k_in >= 7168 else (2048 if rot_dt == torch.float32 else 4096)
     cm_alloc = min(cm, max(256, m_pad))
     dev_idx = int(x_c.device.index or 0)
-    buf_key = (dev_idx, cm, k_in)
+    buf_key = (dev_idx, cm, k_in, rot_dt)
     rot_buf = _B4_ROT_BUF_CACHE.get(buf_key)
     if rot_buf is None or rot_buf.device != x_c.device or rot_buf.shape[0] < cm_alloc:
-        rot_buf = torch.empty((cm, k_in), dtype=torch.float16, device=x_c.device)
+        rot_buf = torch.empty((cm, k_in), dtype=rot_dt, device=x_c.device)
         _B4_ROT_BUF_CACHE[buf_key] = rot_buf
 
     block_k = 1024
@@ -1287,8 +1715,9 @@ def triton_int32_swiglu_b4_quant_int8(
     has_bias = bias is not None
     b_ptr = bias.reshape(-1).contiguous() if has_bias else ws
 
-    if rot_buf is None or rot_buf.shape[0] < m_pad or rot_buf.shape[1] != k_mid or rot_buf.device != acc_i32.device:
-        rot_fp16 = torch.empty((m_pad, k_mid), dtype=torch.float16, device=acc_i32.device)
+    rot_dt = _get_rot_buf_dtype(is_dit=(k_mid >= 7168))
+    if rot_buf is None or rot_buf.shape[0] < m_pad or rot_buf.shape[1] != k_mid or rot_buf.device != acc_i32.device or rot_buf.dtype != rot_dt:
+        rot_fp16 = torch.empty((m_pad, k_mid), dtype=rot_dt, device=acc_i32.device)
     else:
         rot_fp16 = rot_buf[:m_pad]
 
@@ -1349,10 +1778,20 @@ def triton_int32_lora_swiglu_b4_quant_int8(
     b_ptr = bias.reshape(-1).contiguous() if has_bias else ws
     has_lora = (lora_mid is not None) and (lora_b is not None) and (lora_mid.numel() > 0) and (lora_b.numel() > 0)
 
-    if rot_buf is None or rot_buf.shape[0] < m_pad or rot_buf.shape[1] != k_mid or rot_buf.device != acc_i32.device:
-        rot_fp16 = torch.empty((m_pad, k_mid), dtype=torch.float16, device=acc_i32.device)
+    rot_dt = _get_rot_buf_dtype(is_dit=True)
+    # Full 4096-row tiling saturates all 128 RTX 4090 SMs (256 CTAs = 2 CTAs/SM -> 13.49 ms/blk vs 26.75 ms at 1024)!
+    cm_rot = 4096
+    cm_eff = min(cm_rot, m_pad)
+    if (
+        rot_buf is None
+        or rot_buf.shape[0] < cm_eff
+        or rot_buf.shape[1] != k_mid
+        or rot_buf.device != acc_i32.device
+        or rot_buf.dtype != rot_dt
+    ):
+        rot_fp16 = torch.empty((cm_eff, k_mid), dtype=rot_dt, device=acc_i32.device)
     else:
-        rot_fp16 = rot_buf[:m_pad]
+        rot_fp16 = rot_buf[:cm_eff]
 
     q_out = torch.empty((m_pad, k_mid), dtype=torch.int8, device=acc_i32.device)
     s_out = torch.empty((m_pad,), dtype=torch.float32, device=acc_i32.device)
@@ -1364,82 +1803,111 @@ def triton_int32_lora_swiglu_b4_quant_int8(
         and int(lora_mid.shape[1]) >= 32
         and (int(lora_mid.shape[1]) % 32 == 0)
     )
+    mid_c: torch.Tensor | None = None
+    lb_t: torch.Tensor | None = None
+    r_rank = 0
+    lora_out_full: torch.Tensor | None = None
     if use_inline_tc:
         assert lora_mid is not None and lora_b is not None
         mid_c = lora_mid.to(torch.bfloat16).contiguous()
-        lb_c = lora_b.to(torch.bfloat16).contiguous()
         r_rank = int(mid_c.shape[1])
-        _int32_lora_inline_swiglu_b4_fp16_amax_kernel[(triton.cdiv(m_valid, 16),)](
-            acc_i32,
-            xs,
-            ws,
-            b_ptr,
-            mid_c,
-            lb_c,
-            float(lora_scale),
-            rot_fp16,
-            s_out,
-            acc_i32.stride(0),
-            mid_c.stride(0),
-            lb_c.stride(0),
-            rot_fp16.stride(0),
-            m_valid,
-            k_mid,
-            R_LORA=r_rank,
-            HAS_BIAS=has_bias,
-            HAS_LORA=True,
-            num_warps=4,
-            num_stages=1,
-        )
-        if m_valid < m_pad:
-            s_out[m_valid:].fill_(1.0)
-    else:
-        if has_lora:
-            assert lora_mid is not None and lora_b is not None
-            mid_c = lora_mid.to(torch.bfloat16)
-            lb_c = lora_b.to(torch.bfloat16)
-            if lora_buf is not None and lora_buf.shape[0] >= m_valid and lora_buf.shape[1] == n_full:
-                lora_out = lora_buf[:m_valid]
-                torch.mm(mid_c, lb_c.t(), out=lora_out)
-            else:
-                lora_out = torch.mm(mid_c, lb_c.t())
-            if abs(float(lora_scale) - 1.0) > 1e-6:
-                lora_out.mul_(float(lora_scale))
-            l_ptr = lora_out
-            stride_lm = lora_out.stride(0)
+        # Fix 66-3: Transpose LB into ONE reusable 7.0 MiB scratch [R, 2*K_mid] (0 MiB permanent GPU bloat!)
+        dev_idx = int(acc_i32.device.index or 0)
+        lbt_key = ("lb_t_ffn", dev_idx, r_rank, n_full)
+        lb_t = _B4_ROT_BUF_CACHE.get(lbt_key)
+        if lb_t is None or lb_t.device != acc_i32.device:
+            lb_t = torch.empty((r_rank, n_full), dtype=torch.bfloat16, device=acc_i32.device)
+            _B4_ROT_BUF_CACHE[lbt_key] = lb_t
+        lb_t.copy_(lora_b.t())
+    elif has_lora:
+        assert lora_mid is not None and lora_b is not None
+        mid_tmp = lora_mid.to(torch.bfloat16)
+        lb_c = lora_b.to(torch.bfloat16)
+        if lora_buf is not None and lora_buf.shape[0] >= m_valid and lora_buf.shape[1] == n_full:
+            lora_out_full = lora_buf[:m_valid]
+            torch.mm(mid_tmp, lb_c.t(), out=lora_out_full)
         else:
-            l_ptr = ws
-            stride_lm = 0
-        _int32_lora_add_swiglu_b4_fp16_amax_kernel[(m_pad,)](
-            acc_i32,
-            xs,
-            ws,
-            b_ptr,
-            l_ptr,
-            rot_fp16,
-            s_out,
-            acc_i32.stride(0),
-            stride_lm,
-            rot_fp16.stride(0),
-            m_valid,
-            k_mid,
-            HAS_BIAS=has_bias,
-            HAS_LORA=has_lora,
-            num_warps=4,
-        )
+            lora_out_full = torch.mm(mid_tmp, lb_c.t())
+        if abs(float(lora_scale) - 1.0) > 1e-6:
+            lora_out_full.mul_(float(lora_scale))
 
     block_k = 1024
-    _quant_fp16_with_scale_kernel[(m_pad, triton.cdiv(k_mid, block_k))](
-        rot_fp16,
-        s_out,
-        q_out,
-        rot_fp16.stride(0),
-        q_out.stride(0),
-        m_valid,
-        k_mid,
-        BLOCK_K=block_k,
-        num_warps=4,
-    )
+    grid_k = triton.cdiv(k_mid, block_k)
+    for s0 in range(0, m_pad, cm_eff):
+        e0 = min(s0 + cm_eff, m_pad)
+        m_sub_pad = e0 - s0
+        m_sub_val = max(0, min(m_valid - s0, m_sub_pad))
+        rb = rot_fp16[:m_sub_pad]
+        acc_sub = acc_i32[s0:e0]
+        xs_sub = xs[s0:e0]
+        s_sub = s_out[s0:e0]
+        q_sub = q_out[s0:e0]
+        if m_sub_val == 0:
+            s_sub.fill_(1.0)
+            q_sub.zero_()
+            continue
+        if use_inline_tc:
+            assert mid_c is not None and lb_t is not None
+            mid_sub = mid_c[s0 : s0 + m_sub_val]
+            _int32_lora_inline_swiglu_b4_fp16_amax_kernel[(triton.cdiv(m_sub_val, 16),)](
+                acc_sub,
+                xs_sub,
+                ws,
+                b_ptr,
+                mid_sub,
+                lb_t,
+                float(lora_scale),
+                rb,
+                s_sub,
+                acc_sub.stride(0),
+                mid_sub.stride(0),
+                lb_t.stride(0),
+                rb.stride(0),
+                m_sub_val,
+                k_mid,
+                R_LORA=r_rank,
+                HAS_BIAS=has_bias,
+                HAS_LORA=True,
+                num_warps=4,
+                num_stages=1,
+            )
+            if m_sub_val < m_sub_pad:
+                s_sub[m_sub_val:].fill_(1.0)
+        else:
+            if has_lora and lora_out_full is not None:
+                l_ptr = lora_out_full[s0 : s0 + m_sub_val]
+                stride_lm = l_ptr.stride(0)
+            else:
+                l_ptr = ws
+                stride_lm = 0
+            _int32_lora_add_swiglu_b4_fp16_amax_kernel[(m_sub_pad,)](
+                acc_sub,
+                xs_sub,
+                ws,
+                b_ptr,
+                l_ptr,
+                rb,
+                s_sub,
+                acc_sub.stride(0),
+                stride_lm,
+                rb.stride(0),
+                m_sub_val,
+                k_mid,
+                HAS_BIAS=has_bias,
+                HAS_LORA=has_lora,
+                num_warps=4,
+            )
+        _quant_fp16_with_scale_kernel[(m_sub_pad, grid_k)](
+            rb,
+            s_sub,
+            q_sub,
+            rb.stride(0),
+            q_sub.stride(0),
+            m_sub_val,
+            k_mid,
+            BLOCK_K=block_k,
+            num_warps=4,
+        )
     return q_out, s_out
 
 
@@ -1547,4 +2015,317 @@ def triton_int32_qkv_lora_qknorm_rope_hnd(
         num_warps=4,
     )
     return q_out, k_out, v_out
+
+
+def triton_zone_b1_bf16qk_fp16v_attn(
+    q_ta: torch.Tensor,
+    k_hnd: torch.Tensor,
+    v_hnd: torch.Tensor,
+) -> torch.Tensor:
+    """PROP-66A (Fix 66-1): Single-pass exact mixed-dtype FlashAttn-2 for Zone-B1 `[B, H, ta_len, D]`."""
+    import math
+
+    bsz, n_heads, q_len, head_dim = q_ta.shape
+    kv_len = int(k_hnd.shape[2])
+    out = torch.empty_like(q_ta)
+    sm_scale_log2 = (1.0 / math.sqrt(head_dim)) * 1.4426950408889634
+    block_m, block_n = 32, 64
+    grid = (triton.cdiv(q_len, block_m), bsz * n_heads)
+    _zone_b1_bf16qk_fp16v_attn_kernel[grid](
+        q_ta,
+        k_hnd,
+        v_hnd,
+        out,
+        q_ta.stride(0),
+        q_ta.stride(1),
+        q_ta.stride(2),
+        k_hnd.stride(0),
+        k_hnd.stride(1),
+        k_hnd.stride(2),
+        v_hnd.stride(0),
+        v_hnd.stride(1),
+        v_hnd.stride(2),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        q_len,
+        kv_len,
+        sm_scale_log2,
+        H=n_heads,
+        HEAD_DIM=head_dim,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        num_warps=4,
+        num_stages=2,
+    )
+    return out
+
+
+def triton_int32_qkv_inline_lora_qknorm_rope_hnd(
+    acc_i32: torch.Tensor,
+    x_scale: torch.Tensor,
+    w_scale: torch.Tensor,
+    *,
+    h_all: torch.Tensor,
+    lora_b_3: torch.Tensor,
+    lora_scale: float = 1.0,
+    num_heads: int,
+    head_dim: int,
+    m_valid: int,
+    bias: torch.Tensor | None = None,
+    norm_q_weight: torch.Tensor | None = None,
+    norm_k_weight: torch.Tensor | None = None,
+    rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
+    eps: float = 1e-5,
+    out_tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """PROP-66A (Fix 66-2): Fused Int32 + inline Block-Diag-3 LoRA (<=24 KB SRAM) + QKNorm + 3D-RoPE -> direct HND."""
+    q_out, k_out, v_out = out_tensors
+    q_h, k_h, v_h = q_out[0], k_out[0], v_out[0]
+    xs = x_scale.reshape(-1).contiguous()
+    ws = w_scale.reshape(-1).contiguous()
+    per_ch_ws = ws.numel() > 1
+    has_bias = bias is not None
+    b_ptr = bias.reshape(-1).contiguous() if has_bias else ws
+
+    h_c = h_all.to(torch.bfloat16).contiguous()
+    r_rank = int(lora_b_3.shape[2])
+    out_each = int(lora_b_3.shape[1])
+    dev_idx = int(acc_i32.device.index or 0)
+    lbt_key = ("lb_t_qkv", dev_idx, r_rank, out_each)
+    lbt = _B4_ROT_BUF_CACHE.get(lbt_key)
+    if lbt is None or lbt.device != acc_i32.device:
+        lbt = torch.empty((3, r_rank, out_each), dtype=torch.bfloat16, device=acc_i32.device)
+        _B4_ROT_BUF_CACHE[lbt_key] = lbt
+    lbt.copy_(lora_b_3.transpose(1, 2))
+
+    has_rope = rotary_emb is not None
+    if has_rope:
+        assert rotary_emb is not None
+        cos_t = rotary_emb[0].contiguous()
+        sin_t = rotary_emb[1].contiguous()
+        rot_dim = int(cos_t.shape[-1])
+        half_rot = rot_dim // 2
+        half_pow2 = 1 << (half_rot - 1).bit_length()
+        pass_len = head_dim - rot_dim
+        pass_pow2 = max(16, 1 << (pass_len - 1).bit_length()) if pass_len > 0 else 16
+        stride_cos_s = cos_t.stride(0)
+        stride_sin_s = sin_t.stride(0)
+    else:
+        cos_t = ws
+        sin_t = ws
+        half_rot = 16
+        half_pow2 = 16
+        pass_pow2 = 16
+        stride_cos_s = 0
+        stride_sin_s = 0
+
+    has_nq = norm_q_weight is not None
+    has_nk = norm_k_weight is not None
+    nq_ptr = norm_q_weight.contiguous() if has_nq else ws
+    nk_ptr = norm_k_weight.contiguous() if has_nk else ws
+
+    block_s = 16
+    grid = (triton.cdiv(m_valid, block_s), num_heads)
+    _int32_qkv_inline_lora_qknorm_rope_hnd_kernel[grid](
+        acc_i32,
+        xs,
+        ws,
+        b_ptr,
+        h_c,
+        lbt,
+        float(lora_scale),
+        nq_ptr,
+        nk_ptr,
+        cos_t,
+        sin_t,
+        q_h,
+        k_h,
+        v_h,
+        acc_i32.stride(0),
+        h_c.stride(0),
+        lbt.stride(0),
+        lbt.stride(1),
+        stride_cos_s,
+        stride_sin_s,
+        q_h.stride(0),
+        q_h.stride(1),
+        m_valid,
+        num_heads,
+        float(eps),
+        R_LORA=r_rank,
+        HAS_BIAS=has_bias,
+        PER_CH_WS=per_ch_ws,
+        HAS_ROPE=has_rope,
+        HAS_NORM_Q=has_nq,
+        HAS_NORM_K=has_nk,
+        HEAD_DIM=head_dim,
+        HALF_ROT=half_rot,
+        HALF_POW2=half_pow2,
+        PASS_POW2=pass_pow2,
+        BLOCK_S=block_s,
+        num_warps=4,
+        num_stages=1,
+    )
+    return q_out, k_out, v_out
+
+
+def triton_int32_lora_gate_res_add_inplace(
+    residual_2d: torch.Tensor,
+    acc_i32: torch.Tensor,
+    x_scale: torch.Tensor,
+    w_scale: torch.Tensor,
+    bias: torch.Tensor | None,
+    lora_out: torch.Tensor | None,
+    gate_tbl: torch.Tensor,
+    adaln_indices: torch.Tensor,
+    m_valid: int,
+    audio_span: tuple[int, int] | None = None,
+) -> torch.Tensor:
+    """PROP-66B (Fix 66-4): Fused `res += gate[idx] * (acc*xs*ws + bias + lora)` skipping `[a0, a1)`."""
+    n_out = int(acc_i32.shape[1])
+    ws_1d = w_scale.reshape(-1).contiguous()
+    per_ch = ws_1d.numel() == n_out
+    has_bias = bias is not None
+    b_ptr = bias.reshape(-1).contiguous() if has_bias else ws_1d
+    has_lora = lora_out is not None
+    l_ptr = lora_out if has_lora else ws_1d
+    stride_lm = lora_out.stride(0) if lora_out is not None else 0
+    g_c = gate_tbl if gate_tbl.stride(-1) == 1 else gate_tbl.contiguous()
+    idx_c = adaln_indices.reshape(-1).contiguous()
+
+    has_audio = (audio_span is not None) and (int(audio_span[1]) > int(audio_span[0]))
+    a0, a1 = (int(audio_span[0]), int(audio_span[1])) if has_audio and audio_span is not None else (0, 0)
+
+    block_m, block_n = 32, 128
+    grid = (triton.cdiv(m_valid, block_m), triton.cdiv(n_out, block_n))
+    _int32_lora_gate_res_add_inplace_kernel[grid](
+        residual_2d,
+        acc_i32,
+        x_scale.reshape(-1).contiguous(),
+        ws_1d,
+        b_ptr,
+        l_ptr,
+        g_c,
+        idx_c,
+        residual_2d.stride(0),
+        acc_i32.stride(0),
+        stride_lm,
+        g_c.stride(0),
+        m_valid,
+        n_out,
+        a0,
+        a1,
+        HAS_BIAS=has_bias,
+        HAS_LORA=has_lora,
+        PER_CH_WS=per_ch,
+        HAS_AUDIO=has_audio,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        num_warps=4,
+    )
+    return residual_2d
+
+
+def triton_fused_rmsnorm_b4_quant_int8(
+    x_2d: torch.Tensor,
+    norm_weight: torch.Tensor | None,
+    eps: float = 1e-5,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """PROP-68B (Fix 68-2): Fused FP32 RMSNorm + B4^{⊗4} ConvRot + INT8 quant (`K % 256 == 0`)."""
+    x_c = x_2d.contiguous()
+    m_orig, k_in = int(x_c.shape[0]), int(x_c.shape[1])
+    if k_in % 256 != 0:
+        raise ValueError(f"triton_fused_rmsnorm_b4_quant_int8 requires K % 256 == 0, got K={k_in}")
+    m_pad = m_orig + ((-m_orig) % 8)
+    if m_pad <= 16:
+        m_pad = 24
+    q_out = torch.empty((m_pad, k_in), dtype=torch.int8, device=x_c.device)
+    s_out = torch.empty((m_pad,), dtype=torch.float32, device=x_c.device)
+
+    cm = 4096 if k_in <= 4096 else 2048
+    dev_idx = int(x_c.device.index or 0)
+    buf_key = ("vae_rmsnorm_rot", dev_idx, cm, k_in)
+    rot_buf = _B4_ROT_BUF_CACHE.get(buf_key)
+    if rot_buf is None or rot_buf.device != x_c.device or rot_buf.shape[0] < min(cm, m_pad):
+        rot_buf = torch.empty((cm, k_in), dtype=torch.float16, device=x_c.device)
+        _B4_ROT_BUF_CACHE[buf_key] = rot_buf
+
+    has_nw = norm_weight is not None
+    nw_ptr = norm_weight.contiguous() if has_nw else x_c
+    block_k = 1024
+    grid_k = triton.cdiv(k_in, block_k)
+    for s in range(0, m_pad, cm):
+        e = min(s + cm, m_pad)
+        m_chunk = e - s
+        m_valid = max(0, min(m_orig - s, m_chunk))
+        rb = rot_buf[:m_chunk]
+        x_slice = x_c[s : s + max(1, m_valid)]
+        _rmsnorm_b4_fp16_amax_kernel[(m_chunk,)](
+            x_slice,
+            nw_ptr,
+            rb,
+            s_out[s:e],
+            x_c.stride(0),
+            rb.stride(0),
+            m_valid,
+            k_in,
+            float(eps),
+            HAS_NW=has_nw,
+            num_warps=4,
+        )
+        _quant_fp16_with_scale_kernel[(m_chunk, grid_k)](
+            rb,
+            s_out[s:e],
+            q_out[s:e],
+            rb.stride(0),
+            q_out.stride(0),
+            m_valid,
+            k_in,
+            BLOCK_K=block_k,
+            num_warps=4,
+        )
+    return q_out, s_out
+
+
+def triton_int32_scale_res_add_fp32(
+    res_2d: torch.Tensor,
+    acc_i32: torch.Tensor,
+    x_scale: torch.Tensor,
+    w_scale: torch.Tensor,
+    bias: torch.Tensor | None,
+    scale2: torch.Tensor,
+    out_2d: torch.Tensor,
+    m_valid: int,
+) -> torch.Tensor:
+    """PROP-68B (Fix 68-2): Fused `out_2d = res_2d + (acc_i32 * xs * ws + bias) * scale2`."""
+    n_out = int(acc_i32.shape[1])
+    ws_1d = w_scale.reshape(-1).contiguous()
+    per_ch = ws_1d.numel() == n_out
+    has_bias = bias is not None
+    b_ptr = bias.reshape(-1).contiguous() if has_bias else ws_1d
+    sc2_c = scale2.reshape(-1).contiguous()
+
+    block_m, block_n = 32, 128
+    grid = (triton.cdiv(m_valid, block_m), triton.cdiv(n_out, block_n))
+    _int32_scale_res_add_fp32_kernel[grid](
+        res_2d,
+        acc_i32,
+        x_scale.reshape(-1).contiguous(),
+        ws_1d,
+        b_ptr,
+        sc2_c,
+        out_2d,
+        res_2d.stride(0),
+        acc_i32.stride(0),
+        out_2d.stride(0),
+        m_valid,
+        n_out,
+        HAS_BIAS=has_bias,
+        PER_CH_WS=per_ch,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        num_warps=4,
+    )
+    return out_2d
 

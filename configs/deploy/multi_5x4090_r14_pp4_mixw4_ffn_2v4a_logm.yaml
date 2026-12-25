@@ -1,0 +1,107 @@
+acceleration:
+  attention_backend: sparge_sage
+  audio_adaptive_sil_boost:
+    tau_low:
+    - 0.5883
+    - 0.5986
+    - 0.6261
+    - 0.664
+    tau_floor:
+    - 0.46
+    - 0.48
+    - 0.53
+    - 0.57
+    delta_gamma_max:
+    - 0.0
+    - 0.05
+    - 0.08
+    - 0.1
+    gamma_cap: 1.17
+  audio_silence_anchor_path: outputs/quantized/audio_vae_silence_anchor.pt
+  audio_velocity_gain_schedule:
+  - 1.0
+  - 1.0
+  - 1.0
+  - 1.0
+  cache_mode: none
+  fused_qkv_qknorm_rope: true
+  keep_fused_qkv: true
+  lora_checkpoint: models/Comfy-Org-MiniMax-H3/loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors
+  sparge_interior_keep_mult: 0.77
+  sparge_keep_ratio: 0.35
+  sparge_local_band_blocks: 4
+  sparge_pin_temporal_neighbors: true
+  sparge_step0_keep_ratio: 0.65
+  logm_kv:
+    storage_dtype: bf16
+    use_logm_bias: true
+    text_t_mode: audio
+enforce_mem_fraction: false
+inference:
+  audio_latents_per_second: 40
+  audio_shift: 3.0
+  canvas_multiple: 32
+  fps: 24
+  guidance_distilled_no_cfg: true
+  max_pixels: 1032192
+  num_frames: 124
+  num_inference_steps: 4
+  schedule_preset: turbo8_2v4a
+  short_edge: 768
+  video_shift: 12.0
+lifecycle:
+  audio_vae_dtype: float32
+  chunked_ffn_rows: 8192
+  compile_video_vae_decoder: true
+  fused_adaln: true
+  host_ram_mode: disk_ring_buffer
+  ring_archive_manifest: outputs/quantized/minimax_h3_fl2va_mixw4_ffn_t8_assvd_v3_ring.manifest.json
+  stage1_offload_text_encoder: true
+  stage2_block_swap_blocks: 0
+  stage3_tiled_video_vae: true
+  time_embed_dtype: float32
+  use_nvenc: true
+  vae_fp16_accumulation: true
+  vae_int8_decoder: false
+  vae_tile_batch_size: 7
+model:
+  as_svd_checkpoint: outputs/quantized/mixw4_ffn_as_svd_v3.pt
+  audio_scheduler_dir: models/MiniMax-H3/audio_scheduler
+  audio_vae_dir: models/MiniMax-H3/audio_vae
+  decoder_only_vae_checkpoint: outputs/quantized/video_vae_decoder_convrot_int8_ffn.safetensors
+  dit_checkpoint: models/Comfy-Org-MiniMax-H3/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors
+  dit_format: comfy_pruned
+  processor_dir: models/MiniMax-H3/processor
+  quant_mode: mixw4_ffn_convrot
+  scheduler_dir: models/MiniMax-H3/scheduler
+  text_encoder_checkpoint: outputs/quantized/mc_ara_8b_w4.safetensors
+  text_encoder_config_dir: models/Qwen3-VL-8B-Instruct
+  tokenizer_dir: models/MiniMax-H3/tokenizer
+  variant: fl2va
+  video_vae_dir: models/MiniMax-H3/vae
+profile_name: multi_5x4090_r14_pp4_mixw4_ffn_2v4a_logm
+require_free_mib: 18000
+target_tier: 5× RTX 4090 — v2.1.0 SM89 CUDA SpargeSage + PROP-66/67/68 2V+4A (55+
+  MP·s/min)
+topology:
+  batch_pool_gpus:
+  - 0
+  - 1
+  - 2
+  - 3
+  - 4
+  compile_tail_drain_vae: true
+  dit_pp_gpus:
+  - 1
+  - 2
+  - 3
+  - 4
+  dp_tail_drain: true
+  enc_gpu_vae_tile_batch_size: 14
+  encoder_vae_gpu: 0
+  overlap_stage3_on_enc_gpu: true
+  parallel_mode: pipeline_4gpu_ring
+  pipeline_microbatch_size: 4
+  tail_drain_on_dit_gpus: true
+  dp_tail_vae_tile_batch_size: 14
+vram_cap_mib: 23500

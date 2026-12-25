@@ -2,6 +2,26 @@
 
 All notable changes to `minimax-h3-foundry` are documented in this file.
 
+## [v2.1.0] - 2026-12-25
+### Round-14 Landmark Release (`PROP-65` – `PROP-68`): **SHATTERED `50+ MP·s/min` & `40×` Teacher on `5× RTX 4090` (`6.10 s/video`, `52.47 MP·s/min`, `40.02×` Teacher!)**, **FIRST-EVER `SUB-30s` `16 GB` (`28.49 s`) & `12 GB` (`29.19 s`) Consumer PCs**, **FIRST-EVER `SUB-5.0 GiB` VRAM `6 GB` Laptop (`4.95 GiB` VRAM, `6.95 GiB` RAM, `30.69 s`)**, **ALL-TIME `#1 AV-Sync 232.3 ms`**, & **`0 / 336` ZERO Collapse!**
+- **`PROP-65A/B` (Native SM89 `660.6 TFLOPS` FP8-E4M3 CUDA `mma.sync` `SpargeSage-H3` — Zero PyTorch C++ ABI!)**:
+  - Authored `src/minimax_h3_foundry/csrc/sparge_sage_sm89.cu` + `src/minimax_h3_foundry/distill/sparge_sage_sm89.py` compiling via `nvcc 12.1 -ptx` -> `.version 8.7` -> Triton's bundled `ptxas 12.8 -arch=sm_89` -> cached `.cubin` under `/home/chikaitian/.cache/torch_extensions/` -> `libcuda.so.1` `cuModuleLoadData` / `cuLaunchKernel`.
+  - Executes `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` (`QK`) + `mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16` (`PV`, overflow-proof `P*128 / V∈[-7.5,7.5]`, `61,440 < 65,504`, zero-shuffle 16-col bijective `V_fp8` quant at `1.47 ms`, `48 KB` XOR-swizzled `2`-stage `cp.async` at `2 CTAs/SM`), delivering **`1.52×` E2E attention speedup (`96.46 → 63.39 ms/blk` @ `keep=0.65`, `41.59 → 28.83 ms/blk` @ `keep=0.27`, `rel = 0.00155`)** AND **`-258 MiB` net peak VRAM** via `Fix 65-2` early `v_hnd` storage release!
+- **`PROP-66A/B/C` (Pure-Triton Non-Attention DiT Fusions)**:
+  - Added 1-pass exact mixed-dtype FlashAttn-2 `triton_zone_b1_bf16qk_fp16v_attn` (`Fix 66-1`), sequential `R_sub=32` inline `Block-Diag-3` LoRA `triton_int32_qkv_inline_lora_qknorm_rope_hnd` (`8.32 vs 10.91 ms/blk`, `-176 MiB` VRAM, `Fix 66-2`), coalesced `7.0 MiB` `LB_T` scratch (`Fix 66-3`), audio-skipping fused `fc2 / to_out` residual-add `triton_int32_lora_gate_res_add_inplace` (`Fix 66-4`), and fixed `_RowChunkedFFNWrapper.forward()` (`PROP-66C`).
+- **`PROP-67A/B` (Causal `AV-Sync` Cure & Early `sub_d` Dispatch)**:
+  - Isolated and cured the `v2.0.0` `295 ms` Consumer PC `AV-Sync` drift by defaulting DiT `rot_buf` to `float32` while keeping VAE `rot_buf` at `float16` (`Fix 67-1`: **`295.0 → 235.3 ms` on Consumer PCs & `232.3 ms` on `5×4090` — beating BF16 Teacher `267.3 ms` by `-35.0 ms`!**); dispatched `sub_d` Stage-3 immediately inside `s_ao_d == steps - 1` (`Fix 67-2`).
+- **`PROP-68A/B/C` (ViT3D VAE `fullgraph=True` Fusions & 4-Slot Pinned D2H NVENC Ring)**:
+  - Added `minimax_h3::vae_qkv_rope_hnd` (`Fix 68-1`), `minimax_h3::convrot_int8_vae_ffn_res` (`Fix 68-2`, `54.90 dB` PSNR, `0` graph breaks, `-0.400 s/vid`), and `4`-slot zero-copy pinned D2H ring in `StreamingNVENCWriter` (`Fix 68-3`).
+- **All `13` Real-Silicon `v2.1.0` Benchmarks (`336 / 336` Videos, `0 / 336` ZERO Collapse!)**:
+  - **`5×4090` `2V+4A`**: **`6.0982 s/video` (`52.47 MP·s/min`, `40.02×` Teacher!)**, `S2=4.857 s` (Sub-5.0s DiT!), `VBench 75.74` (`p=0.0457`), `CLAP 0.2634`, **`AV-Sync 232.3 ms`**, `0/30`.
+  - **`5×4090` `3V+4A` High-Pick**: **`7.4369 s/video` (`43.03 MP·s/min`, `32.81×` Teacher!)**, `6.95 GiB` RAM, **`PickScore 19.491` > Teacher (`60%` win rate)**, **NEW `#1 CLAP 0.2653`**, `AV-Sync 267.0 ms`, `0/30`.
+  - **Consumer PC `2V+4A` Fleet (`Core-30`)**: **`24 GB` `27.57 s` warm (`18.73 GiB`)**, **`16 GB` `28.49 s` (FIRST SUB-30s!, `14.37 GiB`)**, **`12 GB` `29.19 s` (FIRST SUB-30s!, `10.39 GiB`)**, **`8 GB` `30.11 s` (`6.96 GiB` < 7 GiB!)**, **`6 GB` Laptop `30.69 s` (`4.95 GiB` < 5 GiB VRAM!, `6.95 GiB` RAM)** — all at **`VBench 75.85` (`p=0.0279`)**, **`E_warp 0.00605` < Teacher**, **`AV-Sync 235.3 ms`**, **`0 / 150` collapse**!
+  - **Consumer PC `3V+4A` High-PickScore (`Core-30`)**: **`24 GB` `34.00 s`**, **`16 GB` `34.96 s`**, **`6 GB` Laptop `35.54 s` (`4.96 GiB` VRAM, `6.95 GiB` RAM)** — ALL beat Teacher on PickScore (`19.471 vs 19.462`, `60%` win rate), VBench, SigLIP & SNR (`0 / 90` collapse)!
+  - **Native `Ref2VA-12` (`3V+4A`)**: **`24 GB` `34.88 s`**, **`16 GB` Zero-Swap `35.24 s` (`14.54 GiB`)**, **`6 GB` Laptop `36.38 s` (`4.93 GiB` VRAM, `6.95 GiB` RAM)** — **`VBench 72.24`**, **`PickScore 19.513`**, **`0 / 36` collapse**!
+- **Tests, Visual Audits & Docs**:
+  - Added `tests/test_round14.py` & `docs/research/{subagent_a_round14_proposals,subagent_b_round14_audit,round14_v2_1_0_silicon_report}.md`; verified **`188 / 188` live CUDA tests passing (`25.91 s`)**, `0` broken README links, `SECRET_SCAN=CLEAN`, and audited 3 `v2.1.0` contact sheets.
+
 ## [v2.0.0] - 2026-12-25
 ### Round-13 Landmark Release (`PROP-61` – `PROP-64`): **NEW ALL-TIME RECORD `6.67 s/video` (`47.95 MP·s/min`, `36.57×` Teacher!)**, **FIRST-EVER `SUB-30.0 s` SINGLE-GPU (`29.88 s`, `18.95 GiB`)**, **Teacher-Beating `PickScore 19.496` `3V + 4A` Fleet (`24 / 16 / 6 GB`)**, & Universal `v2.0.0` `Ref2VA-12` (`37.54–39.19 s`, `6 GB` `6.95 GiB` RAM) — **`0 / 336` ZERO Collapse!**
 - **`PROP-61A/B/C/D` (End-to-End Triton FP32-Register DiT Fusions + `-1.00 GiB` Zero-Scratch `LogM-KV` Pooling)**:

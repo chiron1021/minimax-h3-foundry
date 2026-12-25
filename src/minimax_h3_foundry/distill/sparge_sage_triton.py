@@ -364,6 +364,7 @@ if HAS_TRITON:
         L,
         HEAD_DIM: tl.constexpr,
         BLOCK_N: tl.constexpr,
+        PAD_TO_BLOCK: tl.constexpr = False,
     ):
         """PROP-42A (Fix 42-1): Single-pass `(K - km)` + per-block INT8 quant (4× less HBM, exact OOB masking!)."""
         blk_n = tl.program_id(0).to(tl.int64)
@@ -385,7 +386,10 @@ if HAS_TRITON:
         k_i8 = tl.clamp(x_q, -127.0, 127.0).to(tl.int8)
 
         o_ptrs = K_int8_ptr + off_z * stride_oz + off_h * stride_oh + offs_n[:, None] * stride_on + offs_d[None, :]
-        tl.store(o_ptrs, k_i8, mask=mask_n)
+        if PAD_TO_BLOCK:
+            tl.store(o_ptrs, tl.where(mask_n, k_i8, 0))
+        else:
+            tl.store(o_ptrs, k_i8, mask=mask_n)
         tl.store(K_scale_ptr + off_z * stride_sz + off_h * stride_sh + blk_n, scale)
 
     @triton.jit
@@ -405,6 +409,7 @@ if HAS_TRITON:
         sm_scale_log2,
         HEAD_DIM: tl.constexpr,
         BLOCK_M: tl.constexpr,
+        PAD_TO_BLOCK: tl.constexpr = False,
     ):
         """Matches `sageattention.quant_per_block` exact `sm_scale * log2(e)` per-block INT8 Q quant."""
         blk_m = tl.program_id(0).to(tl.int64)
@@ -423,7 +428,10 @@ if HAS_TRITON:
         q_i8 = tl.clamp(x_q, -127.0, 127.0).to(tl.int8)
 
         o_ptrs = Q_int8_ptr + off_z * stride_oz + off_h * stride_oh + offs_m[:, None] * stride_on + offs_d[None, :]
-        tl.store(o_ptrs, q_i8, mask=mask_m)
+        if PAD_TO_BLOCK:
+            tl.store(o_ptrs, tl.where(mask_m, q_i8, 0))
+        else:
+            tl.store(o_ptrs, q_i8, mask=mask_m)
         tl.store(Q_scale_ptr + off_z * stride_sz + off_h * stride_sh + blk_m, scale)
 
 
@@ -488,6 +496,7 @@ def fused_smooth_k_per_block_int8(
     sm_scale: float | None = None,
     block_m: int = 128,
     block_n: int = 64,
+    pad_to_block: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """PROP-42A (Fix 42-1): Single-pass `Q` INT8 + fused `(K - km)` INT8 quant (zero `k_hnd` mutation, 4× less HBM!)."""
     b, h_qo, qo_len, d = q_vid.shape
@@ -497,7 +506,9 @@ def fused_smooth_k_per_block_int8(
     scale_eff = float(sm_scale) if sm_scale is not None else (1.0 / math.sqrt(float(d)))
     sm_scale_log2 = scale_eff * 1.4426950408889634
 
-    q_int8 = torch.empty((b, h_qo, qo_len, d), dtype=torch.int8, device=q_vid.device)
+    q_rows = n_q_blk * block_m if pad_to_block else qo_len
+    k_rows = n_k_blk * block_n if pad_to_block else kv_len
+    q_int8 = torch.empty((b, h_qo, q_rows, d), dtype=torch.int8, device=q_vid.device)
     q_scale = torch.empty((b, h_qo, n_q_blk), dtype=torch.float32, device=q_vid.device)
     _q_per_block_int8_scaled_kernel[(n_q_blk, h_qo, b)](
         q_vid,
@@ -515,10 +526,11 @@ def fused_smooth_k_per_block_int8(
         sm_scale_log2,
         HEAD_DIM=d,
         BLOCK_M=block_m,
+        PAD_TO_BLOCK=pad_to_block,
         num_warps=4,
     )
 
-    k_int8 = torch.empty((b, h_kv, kv_len, d), dtype=torch.int8, device=k_hnd.device)
+    k_int8 = torch.empty((b, h_kv, k_rows, d), dtype=torch.int8, device=k_hnd.device)
     k_scale = torch.empty((b, h_kv, n_k_blk), dtype=torch.float32, device=k_hnd.device)
     km_use = (
         km.squeeze(2).contiguous()
@@ -543,6 +555,7 @@ def fused_smooth_k_per_block_int8(
         kv_len,
         HEAD_DIM=d,
         BLOCK_N=block_n,
+        PAD_TO_BLOCK=pad_to_block,
         num_warps=4,
     )
     return q_int8, q_scale, k_int8, k_scale
@@ -700,6 +713,8 @@ def sparge_sage_attn_h3(
     out_ta: torch.Tensor | None = None,
     skip_zone_b1: bool = False,
     reuse_q_as_out: bool = False,
+    free_v_after_quant: bool = False,
+    use_sm89_cuda: bool = True,
 ) -> torch.Tensor:
     """Audio-exempt pure-Triton block-sparse `SageAttention` over HND `(B, H, S, D)`.
 
@@ -780,6 +795,62 @@ def sparge_sage_attn_h3(
     cnt_sz = kv_counts.stride(0) if kv_counts is not None else 0
     cnt_sh = kv_counts.stride(1) if kv_counts is not None else 0
 
+    # PROP-65A: Auto-dispatch native SM89 CUDA `QK-INT8 + 660.6 TFLOPS PV-FP8-E4M3-FP16acc` kernel on RTX 4090!
+    can_use_sm89 = False
+    if (
+        use_sm89_cuda
+        and HAS_TRITON
+        and q_vid.is_cuda
+        and head_dim == 128
+        and orig_dtype in (torch.bfloat16, torch.float16)
+    ):
+        from minimax_h3_foundry.distill.sparge_sage_sm89 import (
+            is_sparge_sage_sm89_available,
+            launch_sparge_sage_sm89_fwd,
+            smooth_quant_v_fp8_blk64_perm16,
+        )
+
+        can_use_sm89 = is_sparge_sage_sm89_available(q_vid.device)
+
+    if can_use_sm89:
+        # Fix 65-2: Quantize V -> V_fp8 (258 MiB) FIRST, then free dead v_hnd (-516 MiB) BEFORE Q/K INT8 quant!
+        v_fp8_blk, v_mean, v_scale = smooth_quant_v_fp8_blk64_perm16(v_hnd)
+        if (
+            free_v_after_quant
+            and v_hnd.storage_offset() == 0
+            and v_hnd.is_contiguous()
+            and v_hnd.untyped_storage().nbytes() == v_hnd.numel() * v_hnd.element_size()
+        ):
+            v_hnd.untyped_storage().resize_(0)
+        q_int8, q_scale, k_int8, k_scale = fused_smooth_k_per_block_int8(
+            q_vid, k_hnd, km, sm_scale=sm_scale, block_m=128, block_n=64, pad_to_block=True
+        )
+        if use_q_inplace:
+            out = q_hnd
+            if ta_len > 0 and ta_res is not None:
+                out[:, :, :ta_len] = ta_res
+        assert out is not None
+        o_vid = out[:, :, ta_len:]
+        qo_len = int(q_vid.shape[2])
+        launch_sparge_sage_sm89_fwd(
+            q_int8,
+            k_int8,
+            v_fp8_blk,
+            v_mean,
+            v_scale,
+            q_scale,
+            k_scale,
+            kv_indices,
+            kv_counts,
+            o_vid,
+            qo_len=qo_len,
+            kv_len=kv_len,
+        )
+        del v_fp8_blk, v_mean, v_scale, q_int8, q_scale, k_int8, k_scale, kv_indices
+        if kv_counts is not None:
+            del kv_counts
+        return out if out.dtype == orig_dtype else out.to(orig_dtype)
+
     # 3. Single-pass Q INT8 + fused `(K - km)` INT8 quant (4× less K HBM, zero mutation of `k_hnd`!)
     if HAS_TRITON and q_vid.is_cuda:
         q_int8, q_scale, k_int8, k_scale = fused_smooth_k_per_block_int8(
@@ -843,7 +914,7 @@ def sparge_sage_attn_h3(
             BLOCK_M=block_m,
             BLOCK_N=block_n,
             num_warps=4 if head_dim == 64 else 8,
-            num_stages=3 if head_dim == 64 else 4,
+            num_stages=3,
         )
         del v_fp8, v_mean, v_scale
     else:
@@ -884,7 +955,7 @@ def sparge_sage_attn_h3(
             BLOCK_M=block_m,
             BLOCK_N=block_n,
             num_warps=4 if head_dim == 64 else 8,
-            num_stages=3 if head_dim == 64 else 4,
+            num_stages=3,
         )
         if v_f16 is not v_hnd:
             del v_f16

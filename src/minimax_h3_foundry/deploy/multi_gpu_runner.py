@@ -2445,37 +2445,35 @@ def _pp4_int8_ring_rank_worker(
                                         from minimax_h3_foundry.models.lifecycle_pipeline import apply_post_euler_silence_floor
 
                                         mb_ao["a_rows"] = apply_post_euler_silence_floor(mb_ao["a_rows"], mu_sil_dev, audio_floor_cfg)
+                                    # PROP-67B (Fix 67-2): Dispatch each finished sub-wave immediately to GPU 0 Stage-3!
+                                    if s_ao_d == steps - 1:
+                                        sm_ao = static_mb[m_ao]
+                                        v_lat_cpu = (
+                                            mb_ao["v_rows"]
+                                            .reshape(1, sm_ao["n_vid_lat"], sm_ao["lh"] // 2, sm_ao["lw"] // 2, 24, 1, 2, 2)
+                                            .permute(0, 4, 1, 5, 2, 6, 3, 7)
+                                            .reshape(1, 24, sm_ao["n_vid_lat"], sm_ao["lh"], sm_ao["lw"])
+                                            .to(device="cpu", dtype=torch.float16)
+                                            .contiguous()
+                                        )
+                                        a_lat_cpu = (
+                                            mb_ao["a_rows"]
+                                            .reshape(MINIMAX_H3_AUDIO_CHANNELS, mb_ao["n_aud_lat"], 32)
+                                            .permute(0, 2, 1)
+                                            .to(device="cpu", dtype=torch.float32)
+                                            .contiguous()
+                                        )
+                                        s3_task_q.put({
+                                            "g_idx": m_ao,
+                                            "job": jobs[m_ao],
+                                            "v_lat_cpu": v_lat_cpu,
+                                            "a_lat_cpu": a_lat_cpu,
+                                        })
+                                        mb_ao.clear()
                                 del a_pred_recv_ao
 
                         for lc_m in all_lc_flush:
                             lc_m.clear()
-
-                        if rank == 0:
-                            for m_ao in ao_batch:
-                                sm_ao = static_mb[m_ao]
-                                mb_ao = mb_states[m_ao]
-                                v_lat_cpu = (
-                                    mb_ao["v_rows"]
-                                    .reshape(1, sm_ao["n_vid_lat"], sm_ao["lh"] // 2, sm_ao["lw"] // 2, 24, 1, 2, 2)
-                                    .permute(0, 4, 1, 5, 2, 6, 3, 7)
-                                    .reshape(1, 24, sm_ao["n_vid_lat"], sm_ao["lh"], sm_ao["lw"])
-                                    .to(device="cpu", dtype=torch.float16)
-                                    .contiguous()
-                                )
-                                a_lat_cpu = (
-                                    mb_ao["a_rows"]
-                                    .reshape(MINIMAX_H3_AUDIO_CHANNELS, mb_ao["n_aud_lat"], 32)
-                                    .permute(0, 2, 1)
-                                    .to(device="cpu", dtype=torch.float32)
-                                    .contiguous()
-                                )
-                                s3_task_q.put({
-                                    "g_idx": m_ao,
-                                    "job": jobs[m_ao],
-                                    "v_lat_cpu": v_lat_cpu,
-                                    "a_lat_cpu": a_lat_cpu,
-                                })
-                                mb_ao.clear()
 
                     if rank == 0 and done_item is not None and not is_asymmetric_logm:
                         # Stream completed (v_lat, a_lat) immediately to spawned GPU 0 Stage-3 consumer!

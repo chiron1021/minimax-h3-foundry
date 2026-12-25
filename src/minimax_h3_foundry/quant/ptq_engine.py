@@ -1137,6 +1137,227 @@ class QuantizedLinear(nn.Module):
 
         return out.to(orig_dtype)
 
+    def forward_from_prequant_residual_add(
+        self,
+        q_mid: torch.Tensor,
+        s_mid: torch.Tensor,
+        x_aud_rot_bf16: torch.Tensor | None,
+        residual_2d: torch.Tensor,
+        gate_tbl: torch.Tensor,
+        adaln_indices: torch.Tensor,
+        *,
+        m_orig: int,
+        audio_span: tuple[int, int] | None,
+        orig_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """PROP-66B (Fix 66-4): Fused `fc2` `Int32 + LoRA + Gate + Residual` in-place skipping `[a0, a1)` audio rows."""
+        from minimax_h3_foundry.quant.triton_int8_epilogue import (
+            _B4_ROT_BUF_CACHE,
+            triton_int32_lora_gate_res_add_inplace,
+            triton_residual_gate_add_inplace,
+        )
+
+        compute_dtype = orig_dtype if orig_dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+        dev = q_mid.device
+        dev_idx = int(dev.index or 0)
+        w_t = self._get_int8_weight_view(dev).t()
+        ws_f = self.w_scale.to(device=dev, dtype=torch.float32)
+        if ws_f.ndim == 2 and ws_f.shape[1] == 1:
+            ws_f = ws_f.squeeze(-1)
+        bias_f = self.bias.to(device=dev, dtype=torch.float32) if self.bias is not None else None
+
+        a0, a1 = (0, 0)
+        if x_aud_rot_bf16 is not None and audio_span is not None and audio_span[1] > audio_span[0]:
+            a0, a1 = int(audio_span[0]), int(audio_span[1])
+
+        acc_i32 = torch._int_mm(q_mid, w_t)
+
+        lora_cur: torch.Tensor | None = None
+        h_aud_exact: torch.Tensor | None = None
+        has_lora = self.lora_a_buf.numel() > 0 and self.lora_b_buf.numel() > 0
+        if has_lora:
+            lb_c = self.lora_b_buf.to(device=dev, dtype=compute_dtype)
+            r_rank = int(self.lora_a_buf.shape[0])
+            l_key = ("res_lora_out", dev_idx, max(4096, m_orig), self.out_features, compute_dtype)
+            l_buf = _B4_ROT_BUF_CACHE.get(l_key)
+            if l_buf is None or l_buf.device != dev or l_buf.shape[0] < m_orig:
+                l_buf = torch.empty((max(4096, m_orig), self.out_features), dtype=compute_dtype, device=dev)
+                _B4_ROT_BUF_CACHE[l_key] = l_buf
+            lora_cur = l_buf[:m_orig]
+            can_int8_lora = (
+                dev.type == "cuda"
+                and (r_rank % 8 == 0)
+                and (self.in_features % 8 == 0)
+                and (int(q_mid.shape[0]) >= 24)
+            )
+            if can_int8_lora:
+                la_i8, la_s = self._get_rotated_lora_a_int8(dev)
+                la_i8_t = la_i8.t()
+                m_pad_tot = int(q_mid.shape[0])
+                e_pad = min(m_pad_tot, ((m_orig + 7) // 8) * 8)
+                if e_pad >= 17 and e_pad % 8 == 0:
+                    h_i32 = torch._int_mm(q_mid[:e_pad], la_i8_t)[:m_orig]
+                    h = (h_i32.float() * s_mid[:m_orig, None] * la_s[None, :]).to(compute_dtype)
+                    del h_i32
+                else:
+                    x_deq = q_mid[:m_orig].to(compute_dtype) * s_mid[:m_orig, None].to(compute_dtype)
+                    h = F.linear(x_deq, (la_i8.float() * la_s[:, None]).to(compute_dtype))
+                    del x_deq
+                if x_aud_rot_bf16 is not None and a1 > a0:
+                    x_aud_unrot = apply_convrot(
+                        x_aud_rot_bf16.to(compute_dtype),
+                        block_size=self.cfg.rotation_block_size,
+                        kind=self.cfg.convrot_kind,
+                    )
+                    h_aud_exact = F.linear(x_aud_unrot, self.lora_a_buf.to(device=dev, dtype=compute_dtype))
+                    del x_aud_unrot
+            else:
+                la_rot = self._get_rotated_lora_a(compute_dtype, dev)
+                x_deq = q_mid[:m_orig].to(compute_dtype) * s_mid[:m_orig, None].to(compute_dtype)
+                h = F.linear(x_deq, la_rot)
+                del x_deq
+                if x_aud_rot_bf16 is not None and a1 > a0:
+                    h_aud_exact = F.linear(x_aud_rot_bf16.to(compute_dtype), la_rot)
+            torch.mm(h, lb_c.t(), out=lora_cur)
+            if abs(float(self._lora_buf_scale) - 1.0) > 1e-6:
+                lora_cur.mul_(float(self._lora_buf_scale))
+            del h
+
+        triton_int32_lora_gate_res_add_inplace(
+            residual_2d,
+            acc_i32,
+            s_mid,
+            ws_f,
+            bias_f,
+            lora_cur,
+            gate_tbl,
+            adaln_indices,
+            m_valid=m_orig,
+            audio_span=(a0, a1) if a1 > a0 else None,
+        )
+        del acc_i32
+
+        if x_aud_rot_bf16 is not None and a1 > a0:
+            y_aud = self._cuda_split_int8_audio_mm(x_aud_rot_bf16, compute_dtype)
+            if self.as_svd_u.numel() > 0:
+                u = self.as_svd_u.to(device=dev, dtype=compute_dtype)
+                v = self.as_svd_v.to(device=dev, dtype=compute_dtype)
+                y_aud = (y_aud + F.linear(F.linear(x_aud_rot_bf16.to(compute_dtype), v), u)).to(compute_dtype)
+            if h_aud_exact is not None and has_lora:
+                lb_c = self.lora_b_buf.to(device=dev, dtype=compute_dtype)
+                y_aud = y_aud + F.linear(h_aud_exact, lb_c) * float(self._lora_buf_scale)
+            triton_residual_gate_add_inplace(
+                residual_2d[a0:a1].unsqueeze(0),
+                y_aud.unsqueeze(0),
+                gate_tbl,
+                adaln_indices[a0:a1],
+            )
+            del y_aud
+        del h_aud_exact
+        return residual_2d
+
+    def forward_residual_add(
+        self,
+        x_3d: torch.Tensor,
+        residual_3d: torch.Tensor,
+        gate_tbl: torch.Tensor,
+        adaln_indices: torch.Tensor,
+        tags: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """PROP-66B (Fix 66-4): Fused `to_out` `B4 -> Int32 + LoRA + Gate + Residual` in-place skipping audio span."""
+        from minimax_h3_foundry.quant.triton_int8_epilogue import (
+            _B4_ROT_BUF_CACHE,
+            triton_fused_b4_quant_int8,
+            triton_int32_lora_gate_res_add_inplace,
+            triton_residual_gate_add_inplace,
+        )
+
+        can_fast = (
+            x_3d.is_cuda
+            and x_3d.ndim == 3
+            and x_3d.shape[0] == 1
+            and self.cfg.convrot_kind == "b4_kronecker"
+            and int(self.cfg.rotation_block_size) == 256
+            and getattr(self, "_comfy_raw_format", None) != "w6a8_int8"
+            and (getattr(self, "_comfy_raw_format", None) == "w4p2_int8" or self.qweight.dtype == torch.int8)
+            and not self._lora_block_diag_3
+            and not bool(self._lora_adapters)
+            and (self.in_features % 256 == 0)
+            and hasattr(torch, "_int_mm")
+        )
+        m_orig = int(x_3d.shape[1])
+        a0, a1 = 0, 0
+        if can_fast and tags is not None and self.cfg.protect_audio_tokens and int(tags.numel()) == m_orig:
+            split = _get_cached_audio_split(tags, x_3d.device)
+            if split[0]:
+                if split[6]:
+                    a0, a1 = int(split[7]), int(split[8])
+                else:
+                    can_fast = False
+
+        if not can_fast:
+            if tags is not None:
+                with active_token_tags_context(tags):
+                    y = self(x_3d)
+            else:
+                y = self(x_3d)
+            triton_residual_gate_add_inplace(residual_3d, y, gate_tbl, adaln_indices)
+            return residual_3d
+
+        dev = x_3d.device
+        dev_idx = int(dev.index or 0)
+        compute_dtype = x_3d.dtype if x_3d.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+        x_2d = x_3d[0].to(compute_dtype)
+        qx, xs = triton_fused_b4_quant_int8(x_2d)
+        w_t = self._get_int8_weight_view(dev).t()
+        acc_i32 = torch._int_mm(qx, w_t)
+        del qx
+
+        ws_f = self.w_scale.to(device=dev, dtype=torch.float32)
+        if ws_f.ndim == 2 and ws_f.shape[1] == 1:
+            ws_f = ws_f.squeeze(-1)
+        bias_f = self.bias.to(device=dev, dtype=torch.float32) if self.bias is not None else None
+
+        lora_cur: torch.Tensor | None = None
+        if self.lora_a_buf.numel() > 0 and self.lora_b_buf.numel() > 0:
+            la_c = self.lora_a_buf.to(device=dev, dtype=compute_dtype)
+            lb_c = self.lora_b_buf.to(device=dev, dtype=compute_dtype)
+            l_key = ("res_lora_out", dev_idx, max(4096, m_orig), self.out_features, compute_dtype)
+            l_buf = _B4_ROT_BUF_CACHE.get(l_key)
+            if l_buf is None or l_buf.device != dev or l_buf.shape[0] < m_orig:
+                l_buf = torch.empty((max(4096, m_orig), self.out_features), dtype=compute_dtype, device=dev)
+                _B4_ROT_BUF_CACHE[l_key] = l_buf
+            lora_cur = l_buf[:m_orig]
+            h = F.linear(x_2d, la_c)
+            torch.mm(h, lb_c.t(), out=lora_cur)
+            if abs(float(self._lora_buf_scale) - 1.0) > 1e-6:
+                lora_cur.mul_(float(self._lora_buf_scale))
+            del h
+
+        triton_int32_lora_gate_res_add_inplace(
+            residual_3d[0],
+            acc_i32,
+            xs,
+            ws_f,
+            bias_f,
+            lora_cur,
+            gate_tbl,
+            adaln_indices,
+            m_valid=m_orig,
+            audio_span=(a0, a1) if a1 > a0 else None,
+        )
+        del acc_i32, xs
+
+        if a1 > a0:
+            if tags is not None:
+                with active_token_tags_context(tags[a0:a1]):
+                    y_aud = self(x_3d[:, a0:a1, :])
+            else:
+                y_aud = self(x_3d[:, a0:a1, :])
+            triton_residual_gate_add_inplace(residual_3d[:, a0:a1, :], y_aud, gate_tbl, adaln_indices[a0:a1])
+            del y_aud
+        return residual_3d
+
     def _cuda_split_int8_audio_mm(
         self,
         x_aud_2d: torch.Tensor,

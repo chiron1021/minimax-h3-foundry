@@ -298,6 +298,7 @@ class VEDAModalityAwareAttention(nn.Module):
         skip_zone_b1: bool = False,
         reuse_q_as_out: bool = False,
         keep_ratio_mult: float = 1.0,
+        free_v_after_quant: bool = False,
     ) -> torch.Tensor:
         """Execute attention over `(B, H, S, D)` with dense Audio/Text & BlockMask `flex_attention` Video.
 
@@ -338,6 +339,7 @@ class VEDAModalityAwareAttention(nn.Module):
                                 out_ta=out_ta,
                                 skip_zone_b1=skip_zone_b1,
                                 reuse_q_as_out=reuse_q_as_out,
+                                free_v_after_quant=free_v_after_quant,
                             )
                 except Exception as exc:
                     if not getattr(self, "_warned_sparge_fallback", False):

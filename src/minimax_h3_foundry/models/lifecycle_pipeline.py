@@ -172,17 +172,6 @@ def compute_turbo8_6step_tail_sigmas(
     return vid_sigmas, 1.0 - vid_sigmas[:-1], aud_sigmas, 1.0 - aud_sigmas[:-1]
 
 
-def compute_turbo8_3step_tail_sigmas(
-    video_shift: float = 12.0,
-    audio_shift: float = 3.0,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """PROP-36A (Fix 36-1): Opt-in 3-NFE sub-schedule slicing Turbo-8 knots `[0, 4, 7, 8]` preserving knot `7` (`sigma_a=0.30`)."""
-    sig_v8, _ = compute_shifted_sigmas(8, video_shift)
-    sig_a8, _ = compute_shifted_sigmas(8, audio_shift)
-    idx = [0, 4, 7, 8]
-    vid_sigmas = sig_v8[idx].contiguous()
-    aud_sigmas = sig_a8[idx].contiguous()
-    return vid_sigmas, 1.0 - vid_sigmas[:-1], aud_sigmas, 1.0 - aud_sigmas[:-1]
 
 
 def compute_turbo8_5step_tail_sigmas(
@@ -202,17 +191,6 @@ def compute_turbo8_5step_tail_sigmas(
     return vid_sigmas, 1.0 - vid_sigmas[:-1], aud_sigmas, 1.0 - aud_sigmas[:-1]
 
 
-def compute_turbo8_3step_tail_sigmas(
-    video_shift: float = 12.0,
-    audio_shift: float = 3.0,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """PROP-36A (Fix 36-1): Opt-in 3-NFE sub-schedule slicing Turbo-8 knots `[0, 4, 7, 8]` preserving knot `7` (`sigma_a=0.30`)."""
-    sig_v8, _ = compute_shifted_sigmas(8, video_shift)
-    sig_a8, _ = compute_shifted_sigmas(8, audio_shift)
-    idx = [0, 4, 7, 8]
-    vid_sigmas = sig_v8[idx].contiguous()
-    aud_sigmas = sig_a8[idx].contiguous()
-    return vid_sigmas, 1.0 - vid_sigmas[:-1], aud_sigmas, 1.0 - aud_sigmas[:-1]
 
 
 def compute_turbo8_4step_tail_sigmas(
@@ -251,6 +229,160 @@ def compute_turbo8_3step_tail_sigmas(
     vid_sigmas = sig_v8[idx].contiguous()
     aud_sigmas = sig_a8[idx].contiguous()
     return vid_sigmas, 1.0 - vid_sigmas[:-1], aud_sigmas, 1.0 - aud_sigmas[:-1]
+
+
+def compute_turbo8_2v4a_sigmas(
+    video_shift: float = 12.0,
+    audio_shift: float = 3.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """PROP-49: Asymmetric 2-Step Video + 4-Step Audio exact Turbo-8 knots.
+
+    Video executes full joint steps 0..1 on exact 2-step knots `[0, 4, 8]` (`sigma_v = [1.0, 0.9231, 0.0]`),
+    while Audio executes 4 steps on exact Turbo-8@4 `tail_b` knots `[0, 2, 5, 7, 8]` (`sigma_a = [1.0, 0.900, 0.643, 0.300, 0.0]`).
+    Returns `(vid_sigmas, vid_timesteps, aud_sigmas, aud_timesteps, vid_ref_timesteps_for_text)`.
+    """
+    sig_v8, _ = compute_shifted_sigmas(8, video_shift)
+    sig_a8, _ = compute_shifted_sigmas(8, audio_shift)
+    v_idx = [0, 4, 8, 8, 8]
+    a_idx = [0, 2, 5, 7, 8]
+    vid_sigmas = sig_v8[v_idx].contiguous()
+    aud_sigmas = sig_a8[a_idx].contiguous()
+    # Fix 49-2: Exact in-distribution video timestep corresponding to each audio knot `a_idx[:-1]` for Text AdaLN
+    vid_ref_t = (1.0 - sig_v8[a_idx[:-1]]).contiguous()
+    return vid_sigmas, 1.0 - vid_sigmas[:-1], aud_sigmas, 1.0 - aud_sigmas[:-1], vid_ref_t
+
+
+def compute_turbo8_2v3a_sigmas(
+    video_shift: float = 12.0,
+    audio_shift: float = 3.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """PROP-49 (Fix 49-3): Asymmetric 2-Step Video + 3-Step Audio exact Turbo-8 knots (`[0, 4, 8]` V / `[0, 4, 7, 8]` A)."""
+    sig_v8, _ = compute_shifted_sigmas(8, video_shift)
+    sig_a8, _ = compute_shifted_sigmas(8, audio_shift)
+    v_idx = [0, 4, 8, 8]
+    a_idx = [0, 4, 7, 8]
+    vid_sigmas = sig_v8[v_idx].contiguous()
+    aud_sigmas = sig_a8[a_idx].contiguous()
+    vid_ref_t = (1.0 - sig_v8[a_idx[:-1]]).contiguous()
+    return vid_sigmas, 1.0 - vid_sigmas[:-1], aud_sigmas, 1.0 - aud_sigmas[:-1], vid_ref_t
+
+
+def compute_logm_spatial_grid(h_p: int, w_p: int, target_ph: int = 6, target_pw: int = 7) -> tuple[int, int, torch.Tensor]:
+    """PROP-49 (Fix 49-1): Dynamic adaptive spatial grid `(g_h, g_w)` & exact per-cell log-multiplicity bias `ln(M_j)`."""
+    g_h = min(int(h_p), max(1, int(round(float(h_p) / float(target_ph)))))
+    g_w = min(int(w_p), max(1, int(round(float(w_p) / float(target_pw)))))
+    # Compute exact per-cell counts matching `F.adaptive_avg_pool2d` bin boundaries:
+    # start_i = floor(i * N / G), end_i = ceil((i + 1) * N / G)
+    h_counts = torch.tensor(
+        [math.ceil((i + 1) * h_p / g_h) - math.floor(i * h_p / g_h) for i in range(g_h)],
+        dtype=torch.float32,
+    )
+    w_counts = torch.tensor(
+        [math.ceil((j + 1) * w_p / g_w) - math.floor(j * w_p / g_w) for j in range(g_w)],
+        dtype=torch.float32,
+    )
+    cell_counts = (h_counts[:, None] * w_counts[None, :]).reshape(-1)
+    log_m_frame = torch.log(cell_counts.clamp(min=1.0))
+    return g_h, g_w, log_m_frame
+
+
+def pool_vid_kv_logm(
+    k_vid_hnd: torch.Tensor,
+    v_vid_hnd: torch.Tensor,
+    *,
+    t_frames: int,
+    h_p: int,
+    w_p: int,
+    g_h: int,
+    g_w: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pool post-QKNorm, post-RoPE `[B, H, T_L*H_p*W_p, D]` strictly over spatial `(H_p, W_p) -> (g_h, g_w)`.
+
+    Chunks over 8 heads at a time (`~72 MiB` scratch instead of `1.02 GiB`!) so `<= 16 GB` Zero-Swap & `12 GB` stay strictly under cap.
+    """
+    bsz, n_heads, n_vid, head_dim = k_vid_hnd.shape
+    assert n_vid == t_frames * h_p * w_p, f"n_vid={n_vid} != {t_frames}*{h_p}*{w_p}"
+    n_pool = t_frames * g_h * g_w
+    k_out = torch.empty((bsz, n_heads, n_pool, head_dim), dtype=k_vid_hnd.dtype, device=k_vid_hnd.device)
+    v_out = torch.empty((bsz, n_heads, n_pool, head_dim), dtype=v_vid_hnd.dtype, device=v_vid_hnd.device)
+    h_chunk = 8
+    for h0 in range(0, n_heads, h_chunk):
+        h1 = min(n_heads, h0 + h_chunk)
+        nh = h1 - h0
+        k_sp = k_vid_hnd[:, h0:h1].reshape(bsz * nh * t_frames, h_p, w_p, head_dim).permute(0, 3, 1, 2).contiguous()
+        k_out[:, h0:h1] = torch.nn.functional.adaptive_avg_pool2d(k_sp, (g_h, g_w)).permute(0, 2, 3, 1).reshape(bsz, nh, n_pool, head_dim)
+        del k_sp
+        v_sp = v_vid_hnd[:, h0:h1].reshape(bsz * nh * t_frames, h_p, w_p, head_dim).permute(0, 3, 1, 2).contiguous()
+        v_out[:, h0:h1] = torch.nn.functional.adaptive_avg_pool2d(v_sp, (g_h, g_w)).permute(0, 2, 3, 1).reshape(bsz, nh, n_pool, head_dim)
+        del v_sp
+    return k_out, v_out
+
+
+class LogMKVCache:
+    """PROP-49: Compact per-block spatially-pooled Video KV cache (`1.18 GiB` BF16 or `0.60 GiB` INT8)."""
+
+    def __init__(
+        self,
+        *,
+        t_frames: int,
+        h_p: int,
+        w_p: int,
+        target_ph: int = 6,
+        target_pw: int = 7,
+        storage_dtype: str = "bf16",
+        offload_cpu: bool = False,
+        use_logm_bias: bool = True,
+    ) -> None:
+        self.t_frames = int(t_frames)
+        self.h_p = int(h_p)
+        self.w_p = int(w_p)
+        self.g_h, self.g_w, log_m_frame = compute_logm_spatial_grid(h_p, w_p, target_ph, target_pw)
+        self.n_vid_pool = int(self.t_frames * self.g_h * self.g_w)
+        self.log_m_vid = log_m_frame.repeat(self.t_frames) if use_logm_bias else torch.zeros((self.n_vid_pool,), dtype=torch.float32)
+        self.storage_dtype = str(storage_dtype or "bf16").lower()
+        self.offload_cpu = bool(offload_cpu)
+        self.use_logm_bias = bool(use_logm_bias)
+        self.blocks: dict[int, tuple[Any, ...]] = {}
+
+    def store_block(self, blk_idx: int, k_vid_hnd: torch.Tensor, v_vid_hnd: torch.Tensor) -> None:
+        k_p, v_p = pool_vid_kv_logm(
+            k_vid_hnd,
+            v_vid_hnd,
+            t_frames=self.t_frames,
+            h_p=self.h_p,
+            w_p=self.w_p,
+            g_h=self.g_h,
+            g_w=self.g_w,
+        )
+        if self.storage_dtype == "int8":
+            ks = (k_p.float().abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-6).to(torch.float16)
+            vs = (v_p.float().abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-6).to(torch.float16)
+            kq = torch.clamp(torch.round(k_p.float() / ks.float()), -127, 127).to(torch.int8)
+            vq = torch.clamp(torch.round(v_p.float() / vs.float()), -127, 127).to(torch.int8)
+            if self.offload_cpu:
+                self.blocks[blk_idx] = (kq.cpu().pin_memory(), ks.cpu().pin_memory(), vq.cpu().pin_memory(), vs.cpu().pin_memory())
+            else:
+                self.blocks[blk_idx] = (kq, ks, vq, vs)
+        else:
+            kb = k_p.to(torch.bfloat16)
+            vb = v_p.to(torch.bfloat16)
+            if self.offload_cpu:
+                self.blocks[blk_idx] = (kb.cpu().pin_memory(), vb.cpu().pin_memory())
+            else:
+                self.blocks[blk_idx] = (kb, vb)
+
+    def fetch_block(self, blk_idx: int, device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        rec = self.blocks[blk_idx]
+        if len(rec) == 4:
+            kq, ks, vq, vs = rec
+            k = (kq.to(device=device, non_blocking=True).float() * ks.to(device=device, non_blocking=True).float()).to(dtype)
+            v = (vq.to(device=device, non_blocking=True).float() * vs.to(device=device, non_blocking=True).float()).to(dtype)
+            return k, v
+        kb, vb = rec
+        return kb.to(device=device, dtype=dtype, non_blocking=True), vb.to(device=device, dtype=dtype, non_blocking=True)
+
+    def clear(self) -> None:
+        self.blocks.clear()
 
 
 def _spatial_position_grid(dim: int, patch: int, sqrt_area: float) -> torch.Tensor:
@@ -434,6 +566,64 @@ def _install_veda_attention_processors(
             rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
             attention_mask: torch.Tensor | None = None,
         ) -> torch.Tensor:
+            # PROP-49 (`LogM-KV`): Fast Audio-Only `[Text | Audio]` cross-attention against pooled Video KV + `+ln(M)` bias!
+            logm_read = getattr(attn, "_foundry_logm_kv_read", None)
+            if logm_read is not None:
+                logm_cache_obj, blk_i_rd, ta_tags_rd = logm_read
+                res_ctx_rd = getattr(attn, "_foundry_attn_residual_ctx", None) if not torch.is_grad_enabled() else None
+                hs_in = hidden_states
+                if res_ctx_rd is not None and len(res_ctx_rd) == 4 and res_ctx_rd[3] is not None:
+                    from minimax_h3_foundry.quant.triton_int8_epilogue import triton_rmsnorm_adaln_fwd
+
+                    n1_w_p, sc_msa_p, sh_msa_p, n1_eps_p = res_ctx_rd[3]
+                    hs_in = triton_rmsnorm_adaln_fwd(
+                        hidden_states, n1_w_p, sc_msa_p, sh_msa_p, res_ctx_rd[2], eps=n1_eps_p
+                    )
+                with active_token_tags_context(ta_tags_rd):
+                    qkv_ta = attn.to_qkv(hs_in)
+                head_dim_rd = int(attn.head_dim)
+                num_heads_rd = int(getattr(attn, "heads", qkv_ta.shape[-1] // (3 * head_dim_rd)))
+                norm_q_rd = getattr(attn, "norm_q", None)
+                norm_k_rd = getattr(attn, "norm_k", None)
+                eps_rd = float(getattr(norm_q_rd, "eps", 1e-5) or 1e-5)
+                if use_fused_qkv_rope and hs_in.is_cuda and head_dim_rd in (64, 128):
+                    q_ta_h, k_ta_h, v_ta_h = triton_qkv_qknorm_rope_hnd_fwd(
+                        qkv_ta,
+                        num_heads=num_heads_rd,
+                        head_dim=head_dim_rd,
+                        norm_q_weight=getattr(norm_q_rd, "weight", None),
+                        norm_k_weight=getattr(norm_k_rd, "weight", None),
+                        rotary_emb=rotary_emb,
+                        eps=eps_rd,
+                    )
+                else:
+                    from diffusers.models.transformers.transformer_minimax_h3 import _apply_rotary_emb
+
+                    q_r, k_r, v_r = qkv_ta.chunk(3, dim=-1)
+                    q_ta_b = norm_q_rd(q_r.unflatten(-1, (num_heads_rd, head_dim_rd))) if norm_q_rd is not None else q_r.unflatten(-1, (num_heads_rd, head_dim_rd))
+                    k_ta_b = norm_k_rd(k_r.unflatten(-1, (num_heads_rd, head_dim_rd))) if norm_k_rd is not None else k_r.unflatten(-1, (num_heads_rd, head_dim_rd))
+                    if rotary_emb is not None:
+                        q_ta_b = _apply_rotary_emb(q_ta_b, *rotary_emb)
+                        k_ta_b = _apply_rotary_emb(k_ta_b, *rotary_emb)
+                    q_ta_h = q_ta_b.permute(0, 2, 1, 3).contiguous()
+                    k_ta_h = k_ta_b.permute(0, 2, 1, 3).contiguous()
+                    v_ta_h = v_r.unflatten(-1, (num_heads_rd, head_dim_rd)).permute(0, 2, 1, 3).contiguous()
+                k_vid_p, v_vid_p = logm_cache_obj.fetch_block(blk_i_rd, q_ta_h.device, q_ta_h.dtype)
+                k_all_h = torch.cat([k_ta_h, k_vid_p], dim=2)
+                v_all_h = torch.cat([v_ta_h, v_vid_p], dim=2)
+                # Exact Log-Multiplicity attention bias `[0_ta, ln(M_vid)]` broadcastable over `[B, H, Q_ta, K_all]`!
+                n_ta_len = int(q_ta_h.shape[2])
+                bias_mask = torch.zeros((1, 1, 1, int(k_all_h.shape[2])), device=q_ta_h.device, dtype=q_ta_h.dtype)
+                if logm_cache_obj.use_logm_bias:
+                    bias_mask[0, 0, 0, n_ta_len:] = logm_cache_obj.log_m_vid.to(device=q_ta_h.device, dtype=q_ta_h.dtype)
+                attn_out_h = torch.nn.functional.scaled_dot_product_attention(
+                    q_ta_h, k_all_h, v_all_h, attn_mask=bias_mask if logm_cache_obj.use_logm_bias else None, is_causal=False
+                )
+                out_flat = attn_out_h.permute(0, 2, 1, 3).flatten(2, 3).to(hidden_states.dtype)
+                with active_token_tags_context(ta_tags_rd):
+                    out_proj = attn.to_out[0](out_flat)
+                return attn.to_out[1](out_proj)
+
             if (
                 use_fused_qkv_rope
                 and hidden_states.is_cuda
@@ -549,6 +739,10 @@ def _install_veda_attention_processors(
                         del o_acc, lse_acc, q_ta
                         skip_b1 = True
                     out_dtype = q_hnd.dtype
+                    logm_cap = getattr(attn, "_foundry_logm_kv_capture", None)
+                    if logm_cap is not None and ta_len > 0:
+                        logm_cache_obj, blk_i_cap = logm_cap
+                        logm_cache_obj.store_block(blk_i_cap, k_hnd[:, :, ta_len:], v_hnd[:, :, ta_len:])
                     k_mult = float(getattr(attn, "_foundry_sparge_keep_mult", 1.0))
                     # PROP-40D: Reuse dead `q_hnd` in-place as output (-516.6 MiB!) instead of allocating `out_buf`!
                     out = veda(
@@ -622,6 +816,10 @@ def _install_veda_attention_processors(
                     del v_bf16_view
                 del qkv
                 out_dtype = q_hnd.dtype
+                logm_cap = getattr(attn, "_foundry_logm_kv_capture", None)
+                if logm_cap is not None and ta_len > 0:
+                    logm_cache_obj, blk_i_cap = logm_cap
+                    logm_cache_obj.store_block(blk_i_cap, k_hnd[:, :, ta_len:], v_hnd[:, :, ta_len:])
                 k_mult = float(getattr(attn, "_foundry_sparge_keep_mult", 1.0))
                 out = veda(
                     q_hnd,
@@ -1696,6 +1894,42 @@ def apply_adaptive_silence_repulsion(
     return a_v
 
 
+def apply_post_euler_silence_floor(
+    x0_a: torch.Tensor,
+    mu_sil_dev: torch.Tensor | None,
+    floor_cfg: dict[str, Any] | None = None,
+) -> torch.Tensor:
+    """PROP-50 (`CL-mu_sil`, Fix 50-1/50-2): Closed-loop post-Euler silence-centered latent floor.
+
+    Supports both global `e_min_healthy` and high-discrimination 98th-percentile frame RMS `p98_trigger`/`p98_target`.
+    Strictly NO-OP (bit-exact `0.000`) on all healthy/loud prompts (`e_p98 >= p98_cap`).
+    """
+    if not floor_cfg or mu_sil_dev is None:
+        return x0_a
+    s_max = float(floor_cfg.get("s_max", 1.30))
+    diff = x0_a.float() - mu_sil_dev.float()
+    frame_rms = torch.sqrt(torch.mean(diff * diff, dim=-1))
+    e_final = float(torch.sqrt(torch.mean(diff * diff)).item())
+    e_p98 = float(torch.quantile(frame_rms.reshape(-1), 0.98).item())
+
+    p98_trigger = float(floor_cfg.get("p98_trigger", 0.0))
+    if p98_trigger > 1e-6:
+        p98_target = float(floor_cfg.get("p98_target", p98_trigger))
+        if 1e-3 < e_p98 < p98_trigger:
+            scale = min(s_max, p98_target / e_p98)
+            return (mu_sil_dev.float() + scale * diff).to(x0_a.dtype)
+        return x0_a
+
+    e_min = float(floor_cfg.get("e_min_healthy", 0.0))
+    if e_min <= 1e-6:
+        return x0_a
+    p98_cap = float(floor_cfg.get("p98_cap", 999.0))
+    if 1e-3 < e_final < e_min and e_p98 < p98_cap:
+        scale = min(s_max, e_min / e_final)
+        return (mu_sil_dev.float() + scale * diff).to(x0_a.dtype)
+    return x0_a
+
+
 def _decode_video_streaming_uint8(
     video_vae: Any,
     z: torch.Tensor,
@@ -2360,6 +2594,8 @@ class LifecycleConfig:
     audio_velocity_gain_schedule: tuple[float, ...] = ()
     audio_silence_anchor_path: Path | str | None = None
     audio_adaptive_sil_boost: dict[str, Any] | None = None
+    audio_post_euler_floor: dict[str, Any] | None = None
+    logm_kv_cfg: dict[str, Any] | None = None
     allow_synthetic_fallback: bool = False
     output_dir: Path | None = None
 
@@ -3038,6 +3274,10 @@ class LifecyclePipeline:
                 cfg.audio_silence_anchor_path = acc["audio_silence_anchor_path"]
             if acc.get("audio_adaptive_sil_boost") is not None:
                 cfg.audio_adaptive_sil_boost = dict(acc["audio_adaptive_sil_boost"])
+            if acc.get("audio_post_euler_floor") is not None:
+                cfg.audio_post_euler_floor = dict(acc["audio_post_euler_floor"])
+            if acc.get("logm_kv") is not None:
+                cfg.logm_kv_cfg = dict(acc["logm_kv"])
             if out_p is not None:
                 cfg.output_dir = out_p
             cfg.allow_synthetic_fallback = bool(allow_synthetic_fallback)
@@ -3096,6 +3336,8 @@ class LifecyclePipeline:
                 audio_velocity_gain_schedule=tuple(float(g) for g in acc.get("audio_velocity_gain_schedule") or ()),
                 audio_silence_anchor_path=acc.get("audio_silence_anchor_path"),
                 audio_adaptive_sil_boost=dict(acc["audio_adaptive_sil_boost"]) if acc.get("audio_adaptive_sil_boost") else None,
+                audio_post_euler_floor=dict(acc["audio_post_euler_floor"]) if acc.get("audio_post_euler_floor") else None,
+                logm_kv_cfg=dict(acc["logm_kv"]) if acc.get("logm_kv") else None,
                 allow_synthetic_fallback=allow_synthetic_fallback,
                 output_dir=out_p,
             )
@@ -3917,6 +4159,7 @@ class LifecyclePipeline:
         )
         schedule_preset = str((step_cfg or {}).get("schedule_preset") or self.config.schedule_preset)
         steps = int(num_inference_steps or (step_cfg or {}).get("num_inference_steps") or self.config.num_inference_steps)
+        vid_ref_timesteps_for_text: torch.Tensor | None = None
         if schedule_preset == "turbo8_6step_tail":
             steps = 6
             lora_str = str(self.config.lora_checkpoint or "")
@@ -4027,9 +4270,28 @@ class LifecyclePipeline:
             vid_sigmas, vid_timesteps, aud_sigmas, aud_timesteps = compute_turbo8_3step_tail_sigmas(
                 self.config.video_shift, self.config.audio_shift
             )
+            vid_ref_timesteps_for_text: torch.Tensor | None = None
+        elif schedule_preset in ("turbo8_2v4a", "turbo8_2v3a"):
+            exp_steps = 4 if schedule_preset == "turbo8_2v4a" else 3
+            if steps != exp_steps:
+                raise ValueError(f"schedule_preset={schedule_preset!r} requires num_inference_steps={exp_steps}, got {steps}")
+            lora_p = str((dit_cfg or {}).get("lora_checkpoint") or self.config.lora_checkpoint or "")
+            if lora_p and "8step" not in lora_p.lower():
+                raise ValueError(
+                    f"schedule_preset={schedule_preset!r} requires 8-step Turbo LoRA, got {lora_p!r}"
+                )
+            if schedule_preset == "turbo8_2v4a":
+                vid_sigmas, vid_timesteps, aud_sigmas, aud_timesteps, vid_ref_timesteps_for_text = compute_turbo8_2v4a_sigmas(
+                    self.config.video_shift, self.config.audio_shift
+                )
+            else:
+                vid_sigmas, vid_timesteps, aud_sigmas, aud_timesteps, vid_ref_timesteps_for_text = compute_turbo8_2v3a_sigmas(
+                    self.config.video_shift, self.config.audio_shift
+                )
         else:
             vid_sigmas, vid_timesteps = compute_shifted_sigmas(steps, self.config.video_shift)
             aud_sigmas, aud_timesteps = compute_shifted_sigmas(steps, self.config.audio_shift)
+            vid_ref_timesteps_for_text = None
 
         transformer = self.components.get("transformer")
         if transformer is None:
@@ -4349,13 +4611,100 @@ class LifecyclePipeline:
                     prev_x0_v: torch.Tensor | None = None
                     ms_beta = float(self.config.video_multistep_beta)
                     nyq_lam = float(self.config.video_nyquist_damp_lambda)
+                    is_asymmetric_logm = schedule_preset in ("turbo8_2v4a", "turbo8_2v3a")
+                    logm_kv_cache: LogMKVCache | None = None
+                    logm_cfg = dict(self.config.logm_kv_cfg or {})
+                    if is_asymmetric_logm and blocks_list is not None:
+                        if isinstance(patch_size, (tuple, list)):
+                            p_h_sz = int(patch_size[-2])
+                            p_w_sz = int(patch_size[-1])
+                        else:
+                            p_h_sz = int(patch_size)
+                            p_w_sz = int(patch_size)
+                        h_p_lat = latent_h // p_h_sz
+                        w_p_lat = latent_w // p_w_sz
+                        t_vid_tot = int(v_idx.numel()) // max(1, h_p_lat * w_p_lat)
+                        logm_kv_cache = LogMKVCache(
+                            t_frames=t_vid_tot,
+                            h_p=h_p_lat,
+                            w_p=w_p_lat,
+                            target_ph=int(logm_cfg.get("target_ph", 6)),
+                            target_pw=int(logm_cfg.get("target_pw", 7)),
+                            storage_dtype=str(logm_cfg.get("storage_dtype", "bf16")),
+                            offload_cpu=bool(logm_cfg.get("offload_cpu", self.config.vram_cap_mib <= 16000 and self.config.stage2_block_swap_blocks == 0)),
+                            use_logm_bias=bool(logm_cfg.get("use_logm_bias", True)),
+                        )
+                    logm_text_t_mode = str(logm_cfg.get("text_t_mode", "vid_ref"))
+
+                    def _run_audio_only_logm_step(t_text_val: float, t_aud_val: float) -> torch.Tensor:
+                        assert logm_kv_cache is not None and blocks_list is not None
+                        from diffusers.models.modeling_utils import get_parameter_dtype
+                        from minimax_h3_foundry.models.checkpoint_io import MINIMAX_H3_MODALITY_NUM, set_captured_timestep
+                        from minimax_h3_foundry.quant.ptq_engine import active_token_tags_context
+
+                        tags_all = layout["token_tags"]
+                        ta_indices = torch.nonzero(tags_all != 0, as_tuple=False).flatten()
+                        ta_tags_local = tags_all[ta_indices]
+                        ta_rot = transformer.rope(layout["position_ids"][ta_indices])
+
+                        row_t_ta = torch.full((ta_indices.numel(),), float(t_text_val), dtype=torch.float32, device=self.device)
+                        ta_pos_lookup = torch.full((seq_len,), -1, dtype=torch.long, device=self.device)
+                        ta_pos_lookup[ta_indices] = torch.arange(ta_indices.numel(), device=self.device)
+                        row_t_ta[ta_pos_lookup[a_idx[num_cond_aud:]]] = float(t_aud_val)
+                        if num_cond_aud > 0:
+                            row_t_ta[ta_pos_lookup[a_idx[:num_cond_aud]]] = 1.0
+                        unique_t_ta, t_idx_ta = torch.unique(row_t_ta, sorted=True, return_inverse=True)
+
+                        text_emb = transformer.context_embedder(
+                            prompt_embeds.to(get_parameter_dtype(transformer.context_embedder))
+                        )
+                        if hasattr(transformer, "token_refiner") and transformer.token_refiner is not None:
+                            text_emb = transformer.token_refiner(text_emb)
+                        aud_emb = transformer.audio_proj_in(aud_rows.to(get_parameter_dtype(transformer.audio_proj_in)))
+                        h_ta = text_emb.new_zeros((text_emb.shape[0], ta_indices.numel(), text_emb.shape[-1]))
+                        h_ta = h_ta.index_copy(1, ta_pos_lookup[t_idx_rows], text_emb)
+                        h_ta = h_ta.index_copy(1, ta_pos_lookup[a_idx], aud_emb.to(text_emb.dtype))
+
+                        temb_in = transformer.time_proj(unique_t_ta)
+                        temb_ta = transformer.time_embedder(temb_in.to(get_parameter_dtype(transformer.time_embedder)))
+                        set_captured_timestep(transformer, unique_t_ta)
+                        ta_adaln_idx = t_idx_ta * MINIMAX_H3_MODALITY_NUM + ta_tags_local
+
+                        for ell_r, blk_r in enumerate(blocks_list):
+                            blk_r.attn._foundry_logm_kv_read = (logm_kv_cache, ell_r, ta_tags_local)
+                        try:
+                            with active_token_tags_context(ta_tags_local):
+                                for blk_r in blocks_list:
+                                    h_ta = blk_r(h_ta, temb_ta, ta_adaln_idx, ta_rot)
+                            h_ta_out = transformer.norm_out(h_ta, temb_ta, t_idx_ta).to(
+                                get_parameter_dtype(transformer.audio_proj_out)
+                            )
+                            a_pred_ta = transformer.audio_proj_out(h_ta_out)
+                            return a_pred_ta.index_select(1, ta_pos_lookup[a_idx])
+                        finally:
+                            for blk_r in blocks_list:
+                                blk_r.attn._foundry_logm_kv_read = None
+                            set_captured_timestep(transformer, None)
+
                     for i in range(steps):
                         t_v = float(vid_timesteps[i].item())
                         t_a = float(aud_timesteps[i].item())
 
                         action = cache_mgr.decide_step_action(i) if cache_mgr is not None else "full_compute"
                         executed_action = "full_compute"
-                        if action == "full_skip" and prev_v_pred is not None and prev_a_pred is not None:
+                        skip_video_euler = False
+                        if is_asymmetric_logm and i >= 2 and logm_kv_cache is not None:
+                            executed_action = "audio_only_logm"
+                            skip_video_euler = True
+                            t_text_i = (
+                                float(vid_ref_timesteps_for_text[i].item())
+                                if (logm_text_t_mode == "vid_ref" and vid_ref_timesteps_for_text is not None)
+                                else t_a
+                            )
+                            a_pred = _run_audio_only_logm_step(t_text_i, t_a)
+                            v_pred = prev_v_pred
+                            nfe_executed += 1
+                        elif action == "full_skip" and prev_v_pred is not None and prev_a_pred is not None:
                             executed_action = "full_skip"
                             pred_fc = cache_mgr.forecast_hidden_states(self.device, torch.float32)
                             v_pred = pred_fc[:, v_idx, : vid_rows.shape[-1]]
@@ -4423,20 +4772,31 @@ class LifecyclePipeline:
                                 else:
                                     sparge_ctx = nullcontext()
 
-                                with sparge_ctx:
-                                    v_pred, a_pred = transformer(
-                                        hidden_states=vid_rows,
-                                        audio_hidden_states=aud_rows,
-                                        encoder_hidden_states=prompt_embeds,
-                                        timestep=unique_t,
-                                        timestep_indices=t_idx,
-                                        token_tags=layout["token_tags"],
-                                        position_ids=layout["position_ids"],
-                                        video_indices=v_idx,
-                                        audio_indices=a_idx,
-                                        text_indices=t_idx_rows,
-                                        return_dict=False,
-                                    )
+                                capture_logm_now = bool(is_asymmetric_logm and i == 1 and logm_kv_cache is not None and blocks_list is not None)
+                                if capture_logm_now:
+                                    assert logm_kv_cache is not None and blocks_list is not None
+                                    logm_kv_cache.clear()
+                                    for ell_c, blk_c in enumerate(blocks_list):
+                                        blk_c.attn._foundry_logm_kv_capture = (logm_kv_cache, ell_c)
+                                try:
+                                    with sparge_ctx:
+                                        v_pred, a_pred = transformer(
+                                            hidden_states=vid_rows,
+                                            audio_hidden_states=aud_rows,
+                                            encoder_hidden_states=prompt_embeds,
+                                            timestep=unique_t,
+                                            timestep_indices=t_idx,
+                                            token_tags=layout["token_tags"],
+                                            position_ids=layout["position_ids"],
+                                            video_indices=v_idx,
+                                            audio_indices=a_idx,
+                                            text_indices=t_idx_rows,
+                                            return_dict=False,
+                                        )
+                                finally:
+                                    if capture_logm_now and blocks_list is not None:
+                                        for blk_c in blocks_list:
+                                            blk_c.attn._foundry_logm_kv_capture = None
                             finally:
                                 for h in snap_handles:
                                     h.remove()
@@ -4454,44 +4814,45 @@ class LifecyclePipeline:
                         dt_v = float(vid_sigmas[i].item() - vid_sigmas[i + 1].item())
                         dt_a = float(aud_sigmas[i].item() - aud_sigmas[i + 1].item())
                         sigma_v = float(vid_sigmas[i].item())
-                        x_t_v = vid_rows[:, num_cond_vid:]
-                        v_v = v_pred[:, num_cond_vid:].float()
-                        # PROP-25B/C: Video-only 2nd-order x0_hat multistep + final-step Nyquist temporal residual damping
-                        if ms_beta != 0.0 or nyq_lam > 0.0:
-                            x0_v = x_t_v + sigma_v * v_v
-                            x0_v_eff = x0_v
-                            if ms_beta != 0.0 and prev_x0_v is not None and i >= 1 and sigma_v > 1e-6:
-                                prev_dt_v = max(1e-4, float(vid_sigmas[i - 1].item() - vid_sigmas[i].item()))
-                                alpha_i = max(-0.15, min(0.15, ms_beta * dt_v / (2.0 * prev_dt_v)))
-                                x0_v_eff = x0_v + alpha_i * (x0_v - prev_x0_v)
-                            if (
-                                nyq_lam > 0.0
-                                and i == steps - 1
-                                and prev_x0_v is not None
-                                and num_vid_latents >= 3
-                            ):
-                                delta_x0 = _unpatchify_video_rows(
-                                    x0_v_eff - prev_x0_v,
-                                    num_vid_latents,
-                                    latent_h,
-                                    latent_w,
-                                    channels=24,
-                                    patch_size=patch_size,
-                                )
-                                d_pad = torch.cat(
-                                    [delta_x0[:, :, 1:2], delta_x0, delta_x0[:, :, -2:-1]], dim=2
-                                )
-                                hp_t = 0.5 * delta_x0 - 0.25 * (d_pad[:, :, :-2] + d_pad[:, :, 2:])
-                                x0_v_eff = x0_v_eff - nyq_lam * _patchify_video_latents(hp_t, patch_size)
-                                del delta_x0, d_pad, hp_t
-                            if sigma_v > 1e-6:
-                                v_v_eff = (x0_v_eff - x_t_v) / sigma_v
-                                vid_rows[:, num_cond_vid:] = x_t_v + dt_v * v_v_eff
+                        if not skip_video_euler and dt_v > 0.0:
+                            x_t_v = vid_rows[:, num_cond_vid:]
+                            v_v = v_pred[:, num_cond_vid:].float()
+                            # PROP-25B/C: Video-only 2nd-order x0_hat multistep + final-step Nyquist temporal residual damping
+                            if ms_beta != 0.0 or nyq_lam > 0.0:
+                                x0_v = x_t_v + sigma_v * v_v
+                                x0_v_eff = x0_v
+                                if ms_beta != 0.0 and prev_x0_v is not None and i >= 1 and sigma_v > 1e-6:
+                                    prev_dt_v = max(1e-4, float(vid_sigmas[i - 1].item() - vid_sigmas[i].item()))
+                                    alpha_i = max(-0.15, min(0.15, ms_beta * dt_v / (2.0 * prev_dt_v)))
+                                    x0_v_eff = x0_v + alpha_i * (x0_v - prev_x0_v)
+                                if (
+                                    nyq_lam > 0.0
+                                    and i == steps - 1
+                                    and prev_x0_v is not None
+                                    and num_vid_latents >= 3
+                                ):
+                                    delta_x0 = _unpatchify_video_rows(
+                                        x0_v_eff - prev_x0_v,
+                                        num_vid_latents,
+                                        latent_h,
+                                        latent_w,
+                                        channels=24,
+                                        patch_size=patch_size,
+                                    )
+                                    d_pad = torch.cat(
+                                        [delta_x0[:, :, 1:2], delta_x0, delta_x0[:, :, -2:-1]], dim=2
+                                    )
+                                    hp_t = 0.5 * delta_x0 - 0.25 * (d_pad[:, :, :-2] + d_pad[:, :, 2:])
+                                    x0_v_eff = x0_v_eff - nyq_lam * _patchify_video_latents(hp_t, patch_size)
+                                    del delta_x0, d_pad, hp_t
+                                if sigma_v > 1e-6:
+                                    v_v_eff = (x0_v_eff - x_t_v) / sigma_v
+                                    vid_rows[:, num_cond_vid:] = x_t_v + dt_v * v_v_eff
+                                else:
+                                    vid_rows[:, num_cond_vid:] = x0_v_eff
+                                prev_x0_v = x0_v.detach()
                             else:
-                                vid_rows[:, num_cond_vid:] = x0_v_eff
-                            prev_x0_v = x0_v.detach()
-                        else:
-                            vid_rows[:, num_cond_vid:] = x_t_v + dt_v * v_v
+                                vid_rows[:, num_cond_vid:] = x_t_v + dt_v * v_v
                         a_v = a_pred[:, num_cond_aud:].float()
                         # PROP-12 + PROP-30B + PROP-43 (`Ada-mu_sil`, Fix 43-1/43-2): Energy-adaptive silence repulsion
                         has_gain = bool(self.config.audio_velocity_gain_schedule and i < len(self.config.audio_velocity_gain_schedule))
@@ -4519,7 +4880,25 @@ class LifecyclePipeline:
                                 adaptive_cfg=self.config.audio_adaptive_sil_boost,
                             )
                         aud_rows[:, num_cond_aud:] = aud_rows[:, num_cond_aud:] + dt_a * a_v
+                    # PROP-50 (`CL-mu_sil`, Fix 50-1/50-2): Closed-loop post-Euler silence floor (strictly OFF when None / Ref2VA!)
+                    if self.config.audio_post_euler_floor:
+                        mu_sil_f = getattr(self, "_cached_audio_silence_anchor", None)
+                        if mu_sil_f is None and self.config.audio_silence_anchor_path:
+                            ap_f = self._resolve_model_path(self.config.audio_silence_anchor_path)
+                            if ap_f is not None and ap_f.exists():
+                                raw_af = torch.load(str(ap_f), map_location="cpu", weights_only=True)
+                                vec_f = raw_af["mu_sil"] if isinstance(raw_af, dict) else raw_af
+                                mu_sil_f = vec_f.to(dtype=torch.float32).view(1, 1, -1)
+                                self._cached_audio_silence_anchor = mu_sil_f
+                        if mu_sil_f is not None:
+                            aud_rows[:, num_cond_aud:] = apply_post_euler_silence_floor(
+                                aud_rows[:, num_cond_aud:],
+                                mu_sil_f.to(device=aud_rows.device, dtype=torch.float32),
+                                self.config.audio_post_euler_floor,
+                            )
                 finally:
+                    if logm_kv_cache is not None:
+                        logm_kv_cache.clear()
                     for blk, orig_ff in wrapped_ffn_blocks:
                         blk.ff = orig_ff
                     if orig_context_embedder is not None:

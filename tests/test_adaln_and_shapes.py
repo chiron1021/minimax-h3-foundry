@@ -392,6 +392,10 @@ def test_20_nfe_single_pass_no_cfg_contract() -> None:
                 assert steps == 4 and "8step" in str(lora).lower()
             elif preset == "turbo8_3step_tail":
                 assert steps == 3 and "8step" in str(lora).lower()
+            elif preset == "turbo8_2v4a":
+                assert steps == 4 and "8step" in str(lora).lower()
+            elif preset == "turbo8_2v3a":
+                assert steps == 3 and "8step" in str(lora).lower()
             else:
                 assert steps in (4, 8)
         else:

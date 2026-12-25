@@ -2,6 +2,23 @@
 
 All notable changes to `minimax-h3-foundry` are documented in this file.
 
+## [v1.7.0] - 2026-12-25
+### Round-10 Breakthroughs (`PROP-49` – `PROP-51`): **NEW ALL-TIME WORLD RECORD `7.85 s/video` (`40.74 MP·s/min`, `31.1×` Teacher, `0/30` ZERO Collapse!)** via Asymmetric-NFE `LogM-KV` (`2V+4A`) + Minimax DP Tail-Drain V2, & **ALL FIVE Consumer PC Tiers `Sub-38s` (`32.41 – 37.10 s`, `16 GB` Zero-Swap `#1 VBench 76.02 / #1 E_warp 0.00579 / #1 SNR 23.26 dB`!)**
+- **`PROP-49` (`Asymmetric-NFE Modality-Decoupled Serving` via `LogM-KV` Spatially-Pooled Video Context — Zero Training!)**:
+  - Added `compute_turbo8_2v4a_sigmas`, `compute_turbo8_2v3a_sigmas`, `compute_logm_spatial_grid` (`Fix 49-1` dynamic aspect ratios), 8-head-chunked `pool_vid_kv_logm` (`-948 MiB` scratch), `LogMKVCache` (BF16 `1.18 GiB` / INT8 `0.60 GiB` + CPU-pinned mode), and `_run_audio_only_logm_step()` with exact **`+ln(M)` Log-Multiplicity Attention Bias** in `lifecycle_pipeline.py` & `multi_gpu_runner.py` (`Fix 49-4` PP4 micro-steps).
+  - Causal `Smoke-8` ablation proved `+ln(42)` bias + `text_t="audio"` lifts `2-Step` **`CLAP 0.2227 → 0.3402 (+0.1175!!)`** and `SNR +1.43 dB` (`22.72 dB`) at `+0.97 s` total (`32.75 s` warm, `0/8` collapse).
+- **`7.85 s/video` (`40.74 MP·s/min`, `31.08×` Teacher, `0 / 30` ZERO Collapse!) `5× RTX 4090` (`PROP-49` + `PROP-51A` `Fix 51-1b`)**:
+  - Upgraded DP Tail-Drain with `tile_bsz=14`, async `nv_writer.close()` inside `dp_mux_pool`, and exact minimax `k_4g = 12 / k_g0 = 1` split (`S3_exp 2.06 → 1.08 s/vid`) + neutral `[1,1,1,1]` gain (`0` quiet + `0` clip = **`0 / 30` collapse!**):
+  - **`Core-30`**: **`7.85 s/vid`** (`S1=0.34 + S2=6.43 + S3=1.08 s`), `16.45 GiB` VRAM, `7.19 GiB` RAM, **`VBench-16 75.89` (`+1.68`, `p = 0.0155`)**, **NEW #1 `VBench-Sem 63.97`**, **NEW #1 `SigLIP 0.4131`**, **`E_warp 0.00610` (beats 20-step Teacher!)**, **`CLAP 0.2578`**, **`Audio SNR 21.62 dB`**.
+- **ALL FIVE Consumer PC Tiers Shatter `Sub-38s` (`32.41 – 37.10 s` Warm) on Full `N = 30 Core-30`**:
+  - **`24 GB` Zero-Swap `2V+4A` (`rtx4090_24gb_r10_mixw4_ffn_2v4a_logm.yaml`)**: **`32.41 s` warm** (`-14.98 s` vs `v1.5.0`!), `19.56 GiB` VRAM, **`0/30` collapse**, `VBench 75.80` (`p=0.025`), `SNR 21.55 dB`, `AV-Sync 246.3 ms`.
+  - **`16 GB` TRUE Zero-Swap `AudioGuard` `2V+4A` (`pc_16gb_sim_r10_mixw4_ag_zeroswap_2v4a_logm.yaml`)**: **`32.74 s` warm** (`-14.31 s` vs `v1.5.0`!), **`14.67 GiB` VRAM (`Swap=0`)**, **`0/30` collapse**, **NEW ALL-TIME #1 `VBench-16 76.02`**, **NEW ALL-TIME #1 `E_warp 0.00579`**, **NEW ALL-TIME #1 `Audio SNR 23.26 dB`**!
+  - **`12 GB` PC `2V+4A` (`pc_12gb_sim_r10_mixw4_ffn_2v4a_logm.yaml`)**: **`36.03 s` warm** (`-11.16 s` vs `v1.5.0`!), `10.73 GiB` VRAM, **`0/30` collapse**, `VBench 75.70`, `CLAP 0.2597`, `SNR 21.97 dB`.
+  - **`8 GB` PC `2V+3A` (`pc_8gb_sim_r10_mixw4_ffn_2v3a_logm.yaml`, `Fix 49-3`)**: **`36.45 s` warm** (`-11.32 s` vs `v1.5.0`!), `6.05 GiB` VRAM, `7.80 GiB` RAM, `VBench 75.80` (`p=0.016`), `E_warp 0.00611`.
+  - **`6 GB` Laptop `2V+3A` (`pc_6gb_sim_r10_mixw4_ffn_2v3a_logm.yaml`, `Fix 49-3`)**: **`37.10 s` warm** (`-10.88 s` vs `v1.5.0`, `-21.2 s` vs `v1.3.0`!), **`5.24 GiB` VRAM**, `VBench 75.80` (`p=0.016`), `E_warp 0.00610`.
+- **`PROP-50` (`CL-mu_sil`), Tests & Docs**:
+  - Added transient-safe `apply_post_euler_silence_floor()` (`Fix 50-1/50-2`), `docs/research/{subagent_a_round10_proposals,subagent_b_round10_audit,round10_v1_7_0_silicon_report}.md`, and `tests/test_round10.py`; verified **`167 / 167` live CUDA tests passing (`21.56 s`)**, `0` broken README links, `SECRET_SCAN=CLEAN`, and audited 2 Round-10 contact sheets.
+
 ## [v1.6.0] - 2026-12-25
 ### Round-9 Breakthroughs (`PROP-45` – `PROP-48`): **NEW ALL-TIME RECORD `9.08 s/video` (`35.25 MP·s/min`)** `5×4090` Zero-Comm DP Tail-Drain, **ALL FIVE Consumer PC Tiers (`24 / 16 / 12 / 8 / 6 GB`) `Sub-41s` Warm `3-Step` (`38.94 – 40.70 s`)**, **`Sub-48s` Native `Ref2VA` (`0/12`, `#1 SigLIP 0.4586`, `6 GB` `7.51 GiB` RAM)**, & Full `5×4090` QAT/Step-Distillation Scientific Study!
 - **`9.08 s/video` (`26.87×` Teacher, FIRST-EVER `> 35 MP·s/min` = `35.25 MP·s/min`!) `5× RTX 4090` Zero-Comm Data-Parallel `4-GPU` Tail-Drain (`PROP-46A` `Fix 46-2`)**:

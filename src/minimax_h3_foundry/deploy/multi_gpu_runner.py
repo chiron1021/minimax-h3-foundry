@@ -1401,6 +1401,7 @@ def _gpu0_stage3_async_consumer(
     result_queue: Any,
     prompts_for_stage1: list[str] | None = None,
     s1_done_queue: Any = None,
+    s3_eta_shared: Any = None,
 ) -> None:
     """PROP-34A + PROP-53B (Fix 51-2): Unified spawned GPU 0 Stage-1→Stage-3 worker over CPU-tensor mp.Queues."""
     import traceback as _tb
@@ -1550,6 +1551,10 @@ def _gpu0_stage3_async_consumer(
                     torch.cuda.reset_peak_memory_stats(enc_gpu)
                     torch.cuda.synchronize(enc_gpu)
                 t0 = time.perf_counter()
+                if s3_eta_shared is not None:
+                    # PROP-69C (Fix 69-6): Publish live start timestamp & in_flight=1 for exact 5-GPU minimax split!
+                    s3_eta_shared[0] = t0
+                    s3_eta_shared[2] = 1.0
 
                 v_lat = item["v_lat_cpu"].to(device=dev, dtype=v_dtype, non_blocking=True)
                 a_lat_cpu = item["a_lat_cpu"]
@@ -1600,6 +1605,11 @@ def _gpu0_stage3_async_consumer(
                 else:
                     s3_peak = 0.0
                 s3_time = time.perf_counter() - t0
+                if s3_eta_shared is not None:
+                    # Update EMA warm video decode time & mark idle until next item
+                    prev_ema = float(s3_eta_shared[1])
+                    s3_eta_shared[1] = s3_time if prev_ema <= 0.1 else (0.5 * prev_ema + 0.5 * s3_time)
+                    s3_eta_shared[2] = 0.0
                 mux_futs.append(mux_pool.submit(_finalize_av, audio_tensor, audio_path, writer, video_path, muxed_path))
                 decoded.append({
                     "g_idx": int(item["g_idx"]),
@@ -1685,6 +1695,7 @@ def _pp4_int8_ring_rank_worker(
         s3_res_q: Any = None
         s1_done_q: Any = None
         s3_proc: Any = None
+        s3_eta_shared: Any = None
 
         if overlap_s3:
             if rank == 0:
@@ -1692,6 +1703,8 @@ def _pp4_int8_ring_rank_worker(
                 s3_task_q = s3_ctx.Queue(maxsize=max(16, n_jobs))
                 s3_res_q = s3_ctx.Queue()
                 s1_done_q = s3_ctx.Queue(maxsize=2)
+                # [last_start_ts, ema_vid_s, in_flight_flag] (PROP-69C Fix 69-6)
+                s3_eta_shared = s3_ctx.Array("d", [0.0, 0.0, 0.0], lock=False)
                 s3_proc = s3_ctx.Process(
                     target=_gpu0_stage3_async_consumer,
                     args=(
@@ -1703,6 +1716,7 @@ def _pp4_int8_ring_rank_worker(
                         s3_res_q,
                         [j["prompt"] for j in jobs],
                         s1_done_q,
+                        s3_eta_shared,
                     ),
                 )
                 s3_proc.start()
@@ -1720,6 +1734,10 @@ def _pp4_int8_ring_rank_worker(
                     torch.cuda.reset_peak_memory_stats(enc_gpu)
                     torch.cuda.synchronize(enc_gpu)
                 t0 = time.perf_counter()
+                if s3_eta_shared is not None:
+                    # PROP-69C (Fix 69-6): Publish live start timestamp & in_flight=1 for exact 5-GPU minimax split!
+                    s3_eta_shared[0] = t0
+                    s3_eta_shared[2] = 1.0
                 conds = pipe_enc.encode_conditions_batch([j["prompt"] for j in jobs], backend_cfg=cfg.model)
                 if use_cuda:
                     torch.cuda.synchronize(enc_gpu)
@@ -2531,12 +2549,17 @@ def _pp4_int8_ring_rank_worker(
                     k_tot = len(drained)
                     use_dp_split = bool(cfg.topology.get("dp_tail_drain", False)) and (world_size > 1)
                     if use_dp_split and k_tot >= 1:
-                        # PROP-62A (Fix 62-1): Exact continuous minimax hybrid (DP + TP) tail-drain split!
-                        # DP wave costs 1.0 unit (4 videos); each TP remainder video costs alpha_tp=0.30 (~2.5s vs ~8.6s).
-                        alpha_tp = 0.30
+                        # PROP-69C (Fix 69-6): Live-ETA 5-GPU continuous minimax hybrid (DP + TP) tail-drain split!
+                        alpha_tp = 0.28
+                        now_ts = time.perf_counter()
+                        t_g0 = float(s3_eta_shared[1]) if (s3_eta_shared is not None and float(s3_eta_shared[1]) > 0.5) else 7.5
+                        in_fl = bool(s3_eta_shared is not None and float(s3_eta_shared[2]) > 0.5)
+                        r_g0 = max(0.0, t_g0 - max(0.0, now_ts - float(s3_eta_shared[0]))) if in_fl else 0.0
+                        # DP wave (4 videos in parallel on GPUs 1..4) takes ~t_dp (~t_g0 * 1.02)
+                        t_dp = t_g0 * 1.02
                         k_4g = min(
                             range(0, k_tot + 1),
-                            key=lambda k: max((k // world_size) + alpha_tp * (k % world_size), (k_tot - k) + 0.5),
+                            key=lambda k: max(((k // world_size) + alpha_tp * (k % world_size)) * t_dp, r_g0 + (k_tot - k) * t_g0),
                         )
                         k_keep_g0 = k_tot - k_4g
                     elif bool(cfg.topology.get("compile_tail_drain_vae", False)):
@@ -3463,6 +3486,11 @@ def _ulysses_sp_batch_rank_worker(
                     nvenc_ex.shutdown(wait=True)
 
                 s3_time = time.perf_counter() - t0
+                if s3_eta_shared is not None:
+                    # Update EMA warm video decode time & mark idle until next item
+                    prev_ema = float(s3_eta_shared[1])
+                    s3_eta_shared[1] = s3_time if prev_ema <= 0.1 else (0.5 * prev_ema + 0.5 * s3_time)
+                    s3_eta_shared[2] = 0.0
                 e2e_s = s1_times[idx] + s2_times[idx] + s3_time
                 steps_n = int(job["steps"])
                 h_px, w_px = int(job["height"]), int(job["width"])

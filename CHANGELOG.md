@@ -2,6 +2,30 @@
 
 All notable changes to `minimax-h3-foundry` are documented in this file.
 
+## [v2.2.0] - 2026-12-26
+### Round-15 Landmark Release (`PROP-69` – `PROP-72` + `Fix 69-7`): **NEW ALL-TIME RECORD `5.74 s/video` (`55.79 MP·s/min`, `42.55×` Teacher!)**, **`7.04 s` `3V+4A` (`#1 CLAP 0.2666`, `AV-Sync 239.0 ms`)**, **ALL FIVE Consumer PC Tiers `SUB-28s` (`25.58 – 27.84 s`, `6 GB` Laptop `4.96 GiB` VRAM / `6.95 GiB` RAM!)**, **ALL-TIME `#1 VBench 75.89` & `#1 AV-Sync 207.0 ms`**, **`73.3%` `3V+4A` PickScore Win Rate**, & **`0 / 336` ZERO Collapse!**
+- **`PROP-69A` (Native SM89 `D=64` Dense Video VAE Attention + `ConvRot-INT8 to_qkv`)**:
+  - Authored `src/minimax_h3_foundry/csrc/vae_sage_sm89_d64.cu`, `src/minimax_h3_foundry/distill/vae_sage_sm89.py`, and `scripts/export_vae_convrot_int8_qkv_ffn.py` (`2.410 GiB`, `-432 MiB` VRAM, keeping FP16 `to_out`).
+  - `Q` pinned in `8` regs/thread, 3-stage `24 KB` SMEM (`1` barrier/block, `REG:128, STACK:0`, `2 CTAs/SM`), dynamic `S_t` tail-masking (`1797 % 64 = 5`), direct NHD FP16 output (`1.139 ms/blk` raw kernel), wrapped in `@torch.library.custom_op("minimax_h3::vae_convrot_qkv_sm89_attn")` (`0` graph breaks). Live `Gate 69-1` verified **`47.32 dB` PSNR** vs FP16 reference VAE and `6 GB` Stage-3 VRAM **`3.195 GiB`** (`-1.25 GiB`!).
+- **`PROP-69B/C` (L2-Hot `sub_m=1024` VAE SwiGLU + GPU BT.709 `RGB→NV12` NVENC + Live-ETA 5-GPU Minimax Tail-Drain)**:
+  - Tiled VAE SwiGLU at `sub_m=1024` (`16 MiB` L2-hot, `-0.453 s/vid` bit-exact) with `chunk_m=12584` on `>= 15 GiB` tiers (`4096` guard on `6/8/12 GB`).
+  - Added GPU `triton_rgb_fp16_to_nv12_uint8` with explicit BT.709 limited-range VUI metadata (`Colorspace.ITU709`, `color_primaries=1`, `color_trc=1`, `ColorRange.MPEG`, `Fix 69-4`), achieving **`3.13×` faster NVENC (`944.8 → 301.5 ms`)**, **`45.59 dB` parity vs `rgb24`**, and **`-136.3 MiB` Host RAM** (`Fix 69-5`).
+  - Added shared-memory live-ETA 5-GPU continuous minimax tail-drain (`Fix 69-6`), cutting `5×4090` exposed Stage-3 from `1.239 → 1.002 s/vid` (`2V+4A`) and `0.951 → 0.752 s/vid` (`3V+4A`).
+- **`PROP-70`, `PROP-71`, & `PROP-72A` (DiT SM89/Epilogue & Zero-Extra-RAM 3-Stage Pipelined `BlockSwap`)**:
+  - Falsified `1 CTA/SM` (`72.99` vs `60.80 ms`) via live A/B; shipped warp-guarded `__any_sync` `o_acc` rescale (`Fix 70-1`) + single-pass fused `q_int8 + q_pool` (`Fix 70-3`) after freeing `v_hnd`.
+  - Tuned inline-LoRA `to_qkv` (`6.81 ms/blk`, `-1.56 ms`) and `fc1` (`10.88 ms/blk`, `-3.02 ms`) with `num_stages=2` + L2-shared Standard FlashDecoding Split-KV `Zone-B1` (`N_SPLITS=8`, `2.97 ms/blk`, `-0.85 ms`).
+  - Upgraded `BlockSwapManager` to 3-stage pipelined `2`-slot ring (`_slot_compute_done[slot]` GPU-side wait + `_io_stage_executor` `preadv8(b+2)` overlap, `0 MiB` extra RAM/VRAM), slashing `6 GB` Laptop Stage-2 swap penalty from `+2.88 s → +1.64 s` (`27.84 s` clean warm!).
+- **`Fix 69-7` (Critical Cross-Prompt D2H Ring Ownership Fix)**:
+  - Made `video_vae._foundry_d2h_free_slots_q` persistent across prompts so async `mux_pool` NVENC writers from prompt `k` retain exclusive slot ownership under heavy disk stalls (eliminating 100% of cross-prompt frame bleed and restoring bit-exact parity across all 5 Consumer PC tiers!).
+- **All `13` Real-Silicon `v2.2.0` Benchmarks (`336 / 336` Videos, `0 / 336` ZERO Collapse!)**:
+  - **`5×4090` `2V+4A`**: **`5.7357 s/video` (`55.79 MP·s/min`, `42.55×` Teacher!)**, `S2=4.732 s`, `S3=1.002 s`, `6.95 GiB` RAM, `VBench 75.83` (`p=0.0301`), `E_warp 0.00608`, `CLAP 0.2621`, `0/30`.
+  - **`5×4090` `3V+4A` High-Pick**: **`7.0437 s/video` (`45.43 MP·s/min`, `34.64×` Teacher!)**, `6.95 GiB` RAM, **`PickScore 19.472 > Teacher` (`63.3%` win rate)**, **ALL-TIME `#1 CLAP 0.2666`**, **`AV-Sync 239.0 ms`**, `0/30`.
+  - **Consumer PC `2V+4A` Fleet (`Core-30`, 100% Bit-Exact Parity)**: **`24 GB` `25.58 s`**, **`16 GB` `27.05 s`**, **`12 GB` `27.30 s`**, **`8 GB` `~27.6 s` (`6.96 GiB` VRAM)**, **`6 GB` Laptop `27.84 s` (`4.96 GiB` VRAM, `6.95 GiB` RAM)** — ALL at **NEW `#1 VBench 75.89` (`p=0.0311`)**, **NEW `#1 AV-Sync 207.0 ms` (`-60.3 ms` vs Teacher!)**, `PickScore 19.250`, `E_warp 0.00615–0.00618`, **`0 / 150` collapse**!
+  - **Consumer PC `3V+4A` High-PickScore (`24 / 16 / 6 GB`)**: **`31.51 / 34.52 / 34.71 s`** — **`PickScore 19.473 > Teacher` (`73.33%` win rate!)**, `CLAP 0.2593`, `AV-Sync 240.7 ms`, **`0 / 90` collapse**!
+  - **Native `Ref2VA-12` (`24 / 16 / 6 GB`)**: **`31.66 / 31.73 s`** (`6 GB` `4.86 GiB` VRAM) — **NEW `#1 VBench 72.49`**, **NEW `#1 PickScore 19.559`**, `E_warp 0.00469`, **`0 / 36` collapse**!
+- **Tests, Visual Audits & Docs**:
+  - Added `tests/test_round15.py` & `docs/research/{subagent_a_round15_proposals,subagent_b_round15_audit,round15_v2_2_0_silicon_report}.md`; verified **`194 / 194` live CUDA tests passing**, `0` broken README links, `SECRET_SCAN=CLEAN`, and audited 3 `v2.2.0` contact sheets.
+
 ## [v2.1.0] - 2026-12-25
 ### Round-14 Landmark Release (`PROP-65` – `PROP-68`): **SHATTERED `50+ MP·s/min` & `40×` Teacher on `5× RTX 4090` (`6.10 s/video`, `52.47 MP·s/min`, `40.02×` Teacher!)**, **FIRST-EVER `SUB-30s` `16 GB` (`28.49 s`) & `12 GB` (`29.19 s`) Consumer PCs**, **FIRST-EVER `SUB-5.0 GiB` VRAM `6 GB` Laptop (`4.95 GiB` VRAM, `6.95 GiB` RAM, `30.69 s`)**, **ALL-TIME `#1 AV-Sync 232.3 ms`**, & **`0 / 336` ZERO Collapse!**
 - **`PROP-65A/B` (Native SM89 `660.6 TFLOPS` FP8-E4M3 CUDA `mma.sync` `SpargeSage-H3` — Zero PyTorch C++ ABI!)**:

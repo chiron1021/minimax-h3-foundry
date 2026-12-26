@@ -512,6 +512,218 @@ if HAS_TRITON:
             tl.store(K_out_ptr + out_row_base + offs_d[None, :], k_v.to(K_out_ptr.dtype.element_ty), mask=mask_s[:, None])
 
     @triton.jit
+    def _zone_b1_splitkv_part_kernel(
+        Q_ptr,
+        K_ptr,
+        V_ptr,
+        O_part_ptr,
+        LSE_part_ptr,
+        stride_qz,
+        stride_qh,
+        stride_qn,
+        stride_kz,
+        stride_kh,
+        stride_kn,
+        stride_vz,
+        stride_vh,
+        stride_vn,
+        stride_op_bh,
+        stride_op_sp,
+        stride_op_m,
+        stride_lp_bh,
+        stride_lp_sp,
+        q_len,
+        kv_len,
+        split_len,
+        sm_scale_log2,
+        H: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        """PROP-71B (Fix 71-4): L2-shared standard FlashDecoding Split-KV Zone-B1 (`pid_m` fastest -> L2 K/V sharing!)."""
+        pid_m = tl.program_id(0)
+        pid_sp = tl.program_id(1)
+        pid_bh = tl.program_id(2)
+        off_z = pid_bh // H
+        off_h = pid_bh % H
+
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        mask_m = offs_m < q_len
+        offs_d = tl.arange(0, HEAD_DIM)
+        offs_n = tl.arange(0, BLOCK_N)
+
+        q_base = Q_ptr + off_z * stride_qz + off_h * stride_qh
+        k_base = K_ptr + off_z * stride_kz + off_h * stride_kh
+        v_base = V_ptr + off_z * stride_vz + off_h * stride_vh
+
+        q = tl.load(q_base + offs_m[:, None] * stride_qn + offs_d[None, :], mask=mask_m[:, None], other=0.0).to(tl.bfloat16)
+        m_i = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+        acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
+
+        kv_start = pid_sp * split_len
+        kv_end = tl.minimum(kv_start + split_len, kv_len)
+        for start_n in range(kv_start, kv_end, BLOCK_N):
+            cur_n = start_n + offs_n
+            mask_n = cur_n < kv_end
+            k = tl.load(k_base + cur_n[:, None] * stride_kn + offs_d[None, :], mask=mask_n[:, None], other=0.0).to(tl.bfloat16)
+            qk = tl.dot(q, tl.trans(k), out_dtype=tl.float32) * sm_scale_log2
+            qk = tl.where(mask_n[None, :], qk, -float("inf"))
+
+            m_ij = tl.maximum(m_i, tl.max(qk, 1))
+            p = tl.math.exp2(qk - m_ij[:, None])
+            p = tl.where(mask_n[None, :], p, 0.0)
+            alpha = tl.math.exp2(m_i - m_ij)
+            l_i = l_i * alpha + tl.sum(p, 1)
+            acc = acc * alpha[:, None]
+
+            v = tl.load(v_base + cur_n[:, None] * stride_vn + offs_d[None, :], mask=mask_n[:, None], other=0.0)
+            p_vdt = p.to(v.dtype)
+            acc = tl.dot(p_vdt, v, acc=acc, out_dtype=tl.float32)
+            m_i = m_ij
+
+        inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
+        o_norm = acc * inv_l[:, None]
+        lse = tl.where(l_i > 0.0, m_i + tl.math.log2(tl.maximum(l_i, 1e-30)), -1.0e30)
+
+        op_base = O_part_ptr + pid_bh * stride_op_bh + pid_sp * stride_op_sp
+        lp_base = LSE_part_ptr + pid_bh * stride_lp_bh + pid_sp * stride_lp_sp
+        tl.store(op_base + offs_m[:, None] * stride_op_m + offs_d[None, :], o_norm, mask=mask_m[:, None])
+        tl.store(lp_base + offs_m, lse, mask=mask_m)
+
+    @triton.jit
+    def _zone_b1_splitkv_merge_kernel(
+        O_part_ptr,
+        LSE_part_ptr,
+        Out_ptr,
+        stride_op_bh,
+        stride_op_sp,
+        stride_op_m,
+        stride_lp_bh,
+        stride_lp_sp,
+        stride_oz,
+        stride_oh,
+        stride_on,
+        q_len,
+        H: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        N_SPLITS: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+    ):
+        """PROP-71B (Fix 71-4): Exact FP32 LSE reduction across N_SPLITS partial Zone-B1 outputs."""
+        pid_m = tl.program_id(0)
+        pid_bh = tl.program_id(1)
+        off_z = pid_bh // H
+        off_h = pid_bh % H
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        mask_m = offs_m < q_len
+        offs_d = tl.arange(0, HEAD_DIM)
+
+        lp_bh = LSE_part_ptr + pid_bh * stride_lp_bh
+        op_bh = O_part_ptr + pid_bh * stride_op_bh
+        m_max = tl.full([BLOCK_M], -1.0e30, dtype=tl.float32)
+        for sp in range(0, N_SPLITS):
+            lse_s = tl.load(lp_bh + sp * stride_lp_sp + offs_m, mask=mask_m, other=-1.0e30)
+            m_max = tl.maximum(m_max, lse_s)
+
+        acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
+        l_sum = tl.zeros([BLOCK_M], dtype=tl.float32)
+        for sp in range(0, N_SPLITS):
+            lse_s = tl.load(lp_bh + sp * stride_lp_sp + offs_m, mask=mask_m, other=-1.0e30)
+            w = tl.math.exp2(lse_s - m_max)
+            o_s = tl.load(op_bh + sp * stride_op_sp + offs_m[:, None] * stride_op_m + offs_d[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
+            acc += o_s * w[:, None]
+            l_sum += w
+
+        out = acc / tl.maximum(l_sum[:, None], 1e-12)
+        o_base = Out_ptr + off_z * stride_oz + off_h * stride_oh
+        tl.store(o_base + offs_m[:, None] * stride_on + offs_d[None, :], out.to(Out_ptr.dtype.element_ty), mask=mask_m[:, None])
+
+    @triton.jit
+    def _rgb_fp16_to_nv12_uint8_kernel(
+        In_ptr,
+        Out_ptr,
+        stride_in_c,
+        stride_in_t,
+        stride_in_h,
+        stride_out_t,
+        stride_out_h,
+        mean_r,
+        mean_g,
+        mean_b,
+        std_r,
+        std_g,
+        std_b,
+        H,
+        W,
+        BLOCK_H2: tl.constexpr,
+        BLOCK_W2: tl.constexpr,
+    ):
+        """PROP-69B (Fix 69-4): Fused GPU denorm + BT.709 limited-range RGB -> NV12 `(T, H*3//2, W)` uint8."""
+        pid_w2 = tl.program_id(0)
+        pid_h2 = tl.program_id(1)
+        pid_t = tl.program_id(2)
+
+        h2 = H // 2
+        w2 = W // 2
+        offs_h2 = pid_h2 * BLOCK_H2 + tl.arange(0, BLOCK_H2)
+        offs_w2 = pid_w2 * BLOCK_W2 + tl.arange(0, BLOCK_W2)
+        mask_2 = (offs_h2[:, None] < h2) & (offs_w2[None, :] < w2)
+
+        y0 = offs_h2 * 2
+        y1 = y0 + 1
+        x0 = offs_w2 * 2
+        x1 = x0 + 1
+
+        in_t = In_ptr + pid_t * stride_in_t
+        in_r = in_t
+        in_g = in_t + stride_in_c
+        in_b = in_t + 2 * stride_in_c
+
+        off00 = y0[:, None] * stride_in_h + x0[None, :]
+        off01 = y0[:, None] * stride_in_h + x1[None, :]
+        off10 = y1[:, None] * stride_in_h + x0[None, :]
+        off11 = y1[:, None] * stride_in_h + x1[None, :]
+
+        r00 = tl.minimum(tl.maximum(tl.load(in_r + off00, mask=mask_2, other=0.0).to(tl.float32) * std_r + mean_r, 0.0), 1.0)
+        r01 = tl.minimum(tl.maximum(tl.load(in_r + off01, mask=mask_2, other=0.0).to(tl.float32) * std_r + mean_r, 0.0), 1.0)
+        r10 = tl.minimum(tl.maximum(tl.load(in_r + off10, mask=mask_2, other=0.0).to(tl.float32) * std_r + mean_r, 0.0), 1.0)
+        r11 = tl.minimum(tl.maximum(tl.load(in_r + off11, mask=mask_2, other=0.0).to(tl.float32) * std_r + mean_r, 0.0), 1.0)
+
+        g00 = tl.minimum(tl.maximum(tl.load(in_g + off00, mask=mask_2, other=0.0).to(tl.float32) * std_g + mean_g, 0.0), 1.0)
+        g01 = tl.minimum(tl.maximum(tl.load(in_g + off01, mask=mask_2, other=0.0).to(tl.float32) * std_g + mean_g, 0.0), 1.0)
+        g10 = tl.minimum(tl.maximum(tl.load(in_g + off10, mask=mask_2, other=0.0).to(tl.float32) * std_g + mean_g, 0.0), 1.0)
+        g11 = tl.minimum(tl.maximum(tl.load(in_g + off11, mask=mask_2, other=0.0).to(tl.float32) * std_g + mean_g, 0.0), 1.0)
+
+        b00 = tl.minimum(tl.maximum(tl.load(in_b + off00, mask=mask_2, other=0.0).to(tl.float32) * std_b + mean_b, 0.0), 1.0)
+        b01 = tl.minimum(tl.maximum(tl.load(in_b + off01, mask=mask_2, other=0.0).to(tl.float32) * std_b + mean_b, 0.0), 1.0)
+        b10 = tl.minimum(tl.maximum(tl.load(in_b + off10, mask=mask_2, other=0.0).to(tl.float32) * std_b + mean_b, 0.0), 1.0)
+        b11 = tl.minimum(tl.maximum(tl.load(in_b + off11, mask=mask_2, other=0.0).to(tl.float32) * std_b + mean_b, 0.0), 1.0)
+
+        # BT.709 limited-range luma Y in [16, 235]
+        y_00 = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint(16.0 + 219.0 * (0.2126 * r00 + 0.7152 * g00 + 0.0722 * b00)), 16.0), 235.0).to(tl.uint8)
+        y_01 = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint(16.0 + 219.0 * (0.2126 * r01 + 0.7152 * g01 + 0.0722 * b01)), 16.0), 235.0).to(tl.uint8)
+        y_10 = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint(16.0 + 219.0 * (0.2126 * r10 + 0.7152 * g10 + 0.0722 * b10)), 16.0), 235.0).to(tl.uint8)
+        y_11 = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint(16.0 + 219.0 * (0.2126 * r11 + 0.7152 * g11 + 0.0722 * b11)), 16.0), 235.0).to(tl.uint8)
+
+        out_t = Out_ptr + pid_t * stride_out_t
+        tl.store(out_t + y0[:, None] * stride_out_h + x0[None, :], y_00, mask=mask_2)
+        tl.store(out_t + y0[:, None] * stride_out_h + x1[None, :], y_01, mask=mask_2)
+        tl.store(out_t + y1[:, None] * stride_out_h + x0[None, :], y_10, mask=mask_2)
+        tl.store(out_t + y1[:, None] * stride_out_h + x1[None, :], y_11, mask=mask_2)
+
+        # 2x2 box-averaged BT.709 limited-range chroma UV in [16, 240], interleaved in rows [H .. H + H//2)
+        rm = 0.25 * (r00 + r01 + r10 + r11)
+        gm = 0.25 * (g00 + g01 + g10 + g11)
+        bm = 0.25 * (b00 + b01 + b10 + b11)
+        u_v = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint(128.0 + 224.0 * (-0.114572 * rm - 0.385428 * gm + 0.5 * bm)), 16.0), 240.0).to(tl.uint8)
+        v_v = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint(128.0 + 224.0 * (0.5 * rm - 0.454153 * gm - 0.045847 * bm)), 16.0), 240.0).to(tl.uint8)
+        uv_row = (H + offs_h2)[:, None] * stride_out_h
+        tl.store(out_t + uv_row + x0[None, :], u_v, mask=mask_2)
+        tl.store(out_t + uv_row + x1[None, :], v_v, mask=mask_2)
+
+    @triton.jit
     def _zone_b1_bf16qk_fp16v_attn_kernel(
         Q_ptr,
         K_ptr,
@@ -1716,40 +1928,59 @@ def triton_int32_swiglu_b4_quant_int8(
     b_ptr = bias.reshape(-1).contiguous() if has_bias else ws
 
     rot_dt = _get_rot_buf_dtype(is_dit=(k_mid >= 7168))
-    if rot_buf is None or rot_buf.shape[0] < m_pad or rot_buf.shape[1] != k_mid or rot_buf.device != acc_i32.device or rot_buf.dtype != rot_dt:
-        rot_fp16 = torch.empty((m_pad, k_mid), dtype=rot_dt, device=acc_i32.device)
+    # PROP-69B (Fix 69-3): 1024-row L2-hot staging (16.0 MiB for VAE FP16 << 72 MB L2 -> -0.453 s/vid bit-exact!)
+    sub_m = 1024 if k_mid < 7168 else m_pad
+    sub_eff = min(sub_m, m_pad)
+    if (
+        rot_buf is None
+        or rot_buf.shape[0] < sub_eff
+        or rot_buf.shape[1] != k_mid
+        or rot_buf.device != acc_i32.device
+        or rot_buf.dtype != rot_dt
+    ):
+        rot_fp16 = torch.empty((sub_eff, k_mid), dtype=rot_dt, device=acc_i32.device)
     else:
-        rot_fp16 = rot_buf[:m_pad]
+        rot_fp16 = rot_buf[:sub_eff]
 
     q_out = torch.empty((m_pad, k_mid), dtype=torch.int8, device=acc_i32.device)
     s_out = torch.empty((m_pad,), dtype=torch.float32, device=acc_i32.device)
 
-    _int32_swiglu_b4_fp16_amax_kernel[(m_pad,)](
-        acc_i32,
-        xs,
-        ws,
-        b_ptr,
-        rot_fp16,
-        s_out,
-        acc_i32.stride(0),
-        rot_fp16.stride(0),
-        m_valid,
-        k_mid,
-        HAS_BIAS=has_bias,
-        num_warps=4,
-    )
     block_k = 1024
-    _quant_fp16_with_scale_kernel[(m_pad, triton.cdiv(k_mid, block_k))](
-        rot_fp16,
-        s_out,
-        q_out,
-        rot_fp16.stride(0),
-        q_out.stride(0),
-        m_valid,
-        k_mid,
-        BLOCK_K=block_k,
-        num_warps=4,
-    )
+    grid_k = triton.cdiv(k_mid, block_k)
+    for s0 in range(0, m_pad, sub_eff):
+        e0 = min(s0 + sub_eff, m_pad)
+        m_sub_pad = e0 - s0
+        m_sub_val = max(0, min(m_valid - s0, m_sub_pad))
+        rb = rot_fp16[:m_sub_pad]
+        acc_sub = acc_i32[s0:e0]
+        xs_sub = xs[s0:e0]
+        s_sub = s_out[s0:e0]
+        q_sub = q_out[s0:e0]
+        _int32_swiglu_b4_fp16_amax_kernel[(m_sub_pad,)](
+            acc_sub,
+            xs_sub,
+            ws,
+            b_ptr,
+            rb,
+            s_sub,
+            acc_sub.stride(0),
+            rb.stride(0),
+            m_sub_val,
+            k_mid,
+            HAS_BIAS=has_bias,
+            num_warps=4,
+        )
+        _quant_fp16_with_scale_kernel[(m_sub_pad, grid_k)](
+            rb,
+            s_sub,
+            q_sub,
+            rb.stride(0),
+            q_sub.stride(0),
+            m_sub_val,
+            k_mid,
+            BLOCK_K=block_k,
+            num_warps=4,
+        )
     return q_out, s_out
 
 
@@ -1869,7 +2100,7 @@ def triton_int32_lora_swiglu_b4_quant_int8(
                 HAS_BIAS=has_bias,
                 HAS_LORA=True,
                 num_warps=4,
-                num_stages=1,
+                num_stages=2,
             )
             if m_sub_val < m_sub_pad:
                 s_sub[m_sub_val:].fill_(1.0)
@@ -2022,13 +2253,74 @@ def triton_zone_b1_bf16qk_fp16v_attn(
     k_hnd: torch.Tensor,
     v_hnd: torch.Tensor,
 ) -> torch.Tensor:
-    """PROP-66A (Fix 66-1): Single-pass exact mixed-dtype FlashAttn-2 for Zone-B1 `[B, H, ta_len, D]`."""
+    """PROP-66A + PROP-71B (Fix 71-4): Exact mixed-dtype FlashDecoding Split-KV Zone-B1 (`pid_m` fastest -> L2 K/V sharing!)."""
     import math
 
     bsz, n_heads, q_len, head_dim = q_ta.shape
     kv_len = int(k_hnd.shape[2])
     out = torch.empty_like(q_ta)
     sm_scale_log2 = (1.0 / math.sqrt(head_dim)) * 1.4426950408889634
+
+    if kv_len >= 4096 and q_len <= 512:
+        # Fix 71-4: L2-shared standard FlashDecoding Split-KV (BM=32, N_SPLITS=8, fp16 O_part=34 MiB -> coalesced K/V!)
+        n_splits = 8 if kv_len >= 8192 else 4
+        split_len = ((kv_len + n_splits - 1) // n_splits + 63) // 64 * 64
+        o_part = torch.empty((bsz * n_heads, n_splits, q_len, head_dim), dtype=torch.float16, device=q_ta.device)
+        lse_part = torch.empty((bsz * n_heads, n_splits, q_len), dtype=torch.float32, device=q_ta.device)
+        block_m, block_n = 32, 64
+        _zone_b1_splitkv_part_kernel[(triton.cdiv(q_len, block_m), n_splits, bsz * n_heads)](
+            q_ta,
+            k_hnd,
+            v_hnd,
+            o_part,
+            lse_part,
+            q_ta.stride(0),
+            q_ta.stride(1),
+            q_ta.stride(2),
+            k_hnd.stride(0),
+            k_hnd.stride(1),
+            k_hnd.stride(2),
+            v_hnd.stride(0),
+            v_hnd.stride(1),
+            v_hnd.stride(2),
+            o_part.stride(0),
+            o_part.stride(1),
+            o_part.stride(2),
+            lse_part.stride(0),
+            lse_part.stride(1),
+            q_len,
+            kv_len,
+            split_len,
+            sm_scale_log2,
+            H=n_heads,
+            HEAD_DIM=head_dim,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            num_warps=4,
+            num_stages=2,
+        )
+        _zone_b1_splitkv_merge_kernel[(triton.cdiv(q_len, block_m), bsz * n_heads)](
+            o_part,
+            lse_part,
+            out,
+            o_part.stride(0),
+            o_part.stride(1),
+            o_part.stride(2),
+            lse_part.stride(0),
+            lse_part.stride(1),
+            out.stride(0),
+            out.stride(1),
+            out.stride(2),
+            q_len,
+            H=n_heads,
+            HEAD_DIM=head_dim,
+            N_SPLITS=n_splits,
+            BLOCK_M=block_m,
+            num_warps=4,
+        )
+        del o_part, lse_part
+        return out
+
     block_m, block_n = 32, 64
     grid = (triton.cdiv(q_len, block_m), bsz * n_heads)
     _zone_b1_bf16qk_fp16v_attn_kernel[grid](
@@ -2057,6 +2349,44 @@ def triton_zone_b1_bf16qk_fp16v_attn(
         BLOCK_N=block_n,
         num_warps=4,
         num_stages=2,
+    )
+    return out
+
+
+def triton_rgb_fp16_to_nv12_uint8(
+    chunk_bcthw: torch.Tensor,
+    px_mean: tuple[float, float, float] = (0.485, 0.456, 0.406),
+    px_std: tuple[float, float, float] = (0.229, 0.224, 0.225),
+) -> torch.Tensor:
+    """PROP-69B (Fix 69-4): Fused GPU denorm + BT.709 limited-range RGB `(1,3,T,H,W)` -> NV12 `(T, H*3//2, W)` uint8."""
+    assert chunk_bcthw.ndim == 5 and int(chunk_bcthw.shape[0]) == 1 and int(chunk_bcthw.shape[1]) == 3
+    t_len, h_len, w_len = int(chunk_bcthw.shape[2]), int(chunk_bcthw.shape[3]), int(chunk_bcthw.shape[4])
+    assert (h_len % 2 == 0) and (w_len % 2 == 0), f"NV12 requires even H,W; got ({h_len}, {w_len})"
+    src = chunk_bcthw[0]
+    if src.stride(3) != 1:
+        src = src.contiguous()
+    out = torch.empty((t_len, h_len * 3 // 2, w_len), dtype=torch.uint8, device=src.device)
+    bh2, bw2 = 16, 32
+    grid = (triton.cdiv(w_len // 2, bw2), triton.cdiv(h_len // 2, bh2), t_len)
+    _rgb_fp16_to_nv12_uint8_kernel[grid](
+        src,
+        out,
+        src.stride(0),
+        src.stride(1),
+        src.stride(2),
+        out.stride(0),
+        out.stride(1),
+        float(px_mean[0]),
+        float(px_mean[1]),
+        float(px_mean[2]),
+        float(px_std[0]),
+        float(px_std[1]),
+        float(px_std[2]),
+        h_len,
+        w_len,
+        BLOCK_H2=bh2,
+        BLOCK_W2=bw2,
+        num_warps=4,
     )
     return out
 
@@ -2125,6 +2455,7 @@ def triton_int32_qkv_inline_lora_qknorm_rope_hnd(
     nq_ptr = norm_q_weight.contiguous() if has_nq else ws
     nk_ptr = norm_k_weight.contiguous() if has_nk else ws
 
+    # PROP-71A2: Live RTX 4090 sweep proved BLOCK_S=16, nw=4, num_stages=2 hits 6.81 ms/blk (-1.56 ms vs ns=1!)
     block_s = 16
     grid = (triton.cdiv(m_valid, block_s), num_heads)
     _int32_qkv_inline_lora_qknorm_rope_hnd_kernel[grid](
@@ -2165,7 +2496,7 @@ def triton_int32_qkv_inline_lora_qknorm_rope_hnd(
         PASS_POW2=pass_pow2,
         BLOCK_S=block_s,
         num_warps=4,
-        num_stages=1,
+        num_stages=2,
     )
     return q_out, k_out, v_out
 

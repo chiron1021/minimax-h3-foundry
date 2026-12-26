@@ -706,6 +706,12 @@ def clear_dit_fused_scratch_caches() -> None:
     _DIT_FUSED_SCRATCH_CACHE.clear()
     _VAE_FFN_ROT_BUF_CACHE.clear()
     try:
+        from minimax_h3_foundry.distill.vae_sage_sm89 import clear_vae_attn_scratch_cache
+
+        clear_vae_attn_scratch_cache()
+    except Exception:
+        pass
+    try:
         from minimax_h3_foundry.quant.triton_int8_epilogue import clear_triton_epilogue_caches
 
         clear_triton_epilogue_caches()
@@ -2496,12 +2502,19 @@ class StreamingNVENCWriter:
         self._thread = threading.Thread(target=self._worker, name="h3_stream_nvenc", daemon=True)
         self._thread.start()
 
-    def _open_stream(self, container: Any, h: int, w: int) -> Any:
+    def _open_stream(self, container: Any, h: int, w: int, *, is_nv12: bool = False) -> Any:
         if self.use_nvenc and h >= 160 and w >= 160 and torch.cuda.is_available():
             try:
                 stream = container.add_stream("h264_nvenc", rate=self.fps)
                 stream.height, stream.width = h, w
-                stream.pix_fmt = "yuv420p"
+                stream.pix_fmt = "nv12" if is_nv12 else "yuv420p"
+                if is_nv12:
+                    import av as _av
+
+                    stream.codec_context.colorspace = _av.video.reformatter.Colorspace.ITU709
+                    stream.codec_context.color_primaries = 1
+                    stream.codec_context.color_trc = 1
+                    stream.codec_context.color_range = _av.video.reformatter.ColorRange.MPEG
                 stream.options = {"preset": "p1", "cq": "19", "gpu": str(self.gpu_index)}
                 return stream
             except Exception:
@@ -2509,6 +2522,13 @@ class StreamingNVENCWriter:
         stream = container.add_stream("libx264", rate=self.fps)
         stream.height, stream.width = h, w
         stream.pix_fmt = "yuv420p"
+        if is_nv12:
+            import av as _av
+
+            stream.codec_context.colorspace = _av.video.reformatter.Colorspace.ITU709
+            stream.codec_context.color_primaries = 1
+            stream.codec_context.color_trc = 1
+            stream.codec_context.color_range = _av.video.reformatter.ColorRange.MPEG
         stream.options = {"preset": "veryfast", "crf": "18", "threads": "16"}
         return stream
 
@@ -2517,6 +2537,7 @@ class StreamingNVENCWriter:
 
         container = None
         stream = None
+        is_nv12 = False
         try:
             while True:
                 pkt = self._q.get()
@@ -2527,11 +2548,18 @@ class StreamingNVENCWriter:
                     if item.shape[0] == 0:
                         continue
                     if container is None:
-                        h, w = int(item.shape[1]), int(item.shape[2])
+                        is_nv12 = item.ndim == 3
+                        h = int(item.shape[1]) * 2 // 3 if is_nv12 else int(item.shape[1])
+                        w = int(item.shape[2])
                         container = av.open(str(self.video_path), mode="w")
-                        stream = self._open_stream(container, h, w)
+                        stream = self._open_stream(container, h, w, is_nv12=is_nv12)
                     for frame_np in item:
-                        frame = av.VideoFrame.from_ndarray(frame_np, format="rgb24")
+                        if is_nv12:
+                            frame = av.VideoFrame.from_ndarray(frame_np, format="nv12")
+                            frame.colorspace = av.video.reformatter.Colorspace.ITU709
+                            frame.color_range = av.video.reformatter.ColorRange.MPEG
+                        else:
+                            frame = av.VideoFrame.from_ndarray(frame_np, format="rgb24")
                         for packet in stream.encode(frame):
                             container.mux(packet)
                         self._frames_written += 1
@@ -2547,12 +2575,13 @@ class StreamingNVENCWriter:
         except BaseException as exc:
             self._exc = exc
         finally:
-            # Fix 68-3: Always unblock any waiting zero-copy slot producers on worker exit/error!
-            for sq in self._sentinel_queues:
-                try:
-                    sq.put_nowait(-1)
-                except Exception:
-                    pass
+            # Fix 68-3 + Fix 69-7: Only push error sentinel (-1) into persistent slot pool when worker crashed!
+            if self._exc is not None:
+                for sq in self._sentinel_queues:
+                    try:
+                        sq.put_nowait(-1)
+                    except Exception:
+                        pass
             if container is not None:
                 try:
                     container.close()
@@ -2734,11 +2763,29 @@ def _decode_video_streaming_uint8(
     )
     n_ring_slots = 4 if use_zero_copy_slots else 2
     pin_slots_cached = getattr(video_vae, "_foundry_d2h_pin_slots", None)
+    free_slots_cached = getattr(video_vae, "_foundry_d2h_free_slots_q", None)
     if pin_slots_cached is None or not isinstance(pin_slots_cached, list) or len(pin_slots_cached) < n_ring_slots:
         old_slots = list(pin_slots_cached) if isinstance(pin_slots_cached, list) else []
-        pin_slots_cached = old_slots + [None] * (n_ring_slots - len(old_slots))
+        n_old = len(old_slots)
+        pin_slots_cached = old_slots + [None] * (n_ring_slots - n_old)
+        if not isinstance(free_slots_cached, _qmod.Queue):
+            free_slots_cached = _qmod.Queue()
+            for _si in range(n_ring_slots):
+                free_slots_cached.put(_si)
+        else:
+            for _si in range(n_old, n_ring_slots):
+                free_slots_cached.put(_si)
         try:
             video_vae._foundry_d2h_pin_slots = pin_slots_cached
+            video_vae._foundry_d2h_free_slots_q = free_slots_cached
+        except Exception:
+            pass
+    elif not isinstance(free_slots_cached, _qmod.Queue):
+        free_slots_cached = _qmod.Queue()
+        for _si in range(len(pin_slots_cached)):
+            free_slots_cached.put(_si)
+        try:
+            video_vae._foundry_d2h_free_slots_q = free_slots_cached
         except Exception:
             pass
     pin_slots: list[torch.Tensor | None] = pin_slots_cached
@@ -2746,9 +2793,9 @@ def _decode_video_streaming_uint8(
     pending_slot: list[tuple[int, int] | None] = [None]  # (slot_idx, n_frames)
     free_slots_q: _qmod.Queue[int] | None = None
     if use_zero_copy_slots and isinstance(nvenc_owner, StreamingNVENCWriter):
-        free_slots_q = _qmod.Queue()
-        for _si in range(n_ring_slots):
-            free_slots_q.put(_si)
+        # Fix 69-7: Reuse persistent per-VAE `free_slots_q` across prompts so async `mux_pool` NVENC writers
+        # from prompt k keep exclusive ownership of their slots until encoded (0% cross-prompt frame bleed!).
+        free_slots_q = free_slots_cached
         nvenc_owner.register_slot_queue(free_slots_q)
     next_slot_idx = 0
 
@@ -2781,14 +2828,30 @@ def _decode_video_streaming_uint8(
         rem = target_total_frames - frames_emitted
         if rem <= 0:
             return
-        c = chunk_t.clone()
-        c.mul_(px_std).add_(px_mean).clamp_(0.0, 1.0).mul_(255.0).round_()
-        u8_dev = c[0].permute(1, 2, 3, 0).to(torch.uint8)
-        del c
-        n_f = int(u8_dev.shape[0])
-        if n_f > rem:
-            u8_dev = u8_dev[:rem]
-            n_f = rem
+        use_nv12 = (
+            use_zero_copy_slots
+            and chunk_t.is_cuda
+            and int(chunk_t.shape[3]) % 2 == 0
+            and int(chunk_t.shape[4]) % 2 == 0
+        )
+        if use_nv12:
+            from minimax_h3_foundry.quant.triton_int8_epilogue import HAS_TRITON, triton_rgb_fp16_to_nv12_uint8
+
+            use_nv12 = bool(HAS_TRITON)
+        if use_nv12:
+            # PROP-69B (Fix 69-4/69-5): Direct GPU BT.709 NV12 (1.82× NVENC, 2× less D2H, -136 MiB pinned RAM!)
+            c_in = chunk_t[:, :, :rem] if int(chunk_t.shape[2]) > rem else chunk_t
+            u8_dev = triton_rgb_fp16_to_nv12_uint8(c_in)
+            n_f = int(u8_dev.shape[0])
+        else:
+            c = chunk_t.clone()
+            c.mul_(px_std).add_(px_mean).clamp_(0.0, 1.0).mul_(255.0).round_()
+            u8_dev = c[0].permute(1, 2, 3, 0).to(torch.uint8)
+            del c
+            n_f = int(u8_dev.shape[0])
+            if n_f > rem:
+                u8_dev = u8_dev[:rem]
+                n_f = rem
         frames_emitted += n_f
         if use_async_d2h and d2h_stream is not None:
             # Flush previous slot (from chunk i-1) while chunk i was decoding -> 100% overlapped!
@@ -2796,7 +2859,7 @@ def _decode_video_streaming_uint8(
             if use_zero_copy_slots and free_slots_q is not None and isinstance(nvenc_owner, StreamingNVENCWriter):
                 if nvenc_owner._exc is not None:
                     raise nvenc_owner._exc
-                s_idx = free_slots_q.get(timeout=30.0)
+                s_idx = free_slots_q.get(timeout=300.0)
                 if s_idx < 0:
                     if nvenc_owner._exc is not None:
                         raise nvenc_owner._exc
@@ -2804,7 +2867,7 @@ def _decode_video_streaming_uint8(
             else:
                 s_idx = next_slot_idx
                 next_slot_idx ^= 1
-            shape_need = (max(22, n_f), int(u8_dev.shape[1]), int(u8_dev.shape[2]), int(u8_dev.shape[3]))
+            shape_need = (max(22, n_f),) + tuple(int(s) for s in u8_dev.shape[1:])
             cur_slot = pin_slots[s_idx]
             if cur_slot is None or cur_slot.shape[0] < n_f or cur_slot.shape[1:] != shape_need[1:]:
                 pin_slots[s_idx] = torch.empty(shape_need, dtype=torch.uint8, pin_memory=True)
@@ -3171,10 +3234,11 @@ def _convrot_int8_vae_ffn_impl(
         cm = max(256, int(chunk_m))
         cm = (cm + 7) // 8 * 8
         dev_idx = int(x_2d.device.index or 0)
-        buf_key = (dev_idx, cm, k_mid)
+        rot_m = min(cm, 1024)
+        buf_key = (dev_idx, rot_m, k_mid)
         rot_buf = _VAE_FFN_ROT_BUF_CACHE.get(buf_key)
         if rot_buf is None or rot_buf.device != x_2d.device:
-            rot_buf = torch.empty((cm, k_mid), dtype=torch.float16, device=x_2d.device)
+            rot_buf = torch.empty((rot_m, k_mid), dtype=torch.float16, device=x_2d.device)
             _VAE_FFN_ROT_BUF_CACHE[buf_key] = rot_buf
         out_2d = torch.empty((m_total, k_in), dtype=x_2d.dtype, device=x_2d.device)
         for s in range(0, m_total, cm):
@@ -3300,10 +3364,11 @@ if hasattr(torch, "library") and hasattr(torch.library, "custom_op"):
                 cm = max(256, int(chunk_m))
                 cm = (cm + 7) // 8 * 8
                 dev_idx = int(x_2d.device.index or 0)
-                buf_key = (dev_idx, cm, k_mid)
+                rot_m = min(cm, 1024)
+                buf_key = (dev_idx, rot_m, k_mid)
                 rot_buf = _VAE_FFN_ROT_BUF_CACHE.get(buf_key)
                 if rot_buf is None or rot_buf.device != x_2d.device:
-                    rot_buf = torch.empty((cm, k_mid), dtype=torch.float16, device=x_2d.device)
+                    rot_buf = torch.empty((rot_m, k_mid), dtype=torch.float16, device=x_2d.device)
                     _VAE_FFN_ROT_BUF_CACHE[buf_key] = rot_buf
                 out_2d = torch.empty_like(x_2d)
                 for s in range(0, m_total, cm):
@@ -3382,13 +3447,20 @@ class _ConvRotInt8VAEFFN(nn.Module):
 
 
 def _install_convrot_int8_vae_ffn(
-    video_vae: nn.Module, sd: dict[str, torch.Tensor], *, chunk_m: int = 4096
+    video_vae: nn.Module,
+    sd: dict[str, torch.Tensor],
+    *,
+    chunk_m: int = 4096,
+    max_qkv_chunk_tokens: int = 25200,
 ) -> int:
-    """PROP-57A: Install pre-exported ConvRot-INT8 FFN weights into `video_vae.decoder.transformer_blocks`."""
+    """PROP-57A + PROP-69A: Install pre-exported ConvRot-INT8 FFN (and optional QKV) into `video_vae.decoder`."""
     ffn_prefixes: set[str] = set()
+    qkv_prefixes: set[str] = set()
     for k in sd.keys():
         if k.endswith(".ff.net.0.proj.__convrot_int8_scale__"):
             ffn_prefixes.add(k[: -len(".ff.net.0.proj.__convrot_int8_scale__")])
+        elif k.endswith(".attn.to_qkv.__convrot_int8_scale__"):
+            qkv_prefixes.add(k[: -len(".attn.to_qkv.__convrot_int8_scale__")])
 
     skip_keys: set[str] = set()
     for pref in ffn_prefixes:
@@ -3399,6 +3471,13 @@ def _install_convrot_int8_vae_ffn(
             ".ff.net.2.weight",
             ".ff.net.2.__convrot_int8_scale__",
             ".ff.net.2.bias",
+        ):
+            skip_keys.add(pref + suf)
+    for pref in qkv_prefixes:
+        for suf in (
+            ".attn.to_qkv.weight",
+            ".attn.to_qkv.__convrot_int8_scale__",
+            ".attn.to_qkv.bias",
         ):
             skip_keys.add(pref + suf)
 
@@ -3422,7 +3501,29 @@ def _install_convrot_int8_vae_ffn(
         )
         setattr(blk_mod, "ff", ff_mod)
         installed += 1
+
+    installed_qkv = 0
+    for pref in sorted(qkv_prefixes):
+        parts = pref.split(".")
+        blk_mod = video_vae
+        for p in parts:
+            blk_mod = getattr(blk_mod, p)
+        attn = getattr(blk_mod, "attn", None)
+        if attn is not None:
+            attn.register_buffer("qkv_w_q", sd[f"{pref}.attn.to_qkv.weight"].contiguous())
+            attn.register_buffer("qkv_w_scale", sd[f"{pref}.attn.to_qkv.__convrot_int8_scale__"].to(torch.float32).contiguous())
+            b_qkv = sd.get(f"{pref}.attn.to_qkv.bias")
+            attn.register_buffer("qkv_bias", b_qkv.to(torch.float32).contiguous() if b_qkv is not None else None)
+            attn._foundry_max_qkv_chunk_tokens = int(max_qkv_chunk_tokens)
+            # Fix 69-2: Keep 1-elem FP16 parameter stub on `to_q` (`get_parameter_dtype(self.attn.to_q)`)
+            for sub_name in ("to_q", "to_k", "to_v"):
+                if sub_name in attn._modules:
+                    del attn._modules[sub_name]
+            attn.to_q = nn.Parameter(torch.empty((1,), dtype=torch.float16, device="cpu"), requires_grad=False)
+            installed_qkv += 1
+
     video_vae._foundry_has_convrot_int8_ffn = installed > 0
+    video_vae._foundry_has_convrot_int8_qkv = installed_qkv > 0
     if installed > 0 and _HAS_CONVROT_VAE_CUSTOM_OP:
         _install_vae_qkv_rope_and_ffn_res_fusions(video_vae)
     return installed
@@ -3457,7 +3558,7 @@ class _FusedVAEAttnProcessor:
 
 
 class _FusedConvRotVAEBlock(nn.Module):
-    """PROP-68B (Fix 68-2): Zero-graph-break ViT3D VAE block fusing `norm2 + ConvRot-INT8 FFN + scale2 + res_fp32`."""
+    """PROP-68B + PROP-69A: Zero-graph-break ViT3D VAE block fusing ConvRot-INT8 QKV + SM89 D=64 Attn + ConvRot-INT8 FFN."""
 
     def __init__(self, orig_blk: nn.Module) -> None:
         super().__init__()
@@ -3467,14 +3568,44 @@ class _FusedConvRotVAEBlock(nn.Module):
         self.norm2 = orig_blk.norm2
         self.ff = orig_blk.ff
         self.scale2 = orig_blk.scale2
+        self._norm1_eps = float(getattr(orig_blk.norm1, "eps", 1e-5))
         self._norm2_eps = float(getattr(orig_blk.norm2, "eps", 1e-5))
+        self._qk_eps = float(getattr(getattr(orig_blk.attn, "norm_q", None), "eps", 1e-5))
+        self._has_convrot_qkv = hasattr(orig_blk.attn, "qkv_w_q")
+        if self._has_convrot_qkv:
+            # Ensure custom op is registered before torch.compile traces this block!
+            import minimax_h3_foundry.distill.vae_sage_sm89  # noqa: F401
 
     def forward(
         self, hidden_states: torch.Tensor, rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None
     ) -> torch.Tensor:
-        compute_dtype = self.attn.to_q.dtype
-        norm_hs = self.norm1(hidden_states.float()).to(compute_dtype)
-        hidden_states = hidden_states + self.attn(norm_hs, rotary_emb) * self.scale1
+        if self._has_convrot_qkv:
+            cos_2d: torch.Tensor | None = None
+            sin_2d: torch.Tensor | None = None
+            if rotary_emb is not None:
+                cos_r, sin_r = rotary_emb
+                cos_2d = cos_r[0, :, 0, :] if cos_r.ndim == 4 else cos_r
+                sin_2d = sin_r[0, :, 0, :] if sin_r.ndim == 4 else sin_r
+            max_tok = int(getattr(self.attn, "_foundry_max_qkv_chunk_tokens", 25200))
+            attn_out = torch.ops.minimax_h3.vae_convrot_qkv_sm89_attn(
+                hidden_states,
+                self.norm1.weight,
+                self.attn.qkv_w_q,
+                self.attn.qkv_w_scale,
+                self.attn.qkv_bias,
+                cos_2d,
+                sin_2d,
+                int(self.attn.heads),
+                int(self.attn.dim_head),
+                self._norm1_eps,
+                self._qk_eps,
+                max_tok,
+            )
+            hidden_states = hidden_states + self.attn.to_out[0](attn_out) * self.scale1
+        else:
+            compute_dtype = self.attn.to_q.dtype
+            norm_hs = self.norm1(hidden_states.float()).to(compute_dtype)
+            hidden_states = hidden_states + self.attn(norm_hs, rotary_emb) * self.scale1
         return torch.ops.minimax_h3.convrot_int8_vae_ffn_res(
             hidden_states,
             self.norm2.weight,
@@ -3841,10 +3972,14 @@ class BlockSwapManager:
         self._ring_slots: list[torch.Tensor] = []
         self._gpu_ring_slots: list[torch.Tensor] = []
         self._slot_h2d_done: list[Any] = []
+        self._slot_compute_done: list[Any] = []
         self._prefetch_executor: Any = None
+        self._io_stage_executor: Any = None
         self._io_executor: Any = None
         self._io_slices: int = 8
         self._prefetch_future: Any = None
+        self._io_stage_future: Any = None
+        self._io_prefetched_idx: int | None = None
         self._block_items: dict[int, list[tuple[Any, bool, str, torch.Tensor]]] = {}
 
     @staticmethod
@@ -3877,8 +4012,8 @@ class BlockSwapManager:
                 raise EOFError(f"Short preadv at offset {file_off + got}: expected {nbytes}, got {got}")
             got += n
 
-    def _stage_block_via_disk_ring_slot(self, idx: int, slot: int) -> None:
-        """PROP-26B + PROP-55A: 8-slice parallel `preadv` -> `pinned_slot[slot]` -> single contiguous DMA `gpu_ring_slot[slot]`!"""
+    def _pread_block_to_cpu_slot(self, idx: int, slot: int) -> None:
+        """PROP-72A (Fix 72-1 Stage A): 8-slice parallel `preadv` into idle `cpu_slot[slot]` (0 MiB extra RAM!)."""
         import os
 
         ev = self._slot_h2d_done[slot]
@@ -3890,8 +4025,14 @@ class BlockSwapManager:
         rec = self._disk_block_records[idx]
         file_off = int(rec["file_off"])
         nbytes = int(rec["nbytes"])
-        ring_u8 = self._ring_slots[slot]
-        self._preadv_exact(self._disk_fd, self._ring_slot_mvs[slot], file_off, nbytes, io_executor=self._io_executor, n_slices=self._io_slices)
+        self._preadv_exact(
+            self._disk_fd,
+            self._ring_slot_mvs[slot],
+            file_off,
+            nbytes,
+            io_executor=self._io_executor,
+            n_slices=self._io_slices,
+        )
 
         if self._evict_page_cache and hasattr(os, "posix_fadvise"):
             try:
@@ -3902,8 +4043,17 @@ class BlockSwapManager:
             except Exception:
                 pass
 
+    def _h2d_cpu_slot_to_gpu_slot(self, idx: int, slot: int) -> None:
+        """PROP-72A (Fix 72-1 Stage B): Non-blocking GPU-waited DMA `cpu_slot[slot] -> gpu_slot[slot]` (0 CPU stall!)."""
+        rec = self._disk_block_records[idx]
+        nbytes = int(rec["nbytes"])
+        ring_u8 = self._ring_slots[slot]
         targets = self._disk_block_targets[idx]
         with torch.cuda.device(self.execution_device):
+            comp_ev = self._slot_compute_done[slot] if len(self._slot_compute_done) > slot else None
+            if comp_ev is not None:
+                self._copy_stream.wait_event(comp_ev)
+                self._slot_compute_done[slot] = None
             with torch.cuda.stream(self._copy_stream):
                 gpu_u8 = self._gpu_ring_slots[slot] if len(self._gpu_ring_slots) > slot else None
                 if gpu_u8 is not None:
@@ -3927,6 +4077,17 @@ class BlockSwapManager:
                 done_ev = torch.cuda.Event()
                 done_ev.record(self._copy_stream)
                 self._slot_h2d_done[slot] = done_ev
+
+    def _stage_block_via_disk_ring_slot(self, idx: int, slot: int) -> None:
+        """PROP-26B + PROP-55A + PROP-72A: Stage A (`preadv8`) -> Stage B (GPU-waited H2D)."""
+        self._pread_block_to_cpu_slot(idx, slot)
+        self._h2d_cpu_slot_to_gpu_slot(idx, slot)
+
+    def _wait_io_stage_future(self) -> None:
+        fut = self._io_stage_future
+        if fut is not None:
+            self._io_stage_future = None
+            fut.result()
 
     @staticmethod
     def _stage_block_to_device(blk: nn.Module, dev: torch.device) -> None:
@@ -4144,9 +4305,13 @@ class BlockSwapManager:
                         torch.empty((aligned_cap,), dtype=torch.uint8, device=self.execution_device),
                     ]
                 self._io_executor = ThreadPoolExecutor(max_workers=self._io_slices, thread_name_prefix="h3_io")
+                self._io_stage_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3_io_stg")
             self._slot_h2d_done = [None, None]
+            self._slot_compute_done = [None, None]
             self._prefetch_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3_swap")
             self._prefetch_future = None
+            self._io_stage_future = None
+            self._io_prefetched_idx = None
 
         stage_fn = self._stage_block_via_disk_ring_slot if use_disk_ring else self._stage_block_via_ring_slot
 
@@ -4157,26 +4322,46 @@ class BlockSwapManager:
                 if not use_cuda:
                     return
                 with torch.cuda.device(self.execution_device):
-                    if self._prev_done_event is not None:
-                        self._prev_done_event.synchronize()
-                        self._prev_done_event = None
                     cur_stream = torch.cuda.current_stream(self.execution_device)
-                    if self._ring_enabled:
+                    slot = b_idx % 2
+                    if self._disk_ring_enabled and self._copy_stream is not None:
+                        # PROP-72A (Fix 72-1): Zero-CPU-stall 3-stage pipelined 2-slot ring!
+                        # 1. Ensure current block b_idx is ready in gpu_slot[slot]
                         if self._prefetched_idx == b_idx:
-                            self._wait_prefetch_future()
-                            if self._copy_stream is not None:
-                                cur_stream.wait_stream(self._copy_stream)
-                            self._prefetched_idx = None
-                        else:
-                            self._wait_prefetch_future()
-                            stage_fn(b_idx, b_idx % 2)
-                            if self._copy_stream is not None:
-                                cur_stream.wait_stream(self._copy_stream)
-                    else:
-                        if self._copy_stream is not None and self._prefetched_idx == b_idx:
                             cur_stream.wait_stream(self._copy_stream)
                             self._prefetched_idx = None
-                        self._stage_block_to_device(module, self.execution_device)
+                        elif self._io_prefetched_idx == b_idx:
+                            self._wait_io_stage_future()
+                            self._io_prefetched_idx = None
+                            self._h2d_cpu_slot_to_gpu_slot(b_idx, slot)
+                            cur_stream.wait_stream(self._copy_stream)
+                        else:
+                            self._wait_io_stage_future()
+                            self._io_prefetched_idx = None
+                            self._pread_block_to_cpu_slot(b_idx, slot)
+                            self._h2d_cpu_slot_to_gpu_slot(b_idx, slot)
+                            cur_stream.wait_stream(self._copy_stream)
+                    else:
+                        if self._prev_done_event is not None:
+                            self._prev_done_event.synchronize()
+                            self._prev_done_event = None
+                        if self._ring_enabled:
+                            if self._prefetched_idx == b_idx:
+                                self._wait_prefetch_future()
+                                if self._copy_stream is not None:
+                                    cur_stream.wait_stream(self._copy_stream)
+                                self._prefetched_idx = None
+                            else:
+                                self._wait_prefetch_future()
+                                stage_fn(b_idx, slot)
+                                if self._copy_stream is not None:
+                                    cur_stream.wait_stream(self._copy_stream)
+                        else:
+                            if self._copy_stream is not None and self._prefetched_idx == b_idx:
+                                cur_stream.wait_stream(self._copy_stream)
+                                self._prefetched_idx = None
+                            self._stage_block_to_device(module, self.execution_device)
+
                     # Fix 33-3: Invalidate W4P2 2-slot owner cache on swap-in before block forward
                     try:
                         from minimax_h3_foundry.quant.triton_w4p2 import invalidate_w4p2_int8_scratch
@@ -4194,7 +4379,25 @@ class BlockSwapManager:
 
                     nxt = b_idx + 1
                     if self._copy_stream is not None and nxt < len(blocks) and nxt >= self.num_resident_blocks:
-                        if self._ring_enabled and self._prefetch_executor is not None:
+                        if self._disk_ring_enabled and self._io_stage_executor is not None:
+                            # Stage B for nxt: ensure preadv(nxt) finished, then queue GPU-waited H2D(nxt)
+                            if self._io_prefetched_idx == nxt:
+                                self._wait_io_stage_future()
+                                self._io_prefetched_idx = None
+                            else:
+                                self._wait_io_stage_future()
+                                self._io_prefetched_idx = None
+                                self._pread_block_to_cpu_slot(nxt, nxt % 2)
+                            self._h2d_cpu_slot_to_gpu_slot(nxt, nxt % 2)
+                            self._prefetched_idx = nxt
+                            # Stage A for nxt+1 (= b_idx+2): preadv into idle cpu_slot[slot] concurrently with H2D(nxt) & compute(b_idx)!
+                            nxt2 = b_idx + 2
+                            if nxt2 < len(blocks) and nxt2 >= self.num_resident_blocks:
+                                self._io_stage_future = self._io_stage_executor.submit(
+                                    self._pread_block_to_cpu_slot, nxt2, slot
+                                )
+                                self._io_prefetched_idx = nxt2
+                        elif self._ring_enabled and self._prefetch_executor is not None:
                             self._prefetch_future = self._prefetch_executor.submit(stage_fn, nxt, nxt % 2)
                             self._prefetched_idx = nxt
                         else:
@@ -4208,7 +4411,10 @@ class BlockSwapManager:
                         cur_stream = torch.cuda.current_stream(self.execution_device)
                         ev = torch.cuda.Event()
                         ev.record(cur_stream)
-                        self._prev_done_event = ev
+                        if self._disk_ring_enabled and len(self._slot_compute_done) == 2:
+                            self._slot_compute_done[b_idx % 2] = ev
+                        else:
+                            self._prev_done_event = ev
                     self._restore_cpu_shadow(b_idx, module)
 
             self._handles.append(blk.register_forward_pre_hook(_pre_hook))
@@ -4220,12 +4426,21 @@ class BlockSwapManager:
     def reset_state(self) -> None:
         """Synchronize in-flight streams/events and restore CPU shadows between prompts when `unload_after=False`."""
         self._wait_prefetch_future()
+        self._wait_io_stage_future()
+        self._io_prefetched_idx = None
         if self._prev_done_event is not None and torch.cuda.is_available():
             try:
                 self._prev_done_event.synchronize()
             except Exception:
                 pass
             self._prev_done_event = None
+        for i, ev in enumerate(self._slot_compute_done):
+            if ev is not None and torch.cuda.is_available():
+                try:
+                    ev.synchronize()
+                except Exception:
+                    pass
+                self._slot_compute_done[i] = None
         for i, ev in enumerate(self._slot_h2d_done):
             if ev is not None and torch.cuda.is_available():
                 try:
@@ -4246,6 +4461,14 @@ class BlockSwapManager:
 
     def detach(self) -> None:
         self._wait_prefetch_future()
+        self._wait_io_stage_future()
+        self._io_prefetched_idx = None
+        if self._io_stage_executor is not None:
+            try:
+                self._io_stage_executor.shutdown(wait=True)
+            except Exception:
+                pass
+            self._io_stage_executor = None
         if self._prefetch_executor is not None:
             try:
                 self._prefetch_executor.shutdown(wait=True)
@@ -4279,6 +4502,7 @@ class BlockSwapManager:
         self._ring_slots.clear()
         self._gpu_ring_slots.clear()
         self._slot_h2d_done.clear()
+        self._slot_compute_done.clear()
         if self._disk_fd is not None:
             import os
 
@@ -5100,8 +5324,14 @@ class LifecyclePipeline:
                 video_vae = AutoencoderKLMiniMaxH3.from_config(vae_cfg_dict)
             sd = load_file(str(dec_ckpt), device="cpu")
             if any(k.endswith(".__convrot_int8_scale__") for k in sd.keys()):
-                # PROP-62C (Fix 62-3): chunk_m=4096 on ALL tiers including 6 GB (~4.68 GiB <= 5.386 GiB!)
-                _install_convrot_int8_vae_ffn(video_vae, sd, chunk_m=4096)
+                # PROP-69A/B (Fix 69-2/69-3): chunk_m=12584 on >=15 GiB tiers (tile_bsz >= 8 -> 2 GEMMs/blk instead of 7!),
+                # and strict chunk_m=4096 + max_qkv_chunk_tokens=12584 on 6/8/12 GB tiers!
+                is_high_vram = int(getattr(self.config, "vae_tile_batch_size", 4)) >= 8
+                ffn_cm = 12584 if is_high_vram else 4096
+                qkv_max_tok = 25200 if is_high_vram else 12584
+                _install_convrot_int8_vae_ffn(
+                    video_vae, sd, chunk_m=ffn_cm, max_qkv_chunk_tokens=qkv_max_tok
+                )
             elif any(k.endswith(".__fp8_scale__") for k in sd.keys()):
                 _install_fp8_video_vae_decoder_weights(video_vae, sd)
             else:

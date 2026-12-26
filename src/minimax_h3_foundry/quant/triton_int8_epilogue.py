@@ -269,6 +269,147 @@ if HAS_TRITON:
         tl.store(OutS_ptr + rows, scale, mask=mask_m)
 
     @triton.jit
+    def _int32_lora_inline_swiglu_b4_colsplit_kernel(
+        Acc_ptr,
+        XS_ptr,
+        WS_ptr,
+        Bias_ptr,
+        Mid_ptr,
+        LB_ptr,
+        alpha,
+        Rot_ptr,
+        SPart_ptr,
+        stride_am,
+        stride_mm,
+        stride_lbn,
+        stride_rm,
+        stride_sp_m,
+        M_orig,
+        K_mid,
+        R_LORA: tl.constexpr,
+        N_COL_SPLITS: tl.constexpr,
+        BLOCKS_PER_SPLIT: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        HAS_LORA: tl.constexpr,
+    ):
+        """PROP-75B (Fix 75-2): 2D grid `(cdiv(sub_m,16), 8) = 256` CTAs for L2-hot `sub_m=512` `fp32` `rot_buf` (-205 MiB VRAM!)."""
+        pid_m = tl.program_id(0)
+        pid_c = tl.program_id(1)
+        rows = pid_m * 16 + tl.arange(0, 16)
+        mask_m = rows < M_orig
+        offs_k = tl.arange(0, 256)
+        xs = tl.load(XS_ptr + rows, mask=mask_m, other=0.0).to(tl.float32)[:, None]
+
+        row_max = tl.zeros([16], dtype=tl.float32)
+        base_k = pid_c * BLOCKS_PER_SPLIT * 256
+        for b_i in range(0, BLOCKS_PER_SPLIT):
+            off_k = base_k + b_i * 256
+            cols_h = off_k + offs_k
+            cols_g = K_mid + cols_h
+            ah = tl.load(Acc_ptr + rows[:, None] * stride_am + cols_h[None, :], mask=mask_m[:, None], other=0).to(tl.float32)
+            ag = tl.load(Acc_ptr + rows[:, None] * stride_am + cols_g[None, :], mask=mask_m[:, None], other=0).to(tl.float32)
+            wsh = tl.load(WS_ptr + cols_h).to(tl.float32)[None, :]
+            wsg = tl.load(WS_ptr + cols_g).to(tl.float32)[None, :]
+            h = ah * xs * wsh
+            g = ag * xs * wsg
+            if HAS_BIAS:
+                h = h + tl.load(Bias_ptr + cols_h).to(tl.float32)[None, :]
+                g = g + tl.load(Bias_ptr + cols_g).to(tl.float32)[None, :]
+            if HAS_LORA:
+                for off_r in range(0, R_LORA, 32):
+                    offs_r = off_r + tl.arange(0, 32)
+                    mid_sub = (
+                        tl.load(Mid_ptr + rows[:, None] * stride_mm + offs_r[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
+                        * alpha
+                    ).to(tl.bfloat16)
+                    lb_h = tl.load(LB_ptr + offs_r[:, None] * stride_lbn + cols_h[None, :]).to(tl.bfloat16)
+                    h = tl.dot(mid_sub, lb_h, acc=h)
+                    lb_g = tl.load(LB_ptr + offs_r[:, None] * stride_lbn + cols_g[None, :]).to(tl.bfloat16)
+                    g = tl.dot(mid_sub, lb_g, acc=g)
+            v = h * (g * tl.sigmoid(g))
+            for _ in tl.static_range(4):
+                e, o = tl.split(tl.reshape(v, (16, 128, 2)))
+                a0, a2 = tl.split(tl.reshape(e, (16, 64, 2)))
+                a1, a3 = tl.split(tl.reshape(o, (16, 64, 2)))
+                s = 0.5 * (a0 + a1 + a2 + a3)
+                ye = tl.reshape(tl.join(s - a3, s - a1), (16, 128))
+                yo = tl.reshape(tl.join(s - a2, s - a0), (16, 128))
+                v = tl.reshape(tl.trans(tl.reshape(tl.join(ye, yo), (16, 64, 4)), (0, 2, 1)), (16, 256))
+            row_max = tl.maximum(row_max, tl.max(tl.abs(v), axis=1))
+            tl.store(Rot_ptr + rows[:, None] * stride_rm + cols_h[None, :], v.to(Rot_ptr.dtype.element_ty), mask=mask_m[:, None])
+
+        tl.store(SPart_ptr + rows * stride_sp_m + pid_c, row_max, mask=mask_m)
+
+    @triton.jit
+    def _quant_rot_reduce_scale_kernel(
+        Rot_ptr,
+        SPart_ptr,
+        OutS_ptr,
+        Q_ptr,
+        stride_rm,
+        stride_sp_m,
+        stride_qm,
+        M_orig,
+        K_mid,
+        N_COL_SPLITS: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """PROP-75B (Fix 75-2 Stage 2): Reduce `N_COL_SPLITS` partial maxes in registers + L2-hot FP32->INT8 quant."""
+        row = tl.program_id(0)
+        pid_k = tl.program_id(1)
+        cols = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+        mask = cols < K_mid
+        if row >= M_orig:
+            if pid_k == 0:
+                tl.store(OutS_ptr + row, 1.0)
+            tl.store(Q_ptr + row * stride_qm + cols, tl.zeros([BLOCK_K], dtype=tl.int8), mask=mask)
+            return
+        sp_offs = tl.arange(0, N_COL_SPLITS)
+        row_max = tl.max(tl.load(SPart_ptr + row * stride_sp_m + sp_offs).to(tl.float32), axis=0)
+        scale = tl.maximum(row_max, 1e-6) / 127.0
+        if pid_k == 0:
+            tl.store(OutS_ptr + row, scale)
+        inv_scale = 1.0 / scale
+        y = tl.load(Rot_ptr + row * stride_rm + cols, mask=mask, other=0.0).to(tl.float32)
+        q = tl.extra.cuda.libdevice.rint(y * inv_scale)
+        q = tl.minimum(tl.maximum(q, -127.0), 127.0).to(tl.int8)
+        tl.store(Q_ptr + row * stride_qm + cols, q, mask=mask)
+
+    @triton.jit
+    def _hnd_b4_bf16_amax_kernel(
+        X_hnd_ptr,
+        Rot_ptr,
+        S_ptr,
+        stride_xh,
+        stride_xs,
+        stride_rm,
+        S_offset,
+        M_orig,
+        H_PAIRS: tl.constexpr,
+    ):
+        """PROP-75A (Fix 75-1): Read 2 adjacent heads directly from HND `[1, H, S, 128]`, apply `B4^{⊗4}`, store L2 BF16 + scale."""
+        row = tl.program_id(0)
+        if row >= M_orig:
+            tl.store(S_ptr + row, 1.0)
+            return
+        offs_d = tl.arange(0, 128)
+        offs_256 = tl.arange(0, 256)
+        s_row = S_offset + row
+        x_s_base = X_hnd_ptr + s_row * stride_xs
+        r_row = Rot_ptr + row * stride_rm
+        row_max = 0.0
+        for p in range(0, H_PAIRS):
+            h0 = 2 * p
+            h1 = h0 + 1
+            v0 = tl.load(x_s_base + h0 * stride_xh + offs_d).to(tl.float32)
+            v1 = tl.load(x_s_base + h1 * stride_xh + offs_d).to(tl.float32)
+            x256 = tl.reshape(tl.trans(tl.join(v0, v1)), (256,))
+            y = _b4_256_butterfly(x256)
+            row_max = tl.maximum(row_max, tl.max(tl.abs(y), axis=0))
+            tl.store(r_row + p * 256 + offs_256, y.to(Rot_ptr.dtype.element_ty))
+        tl.store(S_ptr + row, tl.maximum(row_max, 1e-6) / 127.0)
+
+    @triton.jit
     def _int32_lora_add_swiglu_b4_fp16_amax_kernel(
         Acc_ptr,
         XS_ptr,
@@ -1996,8 +2137,9 @@ def triton_int32_lora_swiglu_b4_quant_int8(
     m_orig: int | None = None,
     rot_buf: torch.Tensor | None = None,
     lora_buf: torch.Tensor | None = None,
+    pretransposed_lb_t: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """PROP-61A (Fix 61-1): Fused Int32 + LoRA -> SwiGLU -> B4^{⊗4} -> INT8 quant for DiT FFN."""
+    """PROP-61A + PROP-75B (Fix 75-2/75-3): 2D col-split L2-hot `sub_m=512` `fp32` `rot_buf` (-205 MiB VRAM!) + hoisted `lb_t`."""
     m_pad, n_full = int(acc_i32.shape[0]), int(acc_i32.shape[1])
     if n_full % 512 != 0:
         raise ValueError(f"triton_int32_lora_swiglu_b4_quant_int8 requires N % 512 == 0, got {n_full}")
@@ -2007,11 +2149,26 @@ def triton_int32_lora_swiglu_b4_quant_int8(
     ws = w_scale.reshape(-1).contiguous()
     has_bias = bias is not None
     b_ptr = bias.reshape(-1).contiguous() if has_bias else ws
-    has_lora = (lora_mid is not None) and (lora_b is not None) and (lora_mid.numel() > 0) and (lora_b.numel() > 0)
+    has_lora = (
+        (lora_mid is not None)
+        and ((lora_b is not None and lora_b.numel() > 0) or (pretransposed_lb_t is not None and pretransposed_lb_t.numel() > 0))
+        and (lora_mid.numel() > 0)
+    )
+
+    use_inline_tc = (
+        has_lora
+        and lora_mid is not None
+        and int(lora_mid.shape[1]) >= 32
+        and (int(lora_mid.shape[1]) % 32 == 0)
+    )
+    # PROP-75B (Fix 75-2): When K_mid is divisible by 256*8=2048 (e.g. 14336 = 56*256), use 2D grid (cdiv(512,16), 8) = 256 CTAs!
+    # Saturates all 128 RTX 4090 SMs while keeping rot_buf at 512x14336 fp32 = 29.4 MiB (100% L2-hot, -205 MiB VRAM!).
+    n_col_splits = 8
+    use_colsplit = use_inline_tc and (k_mid % (256 * n_col_splits) == 0)
+    blocks_per_split = k_mid // (256 * n_col_splits) if use_colsplit else 0
 
     rot_dt = _get_rot_buf_dtype(is_dit=True)
-    # Full 4096-row tiling saturates all 128 RTX 4090 SMs (256 CTAs = 2 CTAs/SM -> 13.49 ms/blk vs 26.75 ms at 1024)!
-    cm_rot = 4096
+    cm_rot = 512 if use_colsplit else 4096
     cm_eff = min(cm_rot, m_pad)
     if (
         rot_buf is None
@@ -2027,29 +2184,25 @@ def triton_int32_lora_swiglu_b4_quant_int8(
     q_out = torch.empty((m_pad, k_mid), dtype=torch.int8, device=acc_i32.device)
     s_out = torch.empty((m_pad,), dtype=torch.float32, device=acc_i32.device)
 
-    use_inline_tc = (
-        has_lora
-        and lora_mid is not None
-        and lora_b is not None
-        and int(lora_mid.shape[1]) >= 32
-        and (int(lora_mid.shape[1]) % 32 == 0)
-    )
     mid_c: torch.Tensor | None = None
     lb_t: torch.Tensor | None = None
     r_rank = 0
     lora_out_full: torch.Tensor | None = None
+    dev_idx = int(acc_i32.device.index or 0)
     if use_inline_tc:
-        assert lora_mid is not None and lora_b is not None
+        assert lora_mid is not None
         mid_c = lora_mid.to(torch.bfloat16).contiguous()
         r_rank = int(mid_c.shape[1])
-        # Fix 66-3: Transpose LB into ONE reusable 7.0 MiB scratch [R, 2*K_mid] (0 MiB permanent GPU bloat!)
-        dev_idx = int(acc_i32.device.index or 0)
-        lbt_key = ("lb_t_ffn", dev_idx, r_rank, n_full)
-        lb_t = _B4_ROT_BUF_CACHE.get(lbt_key)
-        if lb_t is None or lb_t.device != acc_i32.device:
-            lb_t = torch.empty((r_rank, n_full), dtype=torch.bfloat16, device=acc_i32.device)
-            _B4_ROT_BUF_CACHE[lbt_key] = lb_t
-        lb_t.copy_(lora_b.t())
+        if pretransposed_lb_t is not None:
+            lb_t = pretransposed_lb_t
+        else:
+            assert lora_b is not None
+            lbt_key = ("lb_t_ffn", dev_idx, r_rank, n_full)
+            lb_t = _B4_ROT_BUF_CACHE.get(lbt_key)
+            if lb_t is None or lb_t.device != acc_i32.device:
+                lb_t = torch.empty((r_rank, n_full), dtype=torch.bfloat16, device=acc_i32.device)
+                _B4_ROT_BUF_CACHE[lbt_key] = lb_t
+            lb_t.copy_(lora_b.t())
     elif has_lora:
         assert lora_mid is not None and lora_b is not None
         mid_tmp = lora_mid.to(torch.bfloat16)
@@ -2061,6 +2214,14 @@ def triton_int32_lora_swiglu_b4_quant_int8(
             lora_out_full = torch.mm(mid_tmp, lb_c.t())
         if abs(float(lora_scale) - 1.0) > 1e-6:
             lora_out_full.mul_(float(lora_scale))
+
+    spart_buf: torch.Tensor | None = None
+    if use_colsplit:
+        sp_key = ("ffn_spart", dev_idx, cm_eff, n_col_splits)
+        spart_buf = _B4_ROT_BUF_CACHE.get(sp_key)
+        if spart_buf is None or spart_buf.device != acc_i32.device:
+            spart_buf = torch.empty((cm_eff, n_col_splits), dtype=torch.float32, device=acc_i32.device)
+            _B4_ROT_BUF_CACHE[sp_key] = spart_buf
 
     block_k = 1024
     grid_k = triton.cdiv(k_mid, block_k)
@@ -2076,6 +2237,50 @@ def triton_int32_lora_swiglu_b4_quant_int8(
         if m_sub_val == 0:
             s_sub.fill_(1.0)
             q_sub.zero_()
+            continue
+        if use_colsplit:
+            assert mid_c is not None and lb_t is not None and spart_buf is not None
+            mid_sub = mid_c[s0 : s0 + m_sub_val]
+            sp_sub = spart_buf[:m_sub_pad]
+            _int32_lora_inline_swiglu_b4_colsplit_kernel[(triton.cdiv(m_sub_val, 16), n_col_splits)](
+                acc_sub,
+                xs_sub,
+                ws,
+                b_ptr,
+                mid_sub,
+                lb_t,
+                float(lora_scale),
+                rb,
+                sp_sub,
+                acc_sub.stride(0),
+                mid_sub.stride(0),
+                lb_t.stride(0),
+                rb.stride(0),
+                sp_sub.stride(0),
+                m_sub_val,
+                k_mid,
+                R_LORA=r_rank,
+                N_COL_SPLITS=n_col_splits,
+                BLOCKS_PER_SPLIT=blocks_per_split,
+                HAS_BIAS=has_bias,
+                HAS_LORA=True,
+                num_warps=4,
+                num_stages=2,
+            )
+            _quant_rot_reduce_scale_kernel[(m_sub_pad, grid_k)](
+                rb,
+                sp_sub,
+                s_sub,
+                q_sub,
+                rb.stride(0),
+                sp_sub.stride(0),
+                q_sub.stride(0),
+                m_sub_val,
+                k_mid,
+                N_COL_SPLITS=n_col_splits,
+                BLOCK_K=block_k,
+                num_warps=4,
+            )
             continue
         if use_inline_tc:
             assert mid_c is not None and lb_t is not None
@@ -2408,8 +2613,9 @@ def triton_int32_qkv_inline_lora_qknorm_rope_hnd(
     rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
     eps: float = 1e-5,
     out_tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    pretransposed_lbt: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """PROP-66A (Fix 66-2): Fused Int32 + inline Block-Diag-3 LoRA (<=24 KB SRAM) + QKNorm + 3D-RoPE -> direct HND."""
+    """PROP-66A + PROP-75B (Fix 75-3): Fused Int32 + inline Block-Diag-3 LoRA + QKNorm + 3D-RoPE -> direct HND."""
     q_out, k_out, v_out = out_tensors
     q_h, k_h, v_h = q_out[0], k_out[0], v_out[0]
     xs = x_scale.reshape(-1).contiguous()
@@ -2421,13 +2627,16 @@ def triton_int32_qkv_inline_lora_qknorm_rope_hnd(
     h_c = h_all.to(torch.bfloat16).contiguous()
     r_rank = int(lora_b_3.shape[2])
     out_each = int(lora_b_3.shape[1])
-    dev_idx = int(acc_i32.device.index or 0)
-    lbt_key = ("lb_t_qkv", dev_idx, r_rank, out_each)
-    lbt = _B4_ROT_BUF_CACHE.get(lbt_key)
-    if lbt is None or lbt.device != acc_i32.device:
-        lbt = torch.empty((3, r_rank, out_each), dtype=torch.bfloat16, device=acc_i32.device)
-        _B4_ROT_BUF_CACHE[lbt_key] = lbt
-    lbt.copy_(lora_b_3.transpose(1, 2))
+    if pretransposed_lbt is not None:
+        lbt = pretransposed_lbt
+    else:
+        dev_idx = int(acc_i32.device.index or 0)
+        lbt_key = ("lb_t_qkv", dev_idx, r_rank, out_each)
+        lbt = _B4_ROT_BUF_CACHE.get(lbt_key)
+        if lbt is None or lbt.device != acc_i32.device:
+            lbt = torch.empty((3, r_rank, out_each), dtype=torch.bfloat16, device=acc_i32.device)
+            _B4_ROT_BUF_CACHE[lbt_key] = lbt
+        lbt.copy_(lora_b_3.transpose(1, 2))
 
     has_rope = rotary_emb is not None
     if has_rope:
@@ -2659,4 +2868,83 @@ def triton_int32_scale_res_add_fp32(
         num_warps=4,
     )
     return out_2d
+
+
+def triton_hnd_b4_quant_int8(
+    x_hnd: torch.Tensor,
+    s_start: int,
+    s_end: int,
+    *,
+    lora_a_rot: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """PROP-75A (Fix 75-1): Direct HND `[1, H, S, 128]` -> `B4^{⊗4}` -> INT8 + optional L2-hot rotated LoRA-A!
+
+    Eliminates `.permute(0, 2, 1, 3).reshape()` (`542 MiB` NHD materialization per block) by reading `2` adjacent
+    heads (`256` cols) directly into `_b4_256_butterfly`, staging into a `14 MiB` L2-hot `sub_m = 1024` BF16 buffer,
+    quantizing to `q_out`/`s_out`, and optionally computing `h_lora = rot_bf16 @ lora_a_rot^T` straight out of L2!
+    """
+    assert x_hnd.ndim == 4 and int(x_hnd.shape[0]) == 1
+    h_cnt, head_dim = int(x_hnd.shape[1]), int(x_hnd.shape[3])
+    assert head_dim == 128 and (h_cnt % 2 == 0)
+    h_pairs = h_cnt // 2
+    k_in = h_cnt * head_dim
+    m_orig = int(s_end) - int(s_start)
+    m_pad = m_orig + ((-m_orig) % 8)
+    if m_pad <= 16:
+        m_pad = 24
+    dev = x_hnd.device
+    dev_idx = int(dev.index or 0)
+    compute_dt = x_hnd.dtype if x_hnd.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+
+    sub_m = min(1024, m_pad)
+    buf_key = ("hnd_to_out_rot", dev_idx, sub_m, k_in, compute_dt)
+    rot_buf = _B4_ROT_BUF_CACHE.get(buf_key)
+    if rot_buf is None or rot_buf.device != dev or rot_buf.shape[0] < sub_m:
+        rot_buf = torch.empty((sub_m, k_in), dtype=compute_dt, device=dev)
+        _B4_ROT_BUF_CACHE[buf_key] = rot_buf
+
+    q_out = torch.empty((m_pad, k_in), dtype=torch.int8, device=dev)
+    s_out = torch.empty((m_pad,), dtype=torch.float32, device=dev)
+    h_out: torch.Tensor | None = None
+    if lora_a_rot is not None:
+        h_out = torch.empty((m_orig, int(lora_a_rot.shape[0])), dtype=compute_dt, device=dev)
+
+    x_3d = x_hnd[0]  # [H, S, 128]
+    stride_xh = int(x_3d.stride(0))
+    stride_xs = int(x_3d.stride(1))
+    block_k = 1024
+    grid_k = triton.cdiv(k_in, block_k)
+
+    for s0 in range(0, m_pad, sub_m):
+        e0 = min(s0 + sub_m, m_pad)
+        m_sub_pad = e0 - s0
+        m_sub_val = max(0, min(m_orig - s0, m_sub_pad))
+        rb = rot_buf[:m_sub_pad]
+        _hnd_b4_bf16_amax_kernel[(m_sub_pad,)](
+            x_3d,
+            rb,
+            s_out[s0:e0],
+            stride_xh,
+            stride_xs,
+            rb.stride(0),
+            int(s_start) + s0,
+            m_sub_val,
+            H_PAIRS=h_pairs,
+            num_warps=4,
+        )
+        _quant_fp16_with_scale_kernel[(m_sub_pad, grid_k)](
+            rb,
+            s_out[s0:e0],
+            q_out[s0:e0],
+            rb.stride(0),
+            q_out.stride(0),
+            m_sub_val,
+            k_in,
+            BLOCK_K=block_k,
+            num_warps=4,
+        )
+        if lora_a_rot is not None and h_out is not None and m_sub_val > 0:
+            torch.mm(rb[:m_sub_val], lora_a_rot.t(), out=h_out[s0 : s0 + m_sub_val])
+    return q_out, s_out, h_out
+
 

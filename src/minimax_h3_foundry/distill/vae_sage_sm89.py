@@ -535,12 +535,15 @@ def vae_convrot_qkv_sm89_attn_impl(
     norm1_eps: float,
     qk_eps: float,
     max_chunk_tokens: int = 25200,
+    qx_prequant: torch.Tensor | None = None,
+    xs_prequant: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """PROP-69A end-to-end: `norm1 + ConvRot-INT8 to_qkv + QKNorm/3D-RoPE + SM89 D=64 Dense Attn -> NHD [B, S, H*64]`.
+    """PROP-69A + PROP-73B/C: `norm1 + ConvRot-INT8 to_qkv + QKNorm/3D-RoPE + SM89 D=64 v2 Attn -> NHD [B, S, H*64]`.
 
-    Automatically chunks along batch dim `B` if `B * S > max_chunk_tokens` (`Fix 69-2` VRAM guard!).
+    Supports zero-copy pre-quantized `(qx_prequant, xs_prequant)` from block `i-1` (`Fix 73-2`) and
+    L2-hot `b_step` chunking (`Fix 73-3`).
     """
-    from minimax_h3_foundry.quant.triton_int8_epilogue import triton_fused_rmsnorm_b4_quant_int8
+    from minimax_h3_foundry.quant.vae_epilogue_sm89 import sm89_vae_rmsnorm_b4_int8
 
     bsz, seq_len, d_in = int(hidden_states.shape[0]), int(hidden_states.shape[1]), int(hidden_states.shape[2])
     assert head_dim == 64
@@ -575,16 +578,35 @@ def vae_convrot_qkv_sm89_attn_impl(
     has_bias = qkv_bias is not None
     bias_ptr = qkv_bias if qkv_bias is not None else qkv_w_scale
 
-    b_step = max(1, int(max_chunk_tokens) // max(1, seq_len))
+    env_bstep = os.environ.get("MINIMAX_H3_VAE_BSTEP", "")
+    if env_bstep.isdigit() and int(env_bstep) > 0:
+        b_step = min(bsz, int(env_bstep))
+    else:
+        b_step = max(1, int(max_chunk_tokens) // max(1, seq_len))
     out_nhd = torch.empty((bsz, seq_len, num_heads * head_dim), dtype=out_dtype, device=dev)
 
+    has_preq = (qx_prequant is not None) and (xs_prequant is not None) and (qx_prequant.numel() > 0)
     for b0 in range(0, bsz, b_step):
         b1 = min(b0 + b_step, bsz)
         bc = b1 - b0
-        x_2d = hidden_states[b0:b1].reshape(bc * seq_len, d_in)
-        qx, xs = triton_fused_rmsnorm_b4_quant_int8(x_2d, norm1_w, norm1_eps)
+        m_cur = bc * seq_len
+        if has_preq:
+            assert qx_prequant is not None and xs_prequant is not None
+            r0 = b0 * seq_len
+            m_pad = m_cur + ((-m_cur) % 8)
+            if m_pad <= 16:
+                m_pad = 24
+            if r0 + m_pad <= int(qx_prequant.shape[0]):
+                qx = qx_prequant[r0 : r0 + m_pad]
+            else:
+                qx = torch.nn.functional.pad(qx_prequant[r0 : r0 + m_cur], (0, 0, 0, m_pad - m_cur))
+            xs = xs_prequant[r0 : r0 + m_cur]
+        else:
+            x_2d = hidden_states[b0:b1].reshape(m_cur, d_in)
+            qx, xs = sm89_vae_rmsnorm_b4_int8(x_2d, norm1_w, eps=norm1_eps)
         acc_i32 = torch._int_mm(qx, w_t)
-        del qx
+        if not has_preq:
+            del qx
 
         bufs = _get_vae_attn_scratch(dev, bc, num_heads, seq_len, head_dim)
         q_i8 = bufs["q_i8"]
@@ -628,7 +650,9 @@ def vae_convrot_qkv_sm89_attn_impl(
             BLOCK_M=128,
             num_warps=8,
         )
-        del acc_i32, xs
+        del acc_i32
+        if not has_preq:
+            del xs
 
         inv_s = 1.0 / float(seq_len)
         k_mean = (k_sum.sum(dim=2) * inv_s).contiguous()
@@ -762,6 +786,57 @@ if hasattr(torch, "library") and hasattr(torch.library, "custom_op"):
             num_heads: int,
             head_dim: int,
             norm1_eps: float,
+            qk_eps: float,
+            max_chunk_tokens: int,
+        ) -> torch.Tensor:
+            bsz, seq_len = hidden_states.shape[0], hidden_states.shape[1]
+            out_dt = torch.float16 if hidden_states.dtype == torch.float32 else hidden_states.dtype
+            return hidden_states.new_empty((bsz, seq_len, num_heads * head_dim), dtype=out_dt)
+
+        @torch.library.custom_op("minimax_h3::vae_convrot_qkv_sm89_attn_prequant", mutates_args=())
+        def _vae_convrot_qkv_sm89_attn_prequant_op(
+            hidden_states: torch.Tensor,
+            qx_prequant: torch.Tensor,
+            xs_prequant: torch.Tensor,
+            qkv_w_q: torch.Tensor,
+            qkv_w_scale: torch.Tensor,
+            qkv_bias: torch.Tensor | None,
+            cos_2d: torch.Tensor | None,
+            sin_2d: torch.Tensor | None,
+            num_heads: int,
+            head_dim: int,
+            qk_eps: float,
+            max_chunk_tokens: int,
+        ) -> torch.Tensor:
+            return vae_convrot_qkv_sm89_attn_impl(
+                hidden_states,
+                None,
+                qkv_w_q,
+                qkv_w_scale,
+                qkv_bias,
+                cos_2d,
+                sin_2d,
+                num_heads,
+                head_dim,
+                1e-5,
+                qk_eps,
+                max_chunk_tokens=max_chunk_tokens,
+                qx_prequant=qx_prequant,
+                xs_prequant=xs_prequant,
+            )
+
+        @_vae_convrot_qkv_sm89_attn_prequant_op.register_fake
+        def _vae_convrot_qkv_sm89_attn_prequant_fake(
+            hidden_states: torch.Tensor,
+            qx_prequant: torch.Tensor,
+            xs_prequant: torch.Tensor,
+            qkv_w_q: torch.Tensor,
+            qkv_w_scale: torch.Tensor,
+            qkv_bias: torch.Tensor | None,
+            cos_2d: torch.Tensor | None,
+            sin_2d: torch.Tensor | None,
+            num_heads: int,
+            head_dim: int,
             qk_eps: float,
             max_chunk_tokens: int,
         ) -> torch.Tensor:

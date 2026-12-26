@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import gc
 import math
+import os
 import shutil
 import subprocess
 import wave
@@ -435,28 +436,100 @@ class LogMKVCache:
         self.use_logm_bias = bool(use_logm_bias)
         self.cpu_pool = cpu_pool
         self.blocks: dict[int, tuple[Any, ...]] = {}
+        # PROP-75C (Fix 75-4): Race-free double-buffered async D2H capture & H2D prefetch (0 CPU stall!)
+        self._logm_stream: Any = None
+        self._d2h_exec: Any = None
+        self._d2h_slot_futs: list[Any] = [None, None]
+        self._prefetched_gpu: dict[int, tuple[int, Any, tuple[torch.Tensor, ...]]] = {}
+        self._gpu_slot_comp_ev: list[Any] = [None, None]
+        self._gpu_slot_bufs: list[dict[Any, torch.Tensor]] = [{}, {}]
 
-    def _copy_to_persistent_cpu(self, key: str, src: torch.Tensor) -> torch.Tensor:
-        """PROP-59A (Fix 59-1): O(1) persistent pageable CPU buffer (ZERO per-prompt `cudaHostAlloc` churn!)."""
+    def _ensure_async_io(self, dev: torch.device) -> tuple[Any, Any]:
+        if self.cpu_pool is not None:
+            st = self.cpu_pool.get("_logm_stream")
+            if st is None or getattr(st, "device", None) != dev:
+                st = torch.cuda.Stream(device=dev)
+                self.cpu_pool["_logm_stream"] = st
+            ex = self.cpu_pool.get("_logm_d2h_exec")
+            if ex is None:
+                from concurrent.futures import ThreadPoolExecutor
+
+                ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3_logm_d2h")
+                self.cpu_pool["_logm_d2h_exec"] = ex
+            self._logm_stream = st
+            self._d2h_exec = ex
+            return st, ex
+        if self._logm_stream is None:
+            self._logm_stream = torch.cuda.Stream(device=dev)
+        if self._d2h_exec is None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            self._d2h_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3_logm_d2h")
+        return self._logm_stream, self._d2h_exec
+
+    def _get_persistent_cpu_dst(self, key: str, src: torch.Tensor) -> torch.Tensor:
         assert self.cpu_pool is not None
         store = self.cpu_pool.setdefault("tensors", {})
         dst = store.get(key)
         if dst is None or tuple(dst.shape) != tuple(src.shape) or dst.dtype != src.dtype:
             dst = torch.empty(src.shape, dtype=src.dtype, device="cpu", pin_memory=False)
             store[key] = dst
-        if src.is_cuda:
-            # Reuse ONE tiny pinned bounce buffer per dtype/shape so D2H is fast without pinning 50 blocks!
-            b_key = (tuple(src.shape), src.dtype)
-            b_store = self.cpu_pool.setdefault("bounce", {})
-            bounce = b_store.get(b_key)
-            if bounce is None:
-                bounce = torch.empty(src.shape, dtype=src.dtype, device="cpu", pin_memory=True)
-                b_store[b_key] = bounce
-            bounce.copy_(src, non_blocking=False)
-            dst.copy_(bounce)
-        else:
-            dst.copy_(src)
         return dst
+
+    def _get_pinned_bounce(self, slot: int, tag: str, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+        assert self.cpu_pool is not None
+        b_store = self.cpu_pool.setdefault("bounce_2slot", {})
+        b_key = (slot, tag, shape, dtype)
+        buf = b_store.get(b_key)
+        if buf is None:
+            buf = torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+            b_store[b_key] = buf
+        return buf
+
+    def _offload_block_async(self, blk_idx: int, keys: tuple[str, ...], srcs: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
+        """PROP-75C (Fix 75-4): Non-blocking 2-slot pinned bounce D2H -> CPU pageable copy (`89.5 ms -> <2 ms`!)."""
+        assert self.cpu_pool is not None
+        dsts = tuple(self._get_persistent_cpu_dst(k, s) for k, s in zip(keys, srcs))
+        if not srcs[0].is_cuda:
+            for d, s in zip(dsts, srcs):
+                d.copy_(s)
+            return dsts
+        dev = srcs[0].device
+        slot = int(blk_idx) & 1
+        prev_fut = self._d2h_slot_futs[slot]
+        if prev_fut is not None:
+            prev_fut.result()
+            self._d2h_slot_futs[slot] = None
+
+        st, ex = self._ensure_async_io(dev)
+        cur_stream = torch.cuda.current_stream(dev)
+        bounces = tuple(self._get_pinned_bounce(slot, f"t{i}", tuple(s.shape), s.dtype) for i, s in enumerate(srcs))
+        st.wait_stream(cur_stream)
+        with torch.cuda.stream(st):
+            for b_buf, s in zip(bounces, srcs):
+                s.record_stream(st)
+                b_buf.copy_(s, non_blocking=True)
+            ev = torch.cuda.Event()
+            ev.record(st)
+
+        def _cpu_copy_job(done_ev: Any, b_list: tuple[torch.Tensor, ...], d_list: tuple[torch.Tensor, ...]) -> None:
+            done_ev.synchronize()
+            for d_t, b_t in zip(d_list, b_list):
+                d_t.copy_(b_t)
+
+        self._d2h_slot_futs[slot] = ex.submit(_cpu_copy_job, ev, bounces, dsts)
+        return dsts
+
+    def wait_all_pending(self) -> None:
+        """Fix 75-4: Drain all in-flight async D2H bounce copies before Step 2 reads CPU tensors or on clear/exception."""
+        for i in range(len(self._d2h_slot_futs)):
+            fut = self._d2h_slot_futs[i]
+            if fut is not None:
+                self._d2h_slot_futs[i] = None
+                fut.result()
+        self._prefetched_gpu.clear()
+        for i in range(len(self._gpu_slot_comp_ev)):
+            self._gpu_slot_comp_ev[i] = None
 
     def _pack_pooled(self, blk_idx: int, k_p: torch.Tensor, v_p: torch.Tensor) -> None:
         if self.storage_dtype == "int8":
@@ -466,11 +539,10 @@ class LogMKVCache:
             vq = torch.clamp(torch.round(v_p.float() / vs.float()), -127, 127).to(torch.int8)
             if self.offload_cpu:
                 if self.cpu_pool is not None:
-                    self.blocks[blk_idx] = (
-                        self._copy_to_persistent_cpu(f"kq_{blk_idx}", kq),
-                        self._copy_to_persistent_cpu(f"ks_{blk_idx}", ks),
-                        self._copy_to_persistent_cpu(f"vq_{blk_idx}", vq),
-                        self._copy_to_persistent_cpu(f"vs_{blk_idx}", vs),
+                    self.blocks[blk_idx] = self._offload_block_async(
+                        blk_idx,
+                        (f"kq_{blk_idx}", f"ks_{blk_idx}", f"vq_{blk_idx}", f"vs_{blk_idx}"),
+                        (kq, ks, vq, vs),
                     )
                 else:
                     self.blocks[blk_idx] = (kq.cpu(), ks.cpu(), vq.cpu(), vs.cpu())
@@ -481,9 +553,10 @@ class LogMKVCache:
             vb = v_p.to(torch.bfloat16)
             if self.offload_cpu:
                 if self.cpu_pool is not None:
-                    self.blocks[blk_idx] = (
-                        self._copy_to_persistent_cpu(f"kb_{blk_idx}", kb),
-                        self._copy_to_persistent_cpu(f"vb_{blk_idx}", vb),
+                    self.blocks[blk_idx] = self._offload_block_async(
+                        blk_idx,
+                        (f"kb_{blk_idx}", f"vb_{blk_idx}"),
+                        (kb, vb),
                     )
                 else:
                     self.blocks[blk_idx] = (kb.cpu(), vb.cpu())
@@ -528,7 +601,58 @@ class LogMKVCache:
             v_vp = torch.cat([v_cp, v_vp], dim=2)
         self._pack_pooled(blk_idx, k_vp, v_vp)
 
+    def prefetch_block(self, blk_idx: int, device: torch.device, dtype: torch.dtype) -> None:
+        """PROP-75C (Fix 75-4): Overlap block `blk_idx`'s H2D reload on `_logm_stream` with block `blk_idx-1` compute."""
+        if not self.offload_cpu or self.cpu_pool is None or device.type != "cuda":
+            return
+        if blk_idx not in self.blocks or blk_idx in self._prefetched_gpu:
+            return
+        rec = self.blocks[blk_idx]
+        if not rec or rec[0].is_cuda:
+            return
+        slot = int(blk_idx) & 1
+        st, _ = self._ensure_async_io(device)
+        comp_ev = self._gpu_slot_comp_ev[slot]
+        if comp_ev is not None:
+            st.wait_event(comp_ev)
+            self._gpu_slot_comp_ev[slot] = None
+
+        gpu_slot = self._gpu_slot_bufs[slot]
+        gpu_tensors: list[torch.Tensor] = []
+        with torch.cuda.stream(st):
+            for i, src_cpu in enumerate(rec):
+                b_pin = self._get_pinned_bounce(slot, f"t{i}", tuple(src_cpu.shape), src_cpu.dtype)
+                b_pin.copy_(src_cpu)
+                g_key = (f"g{i}", tuple(src_cpu.shape), src_cpu.dtype, device)
+                g_buf = gpu_slot.get(g_key)
+                if g_buf is None:
+                    g_buf = torch.empty(src_cpu.shape, dtype=src_cpu.dtype, device=device)
+                    gpu_slot[g_key] = g_buf
+                g_buf.copy_(b_pin, non_blocking=True)
+                gpu_tensors.append(g_buf)
+            h2d_ev = torch.cuda.Event()
+            h2d_ev.record(st)
+        self._prefetched_gpu[blk_idx] = (slot, h2d_ev, tuple(gpu_tensors))
+
     def fetch_block(self, blk_idx: int, device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        pref = self._prefetched_gpu.pop(blk_idx, None)
+        if pref is not None:
+            slot, h2d_ev, g_rec = pref
+            cur_stream = torch.cuda.current_stream(device)
+            cur_stream.wait_event(h2d_ev)
+            if len(g_rec) == 4:
+                kq, ks, vq, vs = g_rec
+                k = (kq.float() * ks.float()).to(dtype)
+                v = (vq.float() * vs.float()).to(dtype)
+            else:
+                kb, vb = g_rec
+                k = kb.to(dtype=dtype) if kb.dtype != dtype else kb.clone()
+                v = vb.to(dtype=dtype) if vb.dtype != dtype else vb.clone()
+            comp_ev = torch.cuda.Event()
+            comp_ev.record(cur_stream)
+            self._gpu_slot_comp_ev[slot] = comp_ev
+            return k, v
+
         rec = self.blocks[blk_idx]
         if len(rec) == 4:
             kq, ks, vq, vs = rec
@@ -539,7 +663,9 @@ class LogMKVCache:
         return kb.to(device=device, dtype=dtype, non_blocking=True), vb.to(device=device, dtype=dtype, non_blocking=True)
 
     def clear(self) -> None:
+        self.wait_all_pending()
         self.blocks.clear()
+        self._gpu_slot_bufs = [{}, {}]
 
 
 def _spatial_position_grid(dim: int, patch: int, sqrt_area: float) -> torch.Tensor:
@@ -838,7 +964,20 @@ def fused_int8_to_qkv_qknorm_rope_hnd(
         and (int(lb_c.shape[2]) % 32 == 0)
     )
     lora_scratch: torch.Tensor | None = None
-    if has_lora and not use_inline_bdiag_lora:
+    lbt_qkv_hoisted: torch.Tensor | None = None
+    if use_inline_bdiag_lora and lb_c is not None:
+        # PROP-75B (Fix 75-3): Hoist 5.25 MiB Block-Diag-3 LB transpose ONCE per block (0 MiB extra VRAM, 0 BlockSwap aliasing!)
+        from minimax_h3_foundry.quant.triton_int8_epilogue import _B4_ROT_BUF_CACHE
+
+        r_qkv_h = int(lb_c.shape[2])
+        oe_qkv_h = int(lb_c.shape[1])
+        lbt_key = ("lb_t_qkv", dev_idx, r_qkv_h, oe_qkv_h)
+        lbt_qkv_hoisted = _B4_ROT_BUF_CACHE.get(lbt_key)
+        if lbt_qkv_hoisted is None or lbt_qkv_hoisted.device != dev:
+            lbt_qkv_hoisted = torch.empty((3, r_qkv_h, oe_qkv_h), dtype=torch.bfloat16, device=dev)
+            _B4_ROT_BUF_CACHE[lbt_key] = lbt_qkv_hoisted
+        lbt_qkv_hoisted.copy_(lb_c.transpose(1, 2))
+    elif has_lora and not use_inline_bdiag_lora:
         l_key = ("qkv_lora", dev_idx, cm, to_qkv.out_features, compute_dtype)
         lora_scratch = _DIT_FUSED_SCRATCH_CACHE.get(l_key)
         if lora_scratch is None or lora_scratch.device != dev:
@@ -903,6 +1042,7 @@ def fused_int8_to_qkv_qknorm_rope_hnd(
                     rotary_emb=rot_h,
                     eps=eps,
                     out_tensors=(q_hnd[:, :, s0:s1], k_hnd[:, :, s0:s1], v_hnd[:, :, s0:s1]),
+                    pretransposed_lbt=lbt_qkv_hoisted,
                 )
                 del acc_qkv, xs, h_all
             else:
@@ -1025,6 +1165,8 @@ def _install_veda_attention_processors(
                     k_ta_h = k_ta_b.permute(0, 2, 1, 3).contiguous()
                     v_ta_h = v_r.unflatten(-1, (num_heads_rd, head_dim_rd)).permute(0, 2, 1, 3).contiguous()
                 k_vid_p, v_vid_p = logm_cache_obj.fetch_block(blk_i_rd, q_ta_h.device, q_ta_h.dtype)
+                # PROP-75C (Fix 75-4): Overlap next block's H2D reload with current block's SDPA + to_out + FFN + BlockSwap!
+                logm_cache_obj.prefetch_block(blk_i_rd + 1, q_ta_h.device, q_ta_h.dtype)
                 k_all_h = torch.cat([k_ta_h, k_vid_p], dim=2)
                 v_all_h = torch.cat([v_ta_h, v_vid_p], dim=2)
                 # Exact Log-Multiplicity attention bias `[0_ta, ln(M_vid)]` broadcastable over `[B, H, Q_ta, K_all]`!
@@ -1128,30 +1270,54 @@ def _install_veda_attention_processors(
                         has_m_tags = tags is not None and int(tags.numel()) == seq_len
                         to_out0 = attn.to_out[0]
                         has_fused_res = hasattr(to_out0, "forward_residual_add")
+                        # Gate 75-1 falsified Triton HND->B4 (8.83 vs 7.40 ms/blk); keep faster contiguous forward_residual_add!
+                        has_fused_hnd = False
+                        la_rot_to_out: torch.Tensor | None = None
+                        if has_fused_hnd and getattr(to_out0, "lora_a_buf", None) is not None and to_out0.lora_a_buf.numel() > 0:
+                            # PROP-75A (Fix 75-1): Compute A_rot ONCE per block (0.015 ms, 1.75 MiB, 0 BlockSwap aliasing!)
+                            from minimax_h3_foundry.quant.convrot import apply_convrot
+
+                            la_rot_to_out = apply_convrot(
+                                to_out0.lora_a_buf.to(device=out.device, dtype=out_dtype),
+                                block_size=int(to_out0.cfg.rotation_block_size),
+                                kind=str(to_out0.cfg.convrot_kind),
+                            ).contiguous()
                         for s_c in range(0, seq_len, 4096):
                             e_c = min(s_c + 4096, seq_len)
-                            out_c = out[:, :, s_c:e_c, :].permute(0, 2, 1, 3).reshape(bsz, e_c - s_c, -1).to(out_dtype)
-                            if has_fused_res:
-                                # PROP-66B (Fix 66-4): Fused to_out Int32 + LoRA + Gate + Residual in-place!
-                                to_out0.forward_residual_add(
-                                    out_c,
+                            if has_fused_hnd:
+                                to_out0.forward_residual_add_from_hnd(
+                                    out,
+                                    s_c,
+                                    e_c,
                                     res_t[:, s_c:e_c, :],
                                     gate_msa_t,
                                     adaln_idx_t[s_c:e_c],
                                     tags=tags[s_c:e_c] if has_m_tags and tags is not None else None,
+                                    lora_a_rot=la_rot_to_out,
                                 )
-                                del out_c
                             else:
-                                if has_m_tags:
-                                    assert tags is not None
-                                    with active_token_tags_context(tags[s_c:e_c]):
-                                        y_c = to_out0(out_c)
+                                out_c = out[:, :, s_c:e_c, :].permute(0, 2, 1, 3).reshape(bsz, e_c - s_c, -1).to(out_dtype)
+                                if has_fused_res:
+                                    # PROP-66B (Fix 66-4): Fused to_out Int32 + LoRA + Gate + Residual in-place!
+                                    to_out0.forward_residual_add(
+                                        out_c,
+                                        res_t[:, s_c:e_c, :],
+                                        gate_msa_t,
+                                        adaln_idx_t[s_c:e_c],
+                                        tags=tags[s_c:e_c] if has_m_tags and tags is not None else None,
+                                    )
+                                    del out_c
                                 else:
-                                    y_c = to_out0(out_c)
-                                del out_c
-                                triton_residual_gate_add_inplace(res_t[:, s_c:e_c, :], y_c, gate_msa_t, adaln_idx_t[s_c:e_c])
-                                del y_c
-                        del out
+                                    if has_m_tags:
+                                        assert tags is not None
+                                        with active_token_tags_context(tags[s_c:e_c]):
+                                            y_c = to_out0(out_c)
+                                    else:
+                                        y_c = to_out0(out_c)
+                                    del out_c
+                                    triton_residual_gate_add_inplace(res_t[:, s_c:e_c, :], y_c, gate_msa_t, adaln_idx_t[s_c:e_c])
+                                    del y_c
+                        del out, la_rot_to_out
                         return res_t
                     out = out.permute(0, 2, 1, 3).flatten(2, 3).to(out_dtype)
                     out = attn.to_out[0](out)
@@ -1260,30 +1426,54 @@ def _install_veda_attention_processors(
                         has_m_tags = tags is not None and int(tags.numel()) == seq_len
                         to_out0 = attn.to_out[0]
                         has_fused_res = hasattr(to_out0, "forward_residual_add")
+                        # Gate 75-1 falsified Triton HND->B4 (8.83 vs 7.40 ms/blk); keep faster contiguous forward_residual_add!
+                        has_fused_hnd = False
+                        la_rot_to_out: torch.Tensor | None = None
+                        if has_fused_hnd and getattr(to_out0, "lora_a_buf", None) is not None and to_out0.lora_a_buf.numel() > 0:
+                            # PROP-75A (Fix 75-1): Compute A_rot ONCE per block (0.015 ms, 1.75 MiB, 0 BlockSwap aliasing!)
+                            from minimax_h3_foundry.quant.convrot import apply_convrot
+
+                            la_rot_to_out = apply_convrot(
+                                to_out0.lora_a_buf.to(device=out.device, dtype=out_dtype),
+                                block_size=int(to_out0.cfg.rotation_block_size),
+                                kind=str(to_out0.cfg.convrot_kind),
+                            ).contiguous()
                         for s_c in range(0, seq_len, 4096):
                             e_c = min(s_c + 4096, seq_len)
-                            out_c = out[:, :, s_c:e_c, :].permute(0, 2, 1, 3).reshape(bsz, e_c - s_c, -1).to(out_dtype)
-                            if has_fused_res:
-                                # PROP-66B (Fix 66-4): Fused to_out Int32 + LoRA + Gate + Residual in-place!
-                                to_out0.forward_residual_add(
-                                    out_c,
+                            if has_fused_hnd:
+                                to_out0.forward_residual_add_from_hnd(
+                                    out,
+                                    s_c,
+                                    e_c,
                                     res_t[:, s_c:e_c, :],
                                     gate_msa_t,
                                     adaln_idx_t[s_c:e_c],
                                     tags=tags[s_c:e_c] if has_m_tags and tags is not None else None,
+                                    lora_a_rot=la_rot_to_out,
                                 )
-                                del out_c
                             else:
-                                if has_m_tags:
-                                    assert tags is not None
-                                    with active_token_tags_context(tags[s_c:e_c]):
-                                        y_c = to_out0(out_c)
+                                out_c = out[:, :, s_c:e_c, :].permute(0, 2, 1, 3).reshape(bsz, e_c - s_c, -1).to(out_dtype)
+                                if has_fused_res:
+                                    # PROP-66B (Fix 66-4): Fused to_out Int32 + LoRA + Gate + Residual in-place!
+                                    to_out0.forward_residual_add(
+                                        out_c,
+                                        res_t[:, s_c:e_c, :],
+                                        gate_msa_t,
+                                        adaln_idx_t[s_c:e_c],
+                                        tags=tags[s_c:e_c] if has_m_tags and tags is not None else None,
+                                    )
+                                    del out_c
                                 else:
-                                    y_c = to_out0(out_c)
-                                del out_c
-                                triton_residual_gate_add_inplace(res_t[:, s_c:e_c, :], y_c, gate_msa_t, adaln_idx_t[s_c:e_c])
-                                del y_c
-                        del out
+                                    if has_m_tags:
+                                        assert tags is not None
+                                        with active_token_tags_context(tags[s_c:e_c]):
+                                            y_c = to_out0(out_c)
+                                    else:
+                                        y_c = to_out0(out_c)
+                                    del out_c
+                                    triton_residual_gate_add_inplace(res_t[:, s_c:e_c, :], y_c, gate_msa_t, adaln_idx_t[s_c:e_c])
+                                    del y_c
+                        del out, la_rot_to_out
                         return res_t
                     out = out.permute(0, 2, 1, 3).flatten(2, 3).to(out_dtype)
                     out = attn.to_out[0](out)
@@ -2078,11 +2268,25 @@ class _RowChunkedFFNWrapper(nn.Module):
                     has_l1 = fc1.lora_a_buf.numel() > 0 and fc1.lora_b_buf.numel() > 0
                     la1_c = fc1.lora_a_buf.to(device=dev_ff, dtype=compute_dt) if has_l1 else None
                     lb1_c = fc1.lora_b_buf.to(device=dev_ff, dtype=compute_dt) if has_l1 else None
+                    lb1_t_hoisted: torch.Tensor | None = None
+                    if has_l1 and la1_c is not None and lb1_c is not None and int(la1_c.shape[0]) >= 32 and (int(la1_c.shape[0]) % 32 == 0):
+                        from minimax_h3_foundry.quant.triton_int8_epilogue import _B4_ROT_BUF_CACHE
+
+                        r_ff_h = int(la1_c.shape[0])
+                        n_ff_h = int(lb1_c.shape[0])
+                        lbt_key = ("lb_t_ffn", dev_idx_ff, r_ff_h, n_ff_h)
+                        lb1_t_hoisted = _B4_ROT_BUF_CACHE.get(lbt_key)
+                        if lb1_t_hoisted is None or lb1_t_hoisted.device != dev_ff:
+                            lb1_t_hoisted = torch.empty((r_ff_h, n_ff_h), dtype=torch.bfloat16, device=dev_ff)
+                            _B4_ROT_BUF_CACHE[lbt_key] = lb1_t_hoisted
+                        lb1_t_hoisted.copy_(lb1_c.t())
                     rot_dt_ff = _get_rot_buf_dtype(is_dit=True)
-                    rb_key = ("ffn_rot", dev_idx_ff, step_m, k_mid_ff, rot_dt_ff)
+                    # PROP-75B (Fix 75-2): L2-hot 512x14336 fp32 rot_buf (29.4 MiB -> -205 MiB VRAM!) with 2D col-split!
+                    rot_m_ff = 512 if (lb1_t_hoisted is not None and (k_mid_ff % 2048 == 0)) else step_m
+                    rb_key = ("ffn_rot", dev_idx_ff, rot_m_ff, k_mid_ff, rot_dt_ff)
                     ffn_rot_buf = _DIT_FUSED_SCRATCH_CACHE.get(rb_key)
                     if ffn_rot_buf is None or ffn_rot_buf.device != dev_ff:
-                        ffn_rot_buf = torch.empty((step_m, k_mid_ff), dtype=rot_dt_ff, device=dev_ff)
+                        ffn_rot_buf = torch.empty((rot_m_ff, k_mid_ff), dtype=rot_dt_ff, device=dev_ff)
                         _DIT_FUSED_SCRATCH_CACHE[rb_key] = ffn_rot_buf
 
                     out = hidden_states.new_empty(hidden_states.shape)
@@ -2106,6 +2310,7 @@ class _RowChunkedFFNWrapper(nn.Module):
                             lora_scale=float(fc1._lora_buf_scale),
                             m_orig=m_cur,
                             rot_buf=ffn_rot_buf,
+                            pretransposed_lb_t=lb1_t_hoisted,
                         )
                         del acc1, xs1, l1_mid
 
@@ -2270,11 +2475,25 @@ class _RowChunkedFFNWrapper(nn.Module):
                     has_l1 = fc1.lora_a_buf.numel() > 0 and fc1.lora_b_buf.numel() > 0
                     la1_c = fc1.lora_a_buf.to(device=dev_ff, dtype=compute_dt) if has_l1 else None
                     lb1_c = fc1.lora_b_buf.to(device=dev_ff, dtype=compute_dt) if has_l1 else None
+                    lb1_t_hoisted: torch.Tensor | None = None
+                    if has_l1 and la1_c is not None and lb1_c is not None and int(la1_c.shape[0]) >= 32 and (int(la1_c.shape[0]) % 32 == 0):
+                        from minimax_h3_foundry.quant.triton_int8_epilogue import _B4_ROT_BUF_CACHE
+
+                        r_ff_h = int(la1_c.shape[0])
+                        n_ff_h = int(lb1_c.shape[0])
+                        lbt_key = ("lb_t_ffn", dev_idx_ff, r_ff_h, n_ff_h)
+                        lb1_t_hoisted = _B4_ROT_BUF_CACHE.get(lbt_key)
+                        if lb1_t_hoisted is None or lb1_t_hoisted.device != dev_ff:
+                            lb1_t_hoisted = torch.empty((r_ff_h, n_ff_h), dtype=torch.bfloat16, device=dev_ff)
+                            _B4_ROT_BUF_CACHE[lbt_key] = lb1_t_hoisted
+                        lb1_t_hoisted.copy_(lb1_c.t())
                     rot_dt_ff = _get_rot_buf_dtype(is_dit=True)
-                    rb_key = ("ffn_rot", dev_idx_ff, step_m, k_mid_ff, rot_dt_ff)
+                    # PROP-75B (Fix 75-2): L2-hot 512x14336 fp32 rot_buf (29.4 MiB -> -205 MiB VRAM!) with 2D col-split!
+                    rot_m_ff = 512 if (lb1_t_hoisted is not None and (k_mid_ff % 2048 == 0)) else step_m
+                    rb_key = ("ffn_rot", dev_idx_ff, rot_m_ff, k_mid_ff, rot_dt_ff)
                     ffn_rot_buf = _DIT_FUSED_SCRATCH_CACHE.get(rb_key)
                     if ffn_rot_buf is None or ffn_rot_buf.device != dev_ff:
-                        ffn_rot_buf = torch.empty((step_m, k_mid_ff), dtype=rot_dt_ff, device=dev_ff)
+                        ffn_rot_buf = torch.empty((rot_m_ff, k_mid_ff), dtype=rot_dt_ff, device=dev_ff)
                         _DIT_FUSED_SCRATCH_CACHE[rb_key] = ffn_rot_buf
 
                     for s in range(0, seq_len, step_m):
@@ -2304,6 +2523,7 @@ class _RowChunkedFFNWrapper(nn.Module):
                             lora_scale=float(fc1._lora_buf_scale),
                             m_orig=m_cur,
                             rot_buf=ffn_rot_buf,
+                            pretransposed_lb_t=lb1_t_hoisted,
                         )
                         del acc1, xs1, l1_mid
 
@@ -3359,28 +3579,48 @@ if hasattr(torch, "library") and hasattr(torch.library, "custom_op"):
             )
 
             if x_2d.is_cuda and HAS_TRITON:
+                from minimax_h3_foundry.quant.vae_epilogue_sm89 import (
+                    is_vae_epilogue_sm89_available,
+                    sm89_vae_i32_swiglu_b4_int8,
+                    sm89_vae_rmsnorm_b4_int8,
+                )
+
+                use_sm89_ep = is_vae_epilogue_sm89_available(x_2d.device) and (k_in == 2048) and (k_mid == 8192) and (x_2d.dtype == torch.float32)
                 w1_t = w1_q.t()
                 w2_t = w2_q.t()
                 cm = max(256, int(chunk_m))
                 cm = (cm + 7) // 8 * 8
-                dev_idx = int(x_2d.device.index or 0)
-                rot_m = min(cm, 1024)
-                buf_key = (dev_idx, rot_m, k_mid)
-                rot_buf = _VAE_FFN_ROT_BUF_CACHE.get(buf_key)
-                if rot_buf is None or rot_buf.device != x_2d.device:
-                    rot_buf = torch.empty((rot_m, k_mid), dtype=torch.float16, device=x_2d.device)
-                    _VAE_FFN_ROT_BUF_CACHE[buf_key] = rot_buf
+                rot_buf = None
+                if not use_sm89_ep:
+                    dev_idx = int(x_2d.device.index or 0)
+                    rot_m = min(cm, 1024)
+                    buf_key = (dev_idx, rot_m, k_mid)
+                    rot_buf = _VAE_FFN_ROT_BUF_CACHE.get(buf_key)
+                    if rot_buf is None or rot_buf.device != x_2d.device:
+                        rot_buf = torch.empty((rot_m, k_mid), dtype=torch.float16, device=x_2d.device)
+                        _VAE_FFN_ROT_BUF_CACHE[buf_key] = rot_buf
                 out_2d = torch.empty_like(x_2d)
                 for s in range(0, m_total, cm):
                     e = min(s + cm, m_total)
                     m_cur = e - s
-                    qx1, s1 = triton_fused_rmsnorm_b4_quant_int8(x_2d[s:e], norm2_w, eps)
-                    acc1 = torch._int_mm(qx1, w1_t)
-                    qx2, s2 = triton_int32_swiglu_b4_quant_int8(acc1, s1, w1_scale, b1, m_orig=m_cur, rot_buf=rot_buf)
+                    if use_sm89_ep:
+                        qx1, s1 = sm89_vae_rmsnorm_b4_int8(x_2d[s:e], norm2_w, eps=eps)
+                        acc1 = torch._int_mm(qx1, w1_t)
+                        del qx1
+                        qx2, s2 = sm89_vae_i32_swiglu_b4_int8(acc1, s1, w1_scale, b1, m_orig=m_cur)
+                        del acc1, s1
+                    else:
+                        qx1, s1 = triton_fused_rmsnorm_b4_quant_int8(x_2d[s:e], norm2_w, eps)
+                        acc1 = torch._int_mm(qx1, w1_t)
+                        del qx1
+                        qx2, s2 = triton_int32_swiglu_b4_quant_int8(acc1, s1, w1_scale, b1, m_orig=m_cur, rot_buf=rot_buf)
+                        del acc1, s1
                     acc2 = torch._int_mm(qx2, w2_t)
+                    del qx2
                     triton_int32_scale_res_add_fp32(
                         x_2d[s:e], acc2, s2, w2_scale, b2, scale2, out_2d[s:e], m_valid=m_cur
                     )
+                    del acc2, s2
                 return out_2d.view(orig_shape)
 
             # Fallback reference
@@ -3407,6 +3647,114 @@ if hasattr(torch, "library") and hasattr(torch.library, "custom_op"):
             chunk_m: int,
         ) -> torch.Tensor:
             return torch.empty_like(hidden_states)
+
+        @torch.library.custom_op("minimax_h3::vae_fused_res1_ffn_res2_next_norm1", mutates_args=())
+        def _vae_fused_res1_ffn_res2_next_norm1_op(
+            hidden_states: torch.Tensor,
+            to_out_val: torch.Tensor,
+            scale1: torch.Tensor,
+            norm2_w: torch.Tensor | None,
+            scale2: torch.Tensor,
+            w1_q: torch.Tensor,
+            w1_scale: torch.Tensor,
+            b1: torch.Tensor | None,
+            w2_q: torch.Tensor,
+            w2_scale: torch.Tensor,
+            b2: torch.Tensor | None,
+            next_norm1_w: torch.Tensor | None,
+            norm2_eps: float,
+            next_norm1_eps: float,
+            chunk_m: int,
+            emit_next_qkv: bool,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            """PROP-73A/B (Fix 73-1/73-2): Fused `res1 + norm2 + FFN + res2 (+ next block norm1+B4+INT8)`."""
+            from minimax_h3_foundry.quant.vae_epilogue_sm89 import (
+                sm89_vae_i32_scale2_res_next_norm1_b4_int8,
+                sm89_vae_i32_swiglu_b4_int8,
+                sm89_vae_res_scale1_norm2_b4_int8,
+            )
+
+            orig_shape = hidden_states.shape
+            k_in = int(orig_shape[-1])
+            x_2d = hidden_states.reshape(-1, k_in).contiguous()
+            t_2d = to_out_val.reshape(-1, k_in).contiguous()
+            m_total = int(x_2d.shape[0])
+            dev = x_2d.device
+            w1_t = w1_q.t()
+            w2_t = w2_q.t()
+            cm = max(256, int(chunk_m))
+            cm = (cm + 7) // 8 * 8
+
+            out_2d = torch.empty_like(x_2d)
+            if emit_next_qkv:
+                # +8 trailing zero-padded rows guarantee zero-copy [b0*S : b0*S+m_pad] slicing for ANY b_step!
+                qx_next = torch.empty((m_total + 8, k_in), dtype=torch.int8, device=dev)
+                xs_next = torch.empty((m_total + 8,), dtype=torch.float32, device=dev)
+            else:
+                qx_next = torch.empty((0, k_in), dtype=torch.int8, device=dev)
+                xs_next = torch.empty((0,), dtype=torch.float32, device=dev)
+
+            for s in range(0, m_total, cm):
+                e = min(s + cm, m_total)
+                m_cur = e - s
+                qx1, s1 = sm89_vae_res_scale1_norm2_b4_int8(
+                    x_2d[s:e], t_2d[s:e], scale1, norm2_w, out_2d[s:e], eps=norm2_eps
+                )
+                acc1 = torch._int_mm(qx1, w1_t)
+                del qx1
+                qx2, s2 = sm89_vae_i32_swiglu_b4_int8(acc1, s1, w1_scale, b1, m_orig=m_cur)
+                del acc1, s1
+                acc2 = torch._int_mm(qx2, w2_t)
+                del qx2
+                sm89_vae_i32_scale2_res_next_norm1_b4_int8(
+                    out_2d[s:e],
+                    acc2,
+                    s2,
+                    w2_scale,
+                    b2,
+                    scale2,
+                    out_2d[s:e],
+                    m_valid=m_cur,
+                    next_norm1_w=next_norm1_w if emit_next_qkv else None,
+                    q_next_out=qx_next[s:e] if emit_next_qkv else None,
+                    s_next_out=xs_next[s:e] if emit_next_qkv else None,
+                    next_eps=next_norm1_eps,
+                )
+                del acc2, s2
+
+            if emit_next_qkv:
+                qx_next[m_total:].zero_()
+                xs_next[m_total:].fill_(1.0)
+            return out_2d.view(orig_shape), qx_next, xs_next
+
+        @_vae_fused_res1_ffn_res2_next_norm1_op.register_fake
+        def _vae_fused_res1_ffn_res2_next_norm1_fake(
+            hidden_states: torch.Tensor,
+            to_out_val: torch.Tensor,
+            scale1: torch.Tensor,
+            norm2_w: torch.Tensor | None,
+            scale2: torch.Tensor,
+            w1_q: torch.Tensor,
+            w1_scale: torch.Tensor,
+            b1: torch.Tensor | None,
+            w2_q: torch.Tensor,
+            w2_scale: torch.Tensor,
+            b2: torch.Tensor | None,
+            next_norm1_w: torch.Tensor | None,
+            norm2_eps: float,
+            next_norm1_eps: float,
+            chunk_m: int,
+            emit_next_qkv: bool,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            k_in = hidden_states.shape[-1]
+            m_tot = hidden_states.numel() // k_in
+            if emit_next_qkv:
+                qx = hidden_states.new_empty((m_tot + 8, k_in), dtype=torch.int8)
+                xs = hidden_states.new_empty((m_tot + 8,), dtype=torch.float32)
+            else:
+                qx = hidden_states.new_empty((0, k_in), dtype=torch.int8)
+                xs = hidden_states.new_empty((0,), dtype=torch.float32)
+            return torch.empty_like(hidden_states), qx, xs
 
         _HAS_CONVROT_VAE_CUSTOM_OP = True
     except Exception:
@@ -3621,6 +3969,87 @@ class _FusedConvRotVAEBlock(nn.Module):
         )
 
 
+class _FusedConvRotVAEDecoderStack(nn.Module):
+    """PROP-73B (Fix 73-2): Zero-graph-break ViT3D VAE block stack passing `(qx_qkv, xs_qkv)` across blocks 0..35."""
+
+    def __init__(self, blocks: list[_FusedConvRotVAEBlock]) -> None:
+        super().__init__()
+        self.blocks = nn.ModuleList(blocks)
+
+    def forward(
+        self, hidden_states: torch.Tensor, rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None
+    ) -> torch.Tensor:
+        cos_2d: torch.Tensor | None = None
+        sin_2d: torch.Tensor | None = None
+        if rotary_emb is not None:
+            cos_r, sin_r = rotary_emb
+            cos_2d = cos_r[0, :, 0, :] if cos_r.ndim == 4 else cos_r
+            sin_2d = sin_r[0, :, 0, :] if sin_r.ndim == 4 else sin_r
+
+        n_blks = len(self.blocks)
+        if hidden_states.dtype != torch.float32 or int(hidden_states.shape[-1]) != 2048:
+            for blk in self.blocks:
+                hidden_states = blk(hidden_states, rotary_emb)
+            return hidden_states
+
+        qx_qkv: torch.Tensor | None = None
+        xs_qkv: torch.Tensor | None = None
+        for i, blk in enumerate(self.blocks):
+            max_tok = int(getattr(blk.attn, "_foundry_max_qkv_chunk_tokens", 25200))
+            if qx_qkv is not None and xs_qkv is not None:
+                attn_out = torch.ops.minimax_h3.vae_convrot_qkv_sm89_attn_prequant(
+                    hidden_states,
+                    qx_qkv,
+                    xs_qkv,
+                    blk.attn.qkv_w_q,
+                    blk.attn.qkv_w_scale,
+                    blk.attn.qkv_bias,
+                    cos_2d,
+                    sin_2d,
+                    int(blk.attn.heads),
+                    int(blk.attn.dim_head),
+                    blk._qk_eps,
+                    max_tok,
+                )
+            else:
+                attn_out = torch.ops.minimax_h3.vae_convrot_qkv_sm89_attn(
+                    hidden_states,
+                    blk.norm1.weight,
+                    blk.attn.qkv_w_q,
+                    blk.attn.qkv_w_scale,
+                    blk.attn.qkv_bias,
+                    cos_2d,
+                    sin_2d,
+                    int(blk.attn.heads),
+                    int(blk.attn.dim_head),
+                    blk._norm1_eps,
+                    blk._qk_eps,
+                    max_tok,
+                )
+            to_out_val = blk.attn.to_out[0](attn_out)
+            next_blk = self.blocks[i + 1] if (i + 1) < n_blks else None
+            emit_next = next_blk is not None
+            hidden_states, qx_qkv, xs_qkv = torch.ops.minimax_h3.vae_fused_res1_ffn_res2_next_norm1(
+                hidden_states,
+                to_out_val,
+                blk.scale1,
+                blk.norm2.weight,
+                blk.scale2,
+                blk.ff.w1_q,
+                blk.ff.w1_scale,
+                blk.ff.b1,
+                blk.ff.w2_q,
+                blk.ff.w2_scale,
+                blk.ff.b2,
+                next_blk.norm1.weight if next_blk is not None else None,
+                blk._norm2_eps,
+                next_blk._norm1_eps if next_blk is not None else 1e-5,
+                blk.ff.chunk_m,
+                emit_next,
+            )
+        return hidden_states
+
+
 def _install_vae_qkv_rope_and_ffn_res_fusions(video_vae: nn.Module) -> int:
     """PROP-68A + PROP-68B (Fix 68-1/68-2): Fuse QKV+RoPE and norm2+FFN+scale2+res across ViT3D VAE decoder."""
     dec = getattr(video_vae, "decoder", None)
@@ -3658,6 +4087,17 @@ def _install_vae_qkv_rope_and_ffn_res_fusions(video_vae: nn.Module) -> int:
         if isinstance(getattr(blk, "ff", None), _ConvRotInt8VAEFFN) and not isinstance(blk, _FusedConvRotVAEBlock):
             blocks[i] = _FusedConvRotVAEBlock(blk)
             patched += 1
+    # PROP-73B (Fix 73-2): Wrap all-ConvRot-QKV-FFN blocks into ONE inter-block stack for torch.compile(fullgraph=True)!
+    from minimax_h3_foundry.quant.vae_epilogue_sm89 import is_vae_epilogue_sm89_available
+
+    if (
+        len(blocks) > 1
+        and all(isinstance(b, _FusedConvRotVAEBlock) and bool(getattr(b, "_has_convrot_qkv", False)) for b in blocks)
+        and _HAS_CONVROT_VAE_CUSTOM_OP
+        and is_vae_epilogue_sm89_available()
+        and os.environ.get("MINIMAX_H3_DISABLE_VAE_INTERBLOCK_FUSION", "0") != "1"
+    ):
+        dec.transformer_blocks = nn.ModuleList([_FusedConvRotVAEDecoderStack(list(blocks))])
     video_vae._foundry_has_prop68_vae_fusions = patched > 0
     return patched
 
@@ -3878,6 +4318,7 @@ class LifecycleConfig:
     video_multistep_beta: float = 0.0
     video_nyquist_damp_lambda: float = 0.0
     lafreq_boost_lambda: float = 0.0
+    ab2_video_beta: float = 0.0
     cache_mode: str = "none"
     quant_mode: str = "bf16"
     lora_checkpoint: Path | str | None = None
@@ -4683,6 +5124,8 @@ class LifecyclePipeline:
                 cfg.video_multistep_beta = float(inf["video_multistep_beta"])
             if inf.get("video_nyquist_damp_lambda") is not None:
                 cfg.video_nyquist_damp_lambda = float(inf["video_nyquist_damp_lambda"])
+            if inf.get("ab2_video_beta") is not None:
+                cfg.ab2_video_beta = float(inf["ab2_video_beta"])
             cfg.cache_mode = str(acc.get("cache_mode", cfg.cache_mode))
             cfg.quant_mode = str(mod.get("quant_mode", cfg.quant_mode))
             if acc.get("lora_checkpoint") is not None:
@@ -4761,6 +5204,7 @@ class LifecyclePipeline:
                 video_multistep_beta=float(inf.get("video_multistep_beta", 0.0)),
                 video_nyquist_damp_lambda=float(inf.get("video_nyquist_damp_lambda", 0.0)),
                 lafreq_boost_lambda=float(inf.get("lafreq_boost_lambda", 0.0)),
+                ab2_video_beta=float(inf.get("ab2_video_beta", 0.0)),
                 cache_mode=str(acc.get("cache_mode", "none")),
                 quant_mode=str(mod.get("quant_mode", "bf16")),
                 lora_checkpoint=acc.get("lora_checkpoint"),
@@ -6106,9 +6550,11 @@ class LifecyclePipeline:
 
                 try:
                     prev_x0_v: torch.Tensor | None = None
+                    prev_v_v: torch.Tensor | None = None
                     ms_beta = float(self.config.video_multistep_beta)
                     nyq_lam = float(self.config.video_nyquist_damp_lambda)
                     lafreq_lam = float(self.config.lafreq_boost_lambda)
+                    ab2_beta = float(self.config.ab2_video_beta)
                     is_asymmetric_logm = schedule_preset in (
                         "turbo8_2v4a",
                         "turbo8_2v4a_k5",
@@ -6189,6 +6635,9 @@ class LifecyclePipeline:
 
                         for ell_r, blk_r in enumerate(blocks_list):
                             blk_r.attn._foundry_logm_kv_read = (logm_kv_cache, ell_r, ta_tags_local)
+                        # PROP-75C (Fix 75-4): Ensure Step 1 async D2H finished and pre-stage block 0 before block loop!
+                        logm_kv_cache.wait_all_pending()
+                        logm_kv_cache.prefetch_block(0, self.device, h_ta.dtype)
                         try:
                             with active_token_tags_context(ta_tags_local):
                                 for blk_r in blocks_list:
@@ -6314,6 +6763,8 @@ class LifecyclePipeline:
                                     if capture_logm_now and blocks_list is not None:
                                         for blk_c in blocks_list:
                                             blk_c.attn._foundry_logm_kv_capture = None
+                                        if logm_kv_cache is not None:
+                                            logm_kv_cache.wait_all_pending()
                             finally:
                                 for h in snap_handles:
                                     h.remove()
@@ -6334,9 +6785,20 @@ class LifecyclePipeline:
                         if not skip_video_euler and dt_v > 0.0:
                             x_t_v = vid_rows[:, num_cond_vid:]
                             v_v = v_pred[:, num_cond_vid:].float()
+                            # PROP-76B (Fix 76-2): Strictly-gated zero-cost AB2-Video velocity extrapolation on final 2V+4A step!
+                            if (
+                                ab2_beta != 0.0
+                                and prev_v_v is not None
+                                and i == 1
+                                and float(vid_sigmas[i + 1].item()) <= 1e-6
+                            ):
+                                v_v_use = v_v + ab2_beta * (v_v - prev_v_v)
+                            else:
+                                v_v_use = v_v
+                            prev_v_v = v_v.detach()
                             # PROP-25B/C: Video-only 2nd-order x0_hat multistep + final-step Nyquist temporal residual damping
                             if ms_beta != 0.0 or nyq_lam > 0.0 or lafreq_lam != 0.0:
-                                x0_v = x_t_v + sigma_v * v_v
+                                x0_v = x_t_v + sigma_v * v_v_use
                                 x0_v_eff = x0_v
                                 if ms_beta != 0.0 and prev_x0_v is not None and i >= 1 and sigma_v > 1e-6:
                                     prev_dt_v = max(1e-4, float(vid_sigmas[i - 1].item() - vid_sigmas[i].item()))
@@ -6389,7 +6851,7 @@ class LifecyclePipeline:
                                     vid_rows[:, num_cond_vid:] = x0_v_eff
                                 prev_x0_v = x0_v.detach()
                             else:
-                                vid_rows[:, num_cond_vid:] = x_t_v + dt_v * v_v
+                                vid_rows[:, num_cond_vid:] = x_t_v + dt_v * v_v_use
                         a_v = a_pred[:, num_cond_aud:].float()
                         # PROP-12 + PROP-30B + PROP-43 (`Ada-mu_sil`, Fix 43-1/43-2): Energy-adaptive silence repulsion
                         has_gain = bool(self.config.audio_velocity_gain_schedule and i < len(self.config.audio_velocity_gain_schedule))

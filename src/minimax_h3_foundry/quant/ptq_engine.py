@@ -1358,6 +1358,131 @@ class QuantizedLinear(nn.Module):
             del y_aud
         return residual_3d
 
+    def forward_residual_add_from_hnd(
+        self,
+        x_hnd_4d: torch.Tensor,
+        s_start: int,
+        s_end: int,
+        residual_3d: torch.Tensor,
+        gate_tbl: torch.Tensor,
+        adaln_indices: torch.Tensor,
+        *,
+        tags: torch.Tensor | None = None,
+        lora_a_rot: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """PROP-75A (Fix 75-1): Direct HND `[1, H, S, 128]` -> `B4 -> Int32 + L2 LoRA + Gate + Residual` (0 permute HBM!).
+
+        Preserves 100% exact BF16 `Split-INT8 + AS-SVD v3 + BF16 LoRA` on protected audio rows `[a0:a1)`.
+        """
+        from minimax_h3_foundry.quant.triton_int8_epilogue import (
+            _B4_ROT_BUF_CACHE,
+            triton_hnd_b4_quant_int8,
+            triton_int32_lora_gate_res_add_inplace,
+            triton_residual_gate_add_inplace,
+        )
+
+        m_orig = int(s_end) - int(s_start)
+        can_fast = (
+            x_hnd_4d.is_cuda
+            and x_hnd_4d.ndim == 4
+            and int(x_hnd_4d.shape[0]) == 1
+            and int(x_hnd_4d.shape[3]) == 128
+            and (int(x_hnd_4d.shape[1]) % 2 == 0)
+            and (int(x_hnd_4d.shape[1]) * 128 == self.in_features)
+            and m_orig > 16
+            and self.cfg.convrot_kind == "b4_kronecker"
+            and int(self.cfg.rotation_block_size) == 256
+            and getattr(self, "_comfy_raw_format", None) != "w6a8_int8"
+            and (getattr(self, "_comfy_raw_format", None) == "w4p2_int8" or self.qweight.dtype == torch.int8)
+            and not self._lora_block_diag_3
+            and not bool(self._lora_adapters)
+            and (self.in_features % 256 == 0)
+            and hasattr(torch, "_int_mm")
+        )
+        a0, a1 = 0, 0
+        if can_fast and tags is not None and self.cfg.protect_audio_tokens and int(tags.numel()) == m_orig:
+            split = _get_cached_audio_split(tags, x_hnd_4d.device)
+            if split[0]:
+                if split[6]:
+                    a0, a1 = int(split[7]), int(split[8])
+                else:
+                    can_fast = False
+
+        if not can_fast:
+            x_3d = x_hnd_4d[:, :, s_start:s_end, :].permute(0, 2, 1, 3).reshape(1, m_orig, -1)
+            return self.forward_residual_add(x_3d, residual_3d, gate_tbl, adaln_indices, tags=tags)
+
+        dev = x_hnd_4d.device
+        dev_idx = int(dev.index or 0)
+        compute_dtype = x_hnd_4d.dtype if x_hnd_4d.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+        has_lora = self.lora_a_buf.numel() > 0 and self.lora_b_buf.numel() > 0
+        la_rot_use: torch.Tensor | None = None
+        if has_lora:
+            if lora_a_rot is not None:
+                la_rot_use = lora_a_rot
+            else:
+                la_rot_use = apply_convrot(
+                    self.lora_a_buf.to(device=dev, dtype=compute_dtype),
+                    block_size=self.cfg.rotation_block_size,
+                    kind=self.cfg.convrot_kind,
+                ).contiguous()
+
+        qx, xs, h_lora = triton_hnd_b4_quant_int8(x_hnd_4d, s_start, s_end, lora_a_rot=la_rot_use)
+        w_t = self._get_int8_weight_view(dev).t()
+        acc_i32 = torch._int_mm(qx, w_t)
+        del qx
+
+        ws_f = self.w_scale.to(device=dev, dtype=torch.float32)
+        if ws_f.ndim == 2 and ws_f.shape[1] == 1:
+            ws_f = ws_f.squeeze(-1)
+        bias_f = self.bias.to(device=dev, dtype=torch.float32) if self.bias is not None else None
+
+        lora_cur: torch.Tensor | None = None
+        if has_lora and h_lora is not None:
+            lb_c = self.lora_b_buf.to(device=dev, dtype=compute_dtype)
+            l_key = ("res_lora_out", dev_idx, max(4096, m_orig), self.out_features, compute_dtype)
+            l_buf = _B4_ROT_BUF_CACHE.get(l_key)
+            if l_buf is None or l_buf.device != dev or l_buf.shape[0] < m_orig:
+                l_buf = torch.empty((max(4096, m_orig), self.out_features), dtype=compute_dtype, device=dev)
+                _B4_ROT_BUF_CACHE[l_key] = l_buf
+            lora_cur = l_buf[:m_orig]
+            torch.mm(h_lora, lb_c.t(), out=lora_cur)
+            if abs(float(self._lora_buf_scale) - 1.0) > 1e-6:
+                lora_cur.mul_(float(self._lora_buf_scale))
+            del h_lora
+
+        triton_int32_lora_gate_res_add_inplace(
+            residual_3d[0],
+            acc_i32,
+            xs,
+            ws_f,
+            bias_f,
+            lora_cur,
+            gate_tbl,
+            adaln_indices,
+            m_valid=m_orig,
+            audio_span=(a0, a1) if a1 > a0 else None,
+        )
+        del acc_i32, xs
+
+        # Fix 75-1: Gather ONLY protected audio rows (<=307 rows, <0.02 ms) for exact Split-INT8 + AS-SVD v3 + BF16 LoRA!
+        if a1 > a0:
+            x_aud = (
+                x_hnd_4d[:, :, s_start + a0 : s_start + a1, :]
+                .permute(0, 2, 1, 3)
+                .reshape(1, a1 - a0, -1)
+                .to(compute_dtype)
+            )
+            if tags is not None:
+                with active_token_tags_context(tags[a0:a1]):
+                    y_aud = self(x_aud)
+            else:
+                y_aud = self(x_aud)
+            del x_aud
+            triton_residual_gate_add_inplace(residual_3d[:, a0:a1, :], y_aud, gate_tbl, adaln_indices[a0:a1])
+            del y_aud
+        return residual_3d
+
     def _cuda_split_int8_audio_mm(
         self,
         x_aud_2d: torch.Tensor,

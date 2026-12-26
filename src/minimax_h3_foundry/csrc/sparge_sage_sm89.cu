@@ -1,12 +1,7 @@
-// PROP-65A (Winner B_2CTA_smemQ_2stg): High-Occupancy Native SM89 CUDA `mma.sync` SpargeSage-H3 Kernel.
+// PROP-74A Candidate V3c: Zero-Spill (`STACK: 0`) `sparge_sage_sm89` (`2 CTAs/SM`, single-H2F PV!).
 //
-// - QK: `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` (660.6 TOPS INT8 IMMA)
-// - PV: `mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16` (660.6 TFLOPS Ada FP8-E4M3 FP16-acc!)
-// - Overflow-proof high-precision scaling: P_fp8 = P * 128.0 in [0, 128], V_fp8 = (V - mean) / (amax/7.5) in [-7.5, 7.5]
-//   => max |dot_64| <= 64 * 128 * 7.5 = 61,440 < 65,504 (mathematically zero FP16 overflow + 8x finer small-P resolution!).
-// - Zero-shuffle P->A packing via bijective 16-column permutation in V_fp8 (`k_orig = (j&1) | ((j&2)<<2) | ((j&12)>>1)`).
-// - 48 KB SRAM/CTA (16 KB Q + 2-stage x 16 KB K/V, XOR-swizzled for 0 bank conflicts) -> 2 CTAs/SM (16 warps/SM) on SM89!
-// - Measured on live RTX 4090 (H=56, S=37608, D=128): 60.5 ms @ keep=0.65 (vs 96.3 ms Triton), 25.4 ms @ keep=0.27 (vs 42.5 ms).
+// Kills `s_buf.f[0..3]` immediately after `nt=0..3` EX2 -> pack `p_reg[0]`, then computes `nt=4..7` EX2 ->
+// pack `p_reg[1]` (reduces peak live registers by 12+ -> `STACK: 0`!) while keeping v2.2.0's single-H2F PV loop!
 
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -15,20 +10,16 @@
 __device__ __forceinline__ void cp_async_cg_16(uint32_t smem_addr, const void* gmem_ptr) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gmem_ptr));
 }
-
 __device__ __forceinline__ void cp_async_commit_group() {
     asm volatile("cp.async.commit_group;\n" ::);
 }
-
 template <int N>
 __device__ __forceinline__ void cp_async_wait_group() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
 }
-
 __device__ __forceinline__ uint32_t cvta_smem(const void* ptr) {
     return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
 }
-
 __device__ __forceinline__ void ldmatrix_x4(
     uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t smem_addr
 ) {
@@ -38,7 +29,6 @@ __device__ __forceinline__ void ldmatrix_x4(
         : "r"(smem_addr)
     );
 }
-
 __device__ __forceinline__ void mma_m16n8k32_s32_s8(
     int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -51,7 +41,6 @@ __device__ __forceinline__ void mma_m16n8k32_s32_s8(
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
     );
 }
-
 __device__ __forceinline__ void mma_m16n8k32_f16_e4m3(
     uint32_t& d0, uint32_t& d1,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -65,35 +54,30 @@ __device__ __forceinline__ void mma_m16n8k32_f16_e4m3(
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(c0), "r"(c1)
     );
 }
-
 __device__ __forceinline__ uint16_t cvt_f32x2_to_e4m3x2(float lo, float hi) {
     uint16_t out;
     asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(out) : "f"(hi), "f"(lo));
     return out;
 }
-
 __device__ __forceinline__ uint32_t pack_f32x4_to_e4m3x4(float v0, float v1, float v2, float v3) {
     uint16_t lo = cvt_f32x2_to_e4m3x2(v0, v1);
     uint16_t hi = cvt_f32x2_to_e4m3x2(v2, v3);
     return (static_cast<uint32_t>(hi) << 16) | static_cast<uint32_t>(lo);
 }
-
 __device__ __forceinline__ float fast_exp2(float x) {
     float r;
     asm volatile("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(r) : "f"(x));
     return r;
 }
-
 __device__ __forceinline__ uint32_t k_swiz_off(int row, int c16) {
     return static_cast<uint32_t>((row << 7) | ((c16 ^ (row & 7)) << 4));
 }
-
 __device__ __forceinline__ uint32_t v_swiz_off(int row, int c16) {
     return static_cast<uint32_t>((row << 6) | ((c16 ^ ((row >> 1) & 3)) << 4));
 }
 
 template <int OUT_IS_BF16, int USE_RAGGED>
-__device__ __forceinline__ void sparge_sage_sm89_fwd_impl(
+__device__ __forceinline__ void sparge_sage_sm89_v3c_fwd_impl(
     const int8_t* __restrict__ Q,
     const int8_t* __restrict__ K,
     const uint8_t* __restrict__ V_fp8,
@@ -104,21 +88,10 @@ __device__ __forceinline__ void sparge_sage_sm89_fwd_impl(
     const int32_t* __restrict__ KV_IDX,
     const int32_t* __restrict__ KV_CNT,
     void* __restrict__ Out,
-    int64_t stride_oz,
-    int64_t stride_oh,
-    int64_t stride_on,
-    int64_t stride_iz,
-    int64_t stride_ih,
-    int64_t stride_im,
-    int64_t stride_cz,
-    int64_t stride_ch,
-    int qo_len,
-    int kv_len,
-    int n_q_blk,
-    int n_k_blk,
-    int keep_k,
-    int H,
-    int num_kv_groups
+    int64_t stride_oz, int64_t stride_oh, int64_t stride_on,
+    int64_t stride_iz, int64_t stride_ih, int64_t stride_im,
+    int64_t stride_cz, int64_t stride_ch,
+    int qo_len, int kv_len, int n_q_blk, int n_k_blk, int keep_k, int H, int num_kv_groups
 ) {
     const int start_m = blockIdx.x;
     const int off_h   = blockIdx.y;
@@ -138,13 +111,11 @@ __device__ __forceinline__ void sparge_sage_sm89_fwd_impl(
         ? KV_CNT[static_cast<int64_t>(off_z) * stride_cz + static_cast<int64_t>(off_h) * stride_ch + start_m]
         : keep_k;
 
-    // 48 KB SRAM/CTA: 16 KB Q + 2 stages x 16 KB (8 KB K + 8 KB V) -> 2 CTAs/SM on SM89!
     __shared__ __align__(128) uint8_t smem_q[128 * 128];
     __shared__ __align__(128) uint8_t smem_kv[2 * 16384];
     const uint32_t sq_base = cvta_smem(&smem_q[0]);
     const uint32_t skv_base = cvta_smem(&smem_kv[0]);
 
-    // Async load Q[128, 128] into smem_q (overlaps with stage-0 KV prefetch!)
     {
         const int8_t* Q_ptr = Q + (bh_q * (static_cast<int64_t>(n_q_blk) * 128) + static_cast<int64_t>(start_m) * 128) * 128;
         const int r0 = tid >> 3;
@@ -173,10 +144,7 @@ __device__ __forceinline__ void sparge_sage_sm89_fwd_impl(
     float o_acc[16][4];
     #pragma unroll
     for (int d = 0; d < 16; ++d) {
-        o_acc[d][0] = 0.0f;
-        o_acc[d][1] = 0.0f;
-        o_acc[d][2] = 0.0f;
-        o_acc[d][3] = 0.0f;
+        o_acc[d][0] = 0.0f; o_acc[d][1] = 0.0f; o_acc[d][2] = 0.0f; o_acc[d][3] = 0.0f;
     }
 
     auto prefetch_kv = [&](int stg, int blk) __attribute__((always_inline)) {
@@ -192,9 +160,7 @@ __device__ __forceinline__ void sparge_sage_sm89_fwd_impl(
         cp_async_commit_group();
     };
 
-    if (eff_keep > 0) {
-        prefetch_kv(0, idx_ptr[0]);
-    }
+    if (eff_keep > 0) prefetch_kv(0, idx_ptr[0]);
 
     const int q_row_ld = warp_id * 16 + (lane_id & 15);
     const int q_c16_sub = (lane_id >> 4);
@@ -216,17 +182,10 @@ __device__ __forceinline__ void sparge_sage_sm89_fwd_impl(
         const uint32_t sb = skv_base + static_cast<uint32_t>(stg) * 16384u;
         const int blk_n = idx_ptr[idx];
 
-        // 1. QK = Q_int8 [16, 128] @ K_int8 [64, 128]^T -> S[8][4]
-        union {
-            int32_t i[8][4];
-            float f[8][4];
-        } s_buf;
+        union { int32_t i[8][4]; float f[8][4]; } s_buf;
         #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
-            s_buf.i[nt][0] = 0;
-            s_buf.i[nt][1] = 0;
-            s_buf.i[nt][2] = 0;
-            s_buf.i[nt][3] = 0;
+            s_buf.i[nt][0] = 0; s_buf.i[nt][1] = 0; s_buf.i[nt][2] = 0; s_buf.i[nt][3] = 0;
         }
         #pragma unroll
         for (int kc = 0; kc < 4; ++kc) {
@@ -248,7 +207,6 @@ __device__ __forceinline__ void sparge_sage_sm89_fwd_impl(
             }
         }
 
-        // 2. Rescale QK + optional tail OOB mask + Online Softmax in registers
         const float qk_scale = q_scale * K_scale_base[blk_n];
         const bool is_tail = (blk_n == last_k_blk) && (tail_valid < 64);
 
@@ -284,7 +242,6 @@ __device__ __forceinline__ void sparge_sage_sm89_fwd_impl(
 
         const float m_new0 = fmaxf(m_i0, row_max0);
         const float m_new1 = fmaxf(m_i1, row_max1);
-        // PROP-70 (Fix 70-1): Warp-guarded o_acc rescale skips ~75-85% of FP32 FMULs on sparse blocks (0 extra regs!).
         const unsigned need_r0 = __any_sync(0xffffffffu, m_new0 > m_i0);
         const unsigned need_r1 = __any_sync(0xffffffffu, m_new1 > m_i1);
         const float alpha0 = need_r0 ? fast_exp2(m_i0 - m_new0) : 1.0f;
@@ -292,68 +249,61 @@ __device__ __forceinline__ void sparge_sage_sm89_fwd_impl(
         m_i0 = m_new0;
         m_i1 = m_new1;
 
-        const float m_shift0 = m_new0 - 7.0f; // fuses * 128.0f into exp2!
+        const float m_shift0 = m_new0 - 7.0f;
         const float m_shift1 = m_new1 - 7.0f;
         float l_ij0 = 0.0f;
         float l_ij1 = 0.0f;
-        if (!is_tail) {
-            #pragma unroll
-            for (int nt = 0; nt < 8; ++nt) {
-                s_buf.f[nt][0] = fast_exp2(s_buf.f[nt][0] - m_shift0);
-                s_buf.f[nt][1] = fast_exp2(s_buf.f[nt][1] - m_shift0);
-                s_buf.f[nt][2] = fast_exp2(s_buf.f[nt][2] - m_shift1);
-                s_buf.f[nt][3] = fast_exp2(s_buf.f[nt][3] - m_shift1);
-                l_ij0 += s_buf.f[nt][0] + s_buf.f[nt][1];
-                l_ij1 += s_buf.f[nt][2] + s_buf.f[nt][3];
-            }
-        } else {
-            #pragma unroll
-            for (int nt = 0; nt < 8; ++nt) {
-                const int c0 = nt * 8 + tid_in_grp * 2;
-                const int c1 = c0 + 1;
-                s_buf.f[nt][0] = (c0 < tail_valid) ? fast_exp2(s_buf.f[nt][0] - m_shift0) : 0.0f;
-                s_buf.f[nt][1] = (c1 < tail_valid) ? fast_exp2(s_buf.f[nt][1] - m_shift0) : 0.0f;
-                s_buf.f[nt][2] = (c0 < tail_valid) ? fast_exp2(s_buf.f[nt][2] - m_shift1) : 0.0f;
-                s_buf.f[nt][3] = (c1 < tail_valid) ? fast_exp2(s_buf.f[nt][3] - m_shift1) : 0.0f;
-                l_ij0 += s_buf.f[nt][0] + s_buf.f[nt][1];
-                l_ij1 += s_buf.f[nt][2] + s_buf.f[nt][3];
-            }
-        }
-        l_ij0 += __shfl_xor_sync(0xffffffff, l_ij0, 1);
-        l_ij0 += __shfl_xor_sync(0xffffffff, l_ij0, 2);
-        l_ij1 += __shfl_xor_sync(0xffffffff, l_ij1, 1);
-        l_ij1 += __shfl_xor_sync(0xffffffff, l_ij1, 2);
-
-        l_i0 = l_i0 * alpha0 + l_ij0;
-        l_i1 = l_i1 * alpha1 + l_ij1;
-
-        if (need_r0) {
-            #pragma unroll
-            for (int d = 0; d < 16; ++d) {
-                o_acc[d][0] *= alpha0;
-                o_acc[d][1] *= alpha0;
-            }
-        }
-        if (need_r1) {
-            #pragma unroll
-            for (int d = 0; d < 16; ++d) {
-                o_acc[d][2] *= alpha1;
-                o_acc[d][3] *= alpha1;
-            }
-        }
-
-        // 3. Zero-shuffle P -> FP8-E4M3 packing (`s_buf.f` is ALREADY in [0, 128]!)
         uint32_t p_reg[2][4];
+
+        // Pack kc=0 IMMEDIATELY after nt=0..3 to kill s_buf[0..3] early -> STACK: 0!
         #pragma unroll
         for (int kc = 0; kc < 2; ++kc) {
             const int b = kc * 4;
+            if (!is_tail) {
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    s_buf.f[b + nt][0] = fast_exp2(s_buf.f[b + nt][0] - m_shift0);
+                    s_buf.f[b + nt][1] = fast_exp2(s_buf.f[b + nt][1] - m_shift0);
+                    s_buf.f[b + nt][2] = fast_exp2(s_buf.f[b + nt][2] - m_shift1);
+                    s_buf.f[b + nt][3] = fast_exp2(s_buf.f[b + nt][3] - m_shift1);
+                    l_ij0 += s_buf.f[b + nt][0] + s_buf.f[b + nt][1];
+                    l_ij1 += s_buf.f[b + nt][2] + s_buf.f[b + nt][3];
+                }
+            } else {
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int c0 = (b + nt) * 8 + tid_in_grp * 2;
+                    const int c1 = c0 + 1;
+                    s_buf.f[b + nt][0] = (c0 < tail_valid) ? fast_exp2(s_buf.f[b + nt][0] - m_shift0) : 0.0f;
+                    s_buf.f[b + nt][1] = (c1 < tail_valid) ? fast_exp2(s_buf.f[b + nt][1] - m_shift0) : 0.0f;
+                    s_buf.f[b + nt][2] = (c0 < tail_valid) ? fast_exp2(s_buf.f[b + nt][2] - m_shift1) : 0.0f;
+                    s_buf.f[b + nt][3] = (c1 < tail_valid) ? fast_exp2(s_buf.f[b + nt][3] - m_shift1) : 0.0f;
+                    l_ij0 += s_buf.f[b + nt][0] + s_buf.f[b + nt][1];
+                    l_ij1 += s_buf.f[b + nt][2] + s_buf.f[b + nt][3];
+                }
+            }
             p_reg[kc][0] = pack_f32x4_to_e4m3x4(s_buf.f[b][0], s_buf.f[b][1], s_buf.f[b + 1][0], s_buf.f[b + 1][1]);
             p_reg[kc][1] = pack_f32x4_to_e4m3x4(s_buf.f[b][2], s_buf.f[b][3], s_buf.f[b + 1][2], s_buf.f[b + 1][3]);
             p_reg[kc][2] = pack_f32x4_to_e4m3x4(s_buf.f[b + 2][0], s_buf.f[b + 2][1], s_buf.f[b + 3][0], s_buf.f[b + 3][1]);
             p_reg[kc][3] = pack_f32x4_to_e4m3x4(s_buf.f[b + 2][2], s_buf.f[b + 2][3], s_buf.f[b + 3][2], s_buf.f[b + 3][3]);
         }
 
-        // 4. PV = P_fp8 [16, 64] @ V_fp8 [128, 64]^T via 660.6 TFLOPS SM89 FP8-E4M3 f16-acc MMA!
+        l_ij0 += __shfl_xor_sync(0xffffffff, l_ij0, 1);
+        l_ij0 += __shfl_xor_sync(0xffffffff, l_ij0, 2);
+        l_ij1 += __shfl_xor_sync(0xffffffff, l_ij1, 1);
+        l_ij1 += __shfl_xor_sync(0xffffffff, l_ij1, 2);
+        l_i0 = l_i0 * alpha0 + l_ij0;
+        l_i1 = l_i1 * alpha1 + l_ij1;
+
+        if (need_r0) {
+            #pragma unroll
+            for (int d = 0; d < 16; ++d) { o_acc[d][0] *= alpha0; o_acc[d][1] *= alpha0; }
+        }
+        if (need_r1) {
+            #pragma unroll
+            for (int d = 0; d < 16; ++d) { o_acc[d][2] *= alpha1; o_acc[d][3] *= alpha1; }
+        }
+
         const uint32_t sv = sb + 8192u;
         #pragma unroll
         for (int dt2 = 0; dt2 < 8; ++dt2) {
@@ -370,27 +320,17 @@ __device__ __forceinline__ void sparge_sage_sm89_fwd_impl(
             const float2 f1_a = __half22float2(*reinterpret_cast<const __half2*>(&d1_a));
             const float2 f0_b = __half22float2(*reinterpret_cast<const __half2*>(&d0_b));
             const float2 f1_b = __half22float2(*reinterpret_cast<const __half2*>(&d1_b));
-
-            const int dt_a = dt2 * 2;
-            const int dt_b = dt_a + 1;
-            o_acc[dt_a][0] += f0_a.x;
-            o_acc[dt_a][1] += f0_a.y;
-            o_acc[dt_a][2] += f1_a.x;
-            o_acc[dt_a][3] += f1_a.y;
-            o_acc[dt_b][0] += f0_b.x;
-            o_acc[dt_b][1] += f0_b.y;
-            o_acc[dt_b][2] += f1_b.x;
-            o_acc[dt_b][3] += f1_b.y;
+            const int dt_a = dt2 * 2, dt_b = dt_a + 1;
+            o_acc[dt_a][0] += f0_a.x; o_acc[dt_a][1] += f0_a.y; o_acc[dt_a][2] += f1_a.x; o_acc[dt_a][3] += f1_a.y;
+            o_acc[dt_b][0] += f0_b.x; o_acc[dt_b][1] += f0_b.y; o_acc[dt_b][2] += f1_b.x; o_acc[dt_b][3] += f1_b.y;
         }
         __syncthreads();
     }
 
-    // 5. Epilogue: O = (o_acc / l_i) * v_scale + v_mean -> coalesced 32-bit bf16x2/fp16x2 store
     const float inv_l0 = (l_i0 > 0.0f) ? (1.0f / l_i0) : 0.0f;
     const float inv_l1 = (l_i1 > 0.0f) ? (1.0f / l_i1) : 0.0f;
     const float* vm_ptr = V_mean + bh_kv * 128;
     const float* vs_ptr = V_scale + bh_kv * 128;
-
     const int q_row0 = start_m * 128 + warp_id * 16 + group_id;
     const int q_row1 = q_row0 + 8;
     const int64_t o_base_bh = static_cast<int64_t>(off_z) * stride_oz + static_cast<int64_t>(off_h) * stride_oh;
@@ -433,71 +373,56 @@ __device__ __forceinline__ void sparge_sage_sm89_fwd_impl(
 extern "C" __global__ __launch_bounds__(256, 2)
 void sparge_sage_sm89_fwd_bf16_fixed(
     const int8_t* Q, const int8_t* K, const uint8_t* V_fp8,
-    const float* V_mean, const float* V_scale,
-    const float* Q_scale, const float* K_scale,
+    const float* V_mean, const float* V_scale, const float* Q_scale, const float* K_scale,
     const int32_t* KV_IDX, const int32_t* KV_CNT, void* Out,
     int64_t stride_oz, int64_t stride_oh, int64_t stride_on,
     int64_t stride_iz, int64_t stride_ih, int64_t stride_im,
     int64_t stride_cz, int64_t stride_ch,
     int qo_len, int kv_len, int n_q_blk, int n_k_blk, int keep_k, int H, int num_kv_groups
 ) {
-    sparge_sage_sm89_fwd_impl<1, 0>(
-        Q, K, V_fp8, V_mean, V_scale, Q_scale, K_scale, KV_IDX, KV_CNT, Out,
+    sparge_sage_sm89_v3c_fwd_impl<1, 0>(Q, K, V_fp8, V_mean, V_scale, Q_scale, K_scale, KV_IDX, KV_CNT, Out,
         stride_oz, stride_oh, stride_on, stride_iz, stride_ih, stride_im, stride_cz, stride_ch,
-        qo_len, kv_len, n_q_blk, n_k_blk, keep_k, H, num_kv_groups
-    );
+        qo_len, kv_len, n_q_blk, n_k_blk, keep_k, H, num_kv_groups);
 }
-
 extern "C" __global__ __launch_bounds__(256, 2)
 void sparge_sage_sm89_fwd_bf16_ragged(
     const int8_t* Q, const int8_t* K, const uint8_t* V_fp8,
-    const float* V_mean, const float* V_scale,
-    const float* Q_scale, const float* K_scale,
+    const float* V_mean, const float* V_scale, const float* Q_scale, const float* K_scale,
     const int32_t* KV_IDX, const int32_t* KV_CNT, void* Out,
     int64_t stride_oz, int64_t stride_oh, int64_t stride_on,
     int64_t stride_iz, int64_t stride_ih, int64_t stride_im,
     int64_t stride_cz, int64_t stride_ch,
     int qo_len, int kv_len, int n_q_blk, int n_k_blk, int keep_k, int H, int num_kv_groups
 ) {
-    sparge_sage_sm89_fwd_impl<1, 1>(
-        Q, K, V_fp8, V_mean, V_scale, Q_scale, K_scale, KV_IDX, KV_CNT, Out,
+    sparge_sage_sm89_v3c_fwd_impl<1, 1>(Q, K, V_fp8, V_mean, V_scale, Q_scale, K_scale, KV_IDX, KV_CNT, Out,
         stride_oz, stride_oh, stride_on, stride_iz, stride_ih, stride_im, stride_cz, stride_ch,
-        qo_len, kv_len, n_q_blk, n_k_blk, keep_k, H, num_kv_groups
-    );
+        qo_len, kv_len, n_q_blk, n_k_blk, keep_k, H, num_kv_groups);
 }
-
 extern "C" __global__ __launch_bounds__(256, 2)
 void sparge_sage_sm89_fwd_fp16_fixed(
     const int8_t* Q, const int8_t* K, const uint8_t* V_fp8,
-    const float* V_mean, const float* V_scale,
-    const float* Q_scale, const float* K_scale,
+    const float* V_mean, const float* V_scale, const float* Q_scale, const float* K_scale,
     const int32_t* KV_IDX, const int32_t* KV_CNT, void* Out,
     int64_t stride_oz, int64_t stride_oh, int64_t stride_on,
     int64_t stride_iz, int64_t stride_ih, int64_t stride_im,
     int64_t stride_cz, int64_t stride_ch,
     int qo_len, int kv_len, int n_q_blk, int n_k_blk, int keep_k, int H, int num_kv_groups
 ) {
-    sparge_sage_sm89_fwd_impl<0, 0>(
-        Q, K, V_fp8, V_mean, V_scale, Q_scale, K_scale, KV_IDX, KV_CNT, Out,
+    sparge_sage_sm89_v3c_fwd_impl<0, 0>(Q, K, V_fp8, V_mean, V_scale, Q_scale, K_scale, KV_IDX, KV_CNT, Out,
         stride_oz, stride_oh, stride_on, stride_iz, stride_ih, stride_im, stride_cz, stride_ch,
-        qo_len, kv_len, n_q_blk, n_k_blk, keep_k, H, num_kv_groups
-    );
+        qo_len, kv_len, n_q_blk, n_k_blk, keep_k, H, num_kv_groups);
 }
-
 extern "C" __global__ __launch_bounds__(256, 2)
 void sparge_sage_sm89_fwd_fp16_ragged(
     const int8_t* Q, const int8_t* K, const uint8_t* V_fp8,
-    const float* V_mean, const float* V_scale,
-    const float* Q_scale, const float* K_scale,
+    const float* V_mean, const float* V_scale, const float* Q_scale, const float* K_scale,
     const int32_t* KV_IDX, const int32_t* KV_CNT, void* Out,
     int64_t stride_oz, int64_t stride_oh, int64_t stride_on,
     int64_t stride_iz, int64_t stride_ih, int64_t stride_im,
     int64_t stride_cz, int64_t stride_ch,
     int qo_len, int kv_len, int n_q_blk, int n_k_blk, int keep_k, int H, int num_kv_groups
 ) {
-    sparge_sage_sm89_fwd_impl<0, 1>(
-        Q, K, V_fp8, V_mean, V_scale, Q_scale, K_scale, KV_IDX, KV_CNT, Out,
+    sparge_sage_sm89_v3c_fwd_impl<0, 1>(Q, K, V_fp8, V_mean, V_scale, Q_scale, K_scale, KV_IDX, KV_CNT, Out,
         stride_oz, stride_oh, stride_on, stride_iz, stride_ih, stride_im, stride_cz, stride_ch,
-        qo_len, kv_len, n_q_blk, n_k_blk, keep_k, H, num_kv_groups
-    );
+        qo_len, kv_len, n_q_blk, n_k_blk, keep_k, H, num_kv_groups);
 }

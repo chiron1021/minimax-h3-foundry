@@ -1416,18 +1416,40 @@ class QuantizedLinear(nn.Module):
         dev_idx = int(dev.index or 0)
         compute_dtype = x_hnd_4d.dtype if x_hnd_4d.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
         has_lora = self.lora_a_buf.numel() > 0 and self.lora_b_buf.numel() > 0
-        la_rot_use: torch.Tensor | None = None
-        if has_lora:
-            if lora_a_rot is not None:
-                la_rot_use = lora_a_rot
-            else:
-                la_rot_use = apply_convrot(
-                    self.lora_a_buf.to(device=dev, dtype=compute_dtype),
-                    block_size=self.cfg.rotation_block_size,
-                    kind=self.cfg.convrot_kind,
-                ).contiguous()
 
-        qx, xs, h_lora = triton_hnd_b4_quant_int8(x_hnd_4d, s_start, s_end, lora_a_rot=la_rot_use)
+        from minimax_h3_foundry.quant.dit_epilogue_sm89 import is_dit_epilogue_sm89_available, sm89_dit_hnd_b4_int8
+
+        use_sm89_hnd = (
+            self.in_features == 7168
+            and int(x_hnd_4d.shape[1]) == 56
+            and int(x_hnd_4d.shape[3]) == 128
+            and x_hnd_4d.stride(-1) == 1
+            and x_hnd_4d.dtype == compute_dtype
+            and is_dit_epilogue_sm89_available(dev)
+        )
+
+        x_nhd_sm89: torch.Tensor | None = None
+        h_lora: torch.Tensor | None = None
+        if use_sm89_hnd:
+            # PROP-77B (Fix 77-2): Single-pass coalesced SM89 CUDA HND->NHD (`x_nhd`) + B4 + INT8 (4.01x, bit-exact!)
+            # Transient x_nhd allocation via PyTorch caching allocator avoids +56 MiB persistent peak VRAM on 6 GB laptops!
+            x_nhd_sm89, qx, xs = sm89_dit_hnd_b4_int8(x_hnd_4d, s_start, s_end, x_nhd_buf=None)
+            if has_lora:
+                la_c = self.lora_a_buf.to(device=dev, dtype=compute_dtype)
+                h_lora = F.linear(x_nhd_sm89, la_c)
+        else:
+            la_rot_use: torch.Tensor | None = None
+            if has_lora:
+                if lora_a_rot is not None:
+                    la_rot_use = lora_a_rot
+                else:
+                    la_rot_use = apply_convrot(
+                        self.lora_a_buf.to(device=dev, dtype=compute_dtype),
+                        block_size=self.cfg.rotation_block_size,
+                        kind=self.cfg.convrot_kind,
+                    ).contiguous()
+            qx, xs, h_lora = triton_hnd_b4_quant_int8(x_hnd_4d, s_start, s_end, lora_a_rot=la_rot_use)
+
         w_t = self._get_int8_weight_view(dev).t()
         acc_i32 = torch._int_mm(qx, w_t)
         del qx
@@ -1465,14 +1487,17 @@ class QuantizedLinear(nn.Module):
         )
         del acc_i32, xs
 
-        # Fix 75-1: Gather ONLY protected audio rows (<=307 rows, <0.02 ms) for exact Split-INT8 + AS-SVD v3 + BF16 LoRA!
+        # Fix 75-1 + Fix 77-2: Exact BF16 Split-INT8 + AS-SVD v3 + BF16 LoRA on protected audio rows (reuse x_nhd!)
         if a1 > a0:
-            x_aud = (
-                x_hnd_4d[:, :, s_start + a0 : s_start + a1, :]
-                .permute(0, 2, 1, 3)
-                .reshape(1, a1 - a0, -1)
-                .to(compute_dtype)
-            )
+            if x_nhd_sm89 is not None:
+                x_aud = x_nhd_sm89[a0:a1].unsqueeze(0)
+            else:
+                x_aud = (
+                    x_hnd_4d[:, :, s_start + a0 : s_start + a1, :]
+                    .permute(0, 2, 1, 3)
+                    .reshape(1, a1 - a0, -1)
+                    .to(compute_dtype)
+                )
             if tags is not None:
                 with active_token_tags_context(tags[a0:a1]):
                     y_aud = self(x_aud)

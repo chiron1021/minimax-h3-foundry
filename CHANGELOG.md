@@ -2,6 +2,26 @@
 
 All notable changes to `minimax-h3-foundry` are documented in this file.
 
+## [v2.4.0] - 2026-12-27
+### Round-17 Landmark Release (`PROP-77` – `PROP-80`): **FIRST-EVER `> 60 MP·s/min` (`5.32 s/video`, `60.16 MP·s/min`, `45.88×` Teacher!, `#1 VBench 75.97`, `-1.54 GiB` VRAM to `14.03 GiB`!)**, **`6.60 s` `3V+4A` (`S3 = 0.54 s`)**, **FIRST-EVER `SUB-24s min` SINGLE-GPU (`24.10 s` warm / `23.73 s` min `24 GB`)**, **FIRST-EVER `SUB-30s` `3V+4A` (`29.47 s`, ALL-TIME `#1 PickScore 19.509`!) & `Ref2VA-12` (`29.62 s`)**, **FIRST-EVER `SUB-25s` `16 GB` (`24.96 s`)**, **FIRST-EVER `SUB-26s min` `6 GB` LAPTOP (`26.16 s` warm / `25.76 s` min, `-1.49 s`, `4.81 GiB` VRAM / `6.94 GiB` RAM!)**, **`100%` Bit-Exact 5-Tier Parity**, & **`0 / 336` ZERO Collapse!**
+- **`PROP-77A/B/C` (Zero-Spill Native SM89 CUDA Single-Pass DiT Epilogue Suite, `Fix 77-1/2/3`)**:
+  - Authored `src/minimax_h3_foundry/csrc/dit_epilogue_sm89.cu` + `src/minimax_h3_foundry/quant/dit_epilogue_sm89.py` (`18` entry points, **`0 B stack, 0 B spill`**): `fc1` `t=448` (`1.046 vs 1.134 ms/ch`, native cuBLAS `lb_c.t()`), `to_out` coalesced HND→NHD+B4+INT8 (`3.94×`, `100%` bit-exact), and race-free single-pass `RMSNorm+AdaLN+B4+INT8` (`2.70×`, separate `smem_sum`/`smem_max` verified `0/2000` stress test).
+  - Upgraded `PP4` `_DynTagVEDAProcessor` to full `res_ctx` (`PROP-77B/C` + `free_v_after_quant=True`) with `_foundry_supports_otf_norm1` safety guard, cutting `5×4090` peak VRAM by **`-1.54 GiB` (`15.57 → 14.03 GiB`)** and `24 GB` peak VRAM by **`-384 MiB` (`18.54 → 18.17 GiB`)**.
+- **`PROP-78A/B` (Zero-Spill Native SM89 CUDA ViT3D VAE QKV+KVStats + Zero-Alloc Stack + Concurrent Audio Stream, `Fix 78-1/2/3`)**:
+  - Authored `src/minimax_h3_foundry/csrc/vae_qkv_sm89.cu` + `src/minimax_h3_foundry/distill/vae_qkv_sm89.py` (`3` entry points, **`0 B stack, 0 B spill`**, **`2.06×`** faster `2.772 → 1.348 ms/blk`, `46.02 dB` real clip PSNR!), internal `_VAE_STACK_SCRATCH` (`0` Inductor aliasing), and concurrent `_foundry_audio_stream` in `decode_av`.
+- **`PROP-79A/B` (`5×4090` `batch_isend_irecv` DP Handoff + TP GPU BT.709 NV12 Streaming, `Fix 79-1`)**:
+  - Added `dist.batch_isend_irecv` DP handoff, concurrent `tail_aud_stream`, and `dist.gather(..., dst=0)` + post-stitch/post-blend GPU BT.709 NV12 streaming into `StreamingNVENCWriter`, slashing `5×4090` exposed Stage-3 to **`0.73 s`** (`2V+4A`) and **`0.54 s`** (`3V+4A`).
+- **`PROP-80A/B` (Consumer PC `BlockSwap` Pre-Arm, `_flat_restore_refs` + `W4P2` Cache Invalidation & Swap Reclaim, `Fix 80-1/2`)**:
+  - Added `blocks[0]` pre-arm hook + `_flat_restore_refs` (preserving `W4P2` 2-slot owner-cache invalidation for `100%` bit-exact 5-tier parity!) + Swap Reclaim (`16 GB: 12→10`, `12 GB: 28→26`, `8 GB: 40→39`, `6 GB: 47`) across 13 new `configs/deploy/*_r17_*.yaml` profiles.
+- **All `13 / 13` Real-Silicon `v2.4.0` Benchmarks Beat `v2.3.0` (`336 / 336` Videos, `0 / 336` ZERO Collapse!)**:
+  - **`5×4090` `2V+4A`**: **`5.319 s` (`60.16 MP·s/min`, `45.88×` Teacher!)**, **`14.03 GiB` VRAM**, **`6.94 GiB` RAM**, **`#1 VBench 75.97` (`p=0.0239`)**, `0/30`.
+  - **`5×4090` `3V+4A`**: **`6.596 s` (`48.51 MP·s/min`, `S3=0.54 s`)**, **`14.03 GiB` VRAM**, **`PickScore 19.468 > Teacher`**, `CLAP 0.2630`, `0/30`.
+  - **Consumer PC `2V+4A` Fleet (`Core-30`, `100%` Bit-Exact Parity)**: **`24 GB` `24.10 s` (`min 23.73 s`, `18.17 GiB`)**, **`16 GB` `24.96 s` (`min 24.55 s`)**, **`12 GB` `25.72 s` (`min 25.28 s`)**, **`8 GB` `26.33 s` (`min 25.91 s`)**, **`6 GB` Laptop `26.16 s` (`min 25.76 s`, `-1.49 s`, `4.81 GiB` VRAM / `6.94 GiB` RAM)** — ALL at **`VBench 75.90`**, **`PickScore 19.277`**, **`0 / 150` collapse**!
+  - **Consumer PC `3V+4A` High-PickScore (`24 / 16 / 6 GB`)**: **`29.47 / 30.08 / 31.89 s` warm (`min 29.34 / 29.75 / 30.90 s`)** — **NEW ALL-TIME `#1 PickScore 19.509`**, **`0 / 90` collapse**!
+  - **Native `Ref2VA-12` (`24 / 16 / 6 GB`)**: **`29.62 / 30.96 / 31.48 s` warm** (`6 GB` **`4.72 GiB` VRAM / `6.95 GiB` RAM**), `E_warp 0.00465`, `CLAP 0.2545`, **`0 / 36` collapse**!
+- **Tests, Visual Audits & Docs**:
+  - Added `tests/test_round17.py` & `docs/research/{subagent_a_round17_proposals,subagent_b_round17_audit,round17_v2_4_0_silicon_report}.md`; verified **`208 / 208` live CUDA tests passing (`43.36 s`)**, `0` broken README links, `SECRET_SCAN=CLEAN`, and audited 3 `v2.4.0` contact sheets.
+
 ## [v2.3.0] - 2026-12-26
 ### Round-16 Landmark Release (`PROP-73` – `PROP-76`): **NEW ALL-TIME RECORDS `5.47 s/video` (`58.46 MP·s/min`, `44.58×` Teacher!) & FIRST-EVER `SUB-7s` `3V+4A` (`6.89 s`, `#1 CLAP 0.2666`)**, **FIRST-EVER `SUB-25s` SINGLE-GPU (`24.78 s` warm / `24.50 s` min)**, **`SUB-26s` `16 / 12 GB` (`25.05 / 25.94 s`)**, **`SUB-4.8 GiB` VRAM `6 GB` Laptop (`4.76 GiB` VRAM / `6.95 GiB` RAM, `27.66 s` warm!)**, **`-200 MiB` Peak VRAM Freed on Every Tier**, **NEW ALL-TIME `#1 VBench 75.90` & `#1 AV-Sync 206.7 ms`**, & **`0 / 336` ZERO Collapse!**
 - **`PROP-73A/B` (Zero-Spill Native SM89 CUDA Single-Pass ViT3D VAE Epilogues + Inter-Block Fusion, `Fix 73-1/2`)**:

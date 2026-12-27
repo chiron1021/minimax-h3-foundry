@@ -164,6 +164,8 @@ def sm89_vae_i32_swiglu_b4_int8(
     bias: torch.Tensor | None,
     *,
     m_orig: int | None = None,
+    q_out_buf: torch.Tensor | None = None,
+    s_out_buf: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """PROP-73A (Fix 73-1): Single-pass register-resident `Int32 -> SwiGLU -> B4^{⊗4} -> INT8` (`K_mid = 8192`)."""
     m_pad, n_full = int(acc_i32.shape[0]), int(acc_i32.shape[1])
@@ -181,8 +183,14 @@ def sm89_vae_i32_swiglu_b4_int8(
     has_bias = bias is not None
     b_ptr = bias.reshape(-1).contiguous() if has_bias else ws
 
-    q_out = torch.empty((m_pad, k_mid), dtype=torch.int8, device=dev)
-    s_out = torch.empty((m_pad,), dtype=torch.float32, device=dev)
+    if q_out_buf is not None and q_out_buf.device == dev and q_out_buf.dtype == torch.int8 and q_out_buf.shape[0] >= m_pad and q_out_buf.shape[1] == k_mid:
+        q_out = q_out_buf[:m_pad]
+    else:
+        q_out = torch.empty((m_pad, k_mid), dtype=torch.int8, device=dev)
+    if s_out_buf is not None and s_out_buf.device == dev and s_out_buf.dtype == torch.float32 and s_out_buf.shape[0] >= m_pad:
+        s_out = s_out_buf[:m_pad]
+    else:
+        s_out = torch.empty((m_pad,), dtype=torch.float32, device=dev)
 
     funcs = _load_device_funcs(dev_idx)
     fn = funcs["vae_i32_swiglu_b4_int8_sm89_b" if has_bias else "vae_i32_swiglu_b4_int8_sm89_nb"]
@@ -209,6 +217,8 @@ def sm89_vae_res_scale1_norm2_b4_int8(
     res_out_2d: torch.Tensor,
     *,
     eps: float = 1e-5,
+    q_out_buf: torch.Tensor | None = None,
+    s_out_buf: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """PROP-73B: Single-pass `res_out = res_in + to_out * scale1` + `RMSNorm2 + B4^{⊗4} + INT8` (`K = 2048`)."""
     m_orig, k_in = int(res_in_2d.shape[0]), int(res_in_2d.shape[1])
@@ -220,8 +230,14 @@ def sm89_vae_res_scale1_norm2_b4_int8(
     m_pad = m_orig + ((-m_orig) % 8)
     if m_pad <= 16:
         m_pad = 24
-    q_out = torch.empty((m_pad, k_in), dtype=torch.int8, device=dev)
-    s_out = torch.empty((m_pad,), dtype=torch.float32, device=dev)
+    if q_out_buf is not None and q_out_buf.device == dev and q_out_buf.dtype == torch.int8 and q_out_buf.shape[0] >= m_pad and q_out_buf.shape[1] == k_in:
+        q_out = q_out_buf[:m_pad]
+    else:
+        q_out = torch.empty((m_pad, k_in), dtype=torch.int8, device=dev)
+    if s_out_buf is not None and s_out_buf.device == dev and s_out_buf.dtype == torch.float32 and s_out_buf.shape[0] >= m_pad:
+        s_out = s_out_buf[:m_pad]
+    else:
+        s_out = torch.empty((m_pad,), dtype=torch.float32, device=dev)
 
     sc1 = scale1.reshape(-1).to(torch.float32).contiguous()
     has_nw = norm2_w is not None

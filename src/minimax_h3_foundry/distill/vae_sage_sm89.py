@@ -73,6 +73,8 @@ def _get_vae_attn_scratch(
         "v_sum": torch.empty((bc, num_heads, n_q_blk, head_dim), dtype=torch.float32, device=dev),
         "v_min": torch.empty((bc, num_heads, n_q_blk, head_dim), dtype=torch.float32, device=dev),
         "v_max": torch.empty((bc, num_heads, n_q_blk, head_dim), dtype=torch.float32, device=dev),
+        "v_mean": torch.empty((bc, num_heads, head_dim), dtype=torch.float32, device=dev),
+        "v_scale": torch.empty((bc, num_heads, head_dim), dtype=torch.float32, device=dev),
         "k_i8": torch.empty((bc, num_heads, n_k_blk * 64, head_dim), dtype=torch.int8, device=dev),
         "k_sc": torch.empty((bc, num_heads, n_k_blk), dtype=torch.float32, device=dev),
         "v_fp8": torch.empty((bc, num_heads, n_k_blk, head_dim, 64), dtype=torch.float8_e4m3fn, device=dev),
@@ -618,67 +620,128 @@ def vae_convrot_qkv_sm89_attn_impl(
         v_min = bufs["v_min"]
         v_max = bufs["v_max"]
 
-        _vae_i32_qkv_rope_qint8_kvstats_kernel[(n_q_blk, num_heads, bc)](
-            acc_i32,
-            xs,
-            qkv_w_scale,
-            bias_ptr,
-            cos_c,
-            sin_c,
-            q_i8,
-            q_sc,
-            k_fp16,
-            v_fp16,
-            k_sum,
-            v_sum,
-            v_min,
-            v_max,
-            acc_i32.stride(0),
-            stride_cos_s,
-            stride_sin_s,
-            seq_len,
-            n_q_blk,
-            num_heads,
-            float(qk_eps),
-            sm_scale_log2,
-            HAS_BIAS=has_bias,
-            HAS_ROPE=has_rope,
-            HALF_ROT=half_rot,
-            HALF_POW2=half_pow2,
-            PASS_POW2=pass_pow2,
-            HEAD_DIM=head_dim,
-            BLOCK_M=128,
-            num_warps=8,
-        )
-        del acc_i32
-        if not has_preq:
-            del xs
-
-        inv_s = 1.0 / float(seq_len)
-        k_mean = (k_sum.sum(dim=2) * inv_s).contiguous()
-        v_mean = (v_sum.sum(dim=2) * inv_s).contiguous()
-        v_amax = torch.maximum(v_max.amax(dim=2) - v_mean, v_mean - v_min.amin(dim=2))
-        v_scale = (v_amax / 7.5).clamp(min=1e-6).contiguous()
-        del v_amax
-
         k_i8 = bufs["k_i8"]
         k_sc = bufs["k_sc"]
         v_fp8 = bufs["v_fp8"]
-        _vae_kv_smooth_quant_d64_kernel[(n_k_blk, bc * num_heads)](
-            k_fp16,
-            v_fp16,
-            k_mean,
-            v_mean,
-            v_scale,
-            k_i8,
-            k_sc,
-            v_fp8,
-            seq_len,
-            n_k_blk,
-            HEAD_DIM=head_dim,
-            num_warps=4,
-        )
-        del k_mean
+
+        use_sm89_qkv = False
+        if head_dim == 64 and has_rope and half_rot == 24:
+            from minimax_h3_foundry.distill.vae_qkv_sm89 import (
+                is_vae_qkv_sm89_available,
+                launch_vae_kv_reduce_smooth_quant_d64_sm89,
+                launch_vae_qkv_rope_qint8_kvstats_sm89,
+            )
+
+            use_sm89_qkv = is_vae_qkv_sm89_available(dev)
+
+        if use_sm89_qkv:
+            # PROP-78A (Fix 78-1): Native SM89 CUDA QKV-RoPE + Fused KV-Reduce-Smooth-Quant (2.06x, -0.615 s/vid!)
+            cos_f32 = cos_c if cos_c.dtype == torch.float32 else cos_c.float().contiguous()
+            sin_f32 = sin_c if sin_c.dtype == torch.float32 else sin_c.float().contiguous()
+            v_mean = bufs["v_mean"]
+            v_scale = bufs["v_scale"]
+            launch_vae_qkv_rope_qint8_kvstats_sm89(
+                acc_i32,
+                xs,
+                qkv_w_scale,
+                bias_ptr if has_bias else None,
+                cos_f32,
+                sin_f32,
+                q_i8,
+                q_sc,
+                k_fp16,
+                v_fp16,
+                k_sum,
+                v_sum,
+                v_min,
+                v_max,
+                bc=bc,
+                h_heads=num_heads,
+                seq_len=seq_len,
+                n_q_blk=n_q_blk,
+                eps=float(qk_eps),
+                sm_scale_log2=sm_scale_log2,
+            )
+            del acc_i32
+            if not has_preq:
+                del xs
+            launch_vae_kv_reduce_smooth_quant_d64_sm89(
+                k_fp16,
+                v_fp16,
+                k_sum,
+                v_sum,
+                v_min,
+                v_max,
+                v_mean,
+                v_scale,
+                k_i8,
+                k_sc,
+                v_fp8,
+                bc=bc,
+                h_heads=num_heads,
+                seq_len=seq_len,
+                n_q_blk=n_q_blk,
+                n_k_blk=n_k_blk,
+            )
+        else:
+            _vae_i32_qkv_rope_qint8_kvstats_kernel[(n_q_blk, num_heads, bc)](
+                acc_i32,
+                xs,
+                qkv_w_scale,
+                bias_ptr,
+                cos_c,
+                sin_c,
+                q_i8,
+                q_sc,
+                k_fp16,
+                v_fp16,
+                k_sum,
+                v_sum,
+                v_min,
+                v_max,
+                acc_i32.stride(0),
+                stride_cos_s,
+                stride_sin_s,
+                seq_len,
+                n_q_blk,
+                num_heads,
+                float(qk_eps),
+                sm_scale_log2,
+                HAS_BIAS=has_bias,
+                HAS_ROPE=has_rope,
+                HALF_ROT=half_rot,
+                HALF_POW2=half_pow2,
+                PASS_POW2=pass_pow2,
+                HEAD_DIM=head_dim,
+                BLOCK_M=128,
+                num_warps=8,
+            )
+            del acc_i32
+            if not has_preq:
+                del xs
+
+            inv_s = 1.0 / float(seq_len)
+            k_mean = (k_sum.sum(dim=2) * inv_s).contiguous()
+            v_mean = (v_sum.sum(dim=2) * inv_s).contiguous()
+            v_amax = torch.maximum(v_max.amax(dim=2) - v_mean, v_mean - v_min.amin(dim=2))
+            v_scale = (v_amax / 7.5).clamp(min=1e-6).contiguous()
+            del v_amax
+
+            _vae_kv_smooth_quant_d64_kernel[(n_k_blk, bc * num_heads)](
+                k_fp16,
+                v_fp16,
+                k_mean,
+                v_mean,
+                v_scale,
+                k_i8,
+                k_sc,
+                v_fp8,
+                seq_len,
+                n_k_blk,
+                HEAD_DIM=head_dim,
+                num_warps=4,
+            )
+            del k_mean
 
         launch_vae_sage_sm89_d64_fwd(
             q_i8,

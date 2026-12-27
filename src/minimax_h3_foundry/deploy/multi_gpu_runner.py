@@ -1149,9 +1149,19 @@ def _install_dynamic_tag_veda_on_blocks(
             attention_mask: torch.Tensor | None = None,
         ) -> torch.Tensor:
             cur_tags = tags_box[0]
+            res_ctx = getattr(attn, "_foundry_attn_residual_ctx", None) if not torch.is_grad_enabled() else None
+            norm1_params = res_ctx[3] if (res_ctx is not None and len(res_ctx) == 4) else None
+            adaln_idx_n1 = res_ctx[2] if res_ctx is not None else None
             # PROP-49 + PROP-53A (`LogM-KV`): Fast Audio-Only `[Text | Audio]` cross-attention (supports single & wave-packed `bs=W`!)
             logm_read = getattr(attn, "_foundry_logm_kv_read", None)
             if logm_read is not None:
+                if norm1_params is not None and adaln_idx_n1 is not None:
+                    from minimax_h3_foundry.quant.triton_int8_epilogue import triton_rmsnorm_adaln_fwd
+
+                    n1_w_p, sc_msa_p, sh_msa_p, n1_eps_p = norm1_params
+                    hidden_states = triton_rmsnorm_adaln_fwd(
+                        hidden_states, n1_w_p, sc_msa_p, sh_msa_p, adaln_idx_n1, eps=n1_eps_p
+                    )
                 is_packed_ao = len(logm_read) == 4
                 if is_packed_ao:
                     lc_list_rd, blk_i_rd, ta_tags_rd, ta_lens_rd = logm_read
@@ -1251,9 +1261,11 @@ def _install_dynamic_tag_veda_on_blocks(
                     if not is_prefix:
                         use_direct_fp16_v = False
 
-                # PROP-61B (Fix 61-2/61-3): Fused Int32 + Block-Diag-3 LoRA + QKNorm + 3D-RoPE -> direct HND!
+                # PROP-61B (Fix 61-2/61-3) + PROP-77C: Fused on-the-fly RMSNorm1+AdaLN+B4+INT8 + QKV+LoRA+QKNorm+RoPE -> direct HND!
                 from minimax_h3_foundry.models.lifecycle_pipeline import fused_int8_to_qkv_qknorm_rope_hnd
 
+                bsz_pp4 = int(hidden_states.shape[0])
+                seq_len_pp4 = int(hidden_states.shape[1])
                 fused_pp4_res = fused_int8_to_qkv_qknorm_rope_hnd(
                     attn,
                     hidden_states,
@@ -1266,11 +1278,20 @@ def _install_dynamic_tag_veda_on_blocks(
                     tags=cur_tags,
                     ta_len=ta_len,
                     use_direct_fp16_v=use_direct_fp16_v,
+                    norm1_params=norm1_params if adaln_idx_n1 is not None else None,
+                    adaln_idx=adaln_idx_n1,
                     chunk_m=4096,
                 )
                 if fused_pp4_res is not None:
                     q, k, v, out_ta, skip_b1_pp4 = fused_pp4_res
                 else:
+                    if norm1_params is not None and adaln_idx_n1 is not None:
+                        from minimax_h3_foundry.quant.triton_int8_epilogue import triton_rmsnorm_adaln_fwd
+
+                        n1_w_p, sc_msa_p, sh_msa_p, n1_eps_p = norm1_params
+                        hidden_states = triton_rmsnorm_adaln_fwd(
+                            hidden_states, n1_w_p, sc_msa_p, sh_msa_p, adaln_idx_n1, eps=n1_eps_p
+                        )
                     qkv = attn.to_qkv(hidden_states)
                     num_heads = int(getattr(attn, "heads", qkv.shape[-1] // (3 * h_dim)))
                     q, k, v = triton_qkv_qknorm_rope_hnd_fwd(
@@ -1297,6 +1318,7 @@ def _install_dynamic_tag_veda_on_blocks(
                         del v_bf16_view
                     del qkv
                     skip_b1_pp4 = out_ta is not None
+                out_dtype_pp4 = q.dtype
                 logm_cap = getattr(attn, "_foundry_logm_kv_capture", None)
                 if logm_cap is not None and ta_len > 0:
                     logm_cache_obj, blk_i_cap = logm_cap
@@ -1311,8 +1333,66 @@ def _install_dynamic_tag_veda_on_blocks(
                     skip_zone_b1=skip_b1_pp4,
                     reuse_q_as_out=True,
                     keep_ratio_mult=k_mult,
+                    free_v_after_quant=True,
                 )
                 del out_ta, q, k, v
+                if res_ctx is not None and bsz_pp4 == 1:
+                    from minimax_h3_foundry.quant.dit_epilogue_sm89 import is_dit_epilogue_sm89_available
+                    from minimax_h3_foundry.quant.triton_int8_epilogue import triton_residual_gate_add_inplace
+
+                    res_t, gate_msa_t, adaln_idx_t = res_ctx[0], res_ctx[1], res_ctx[2]
+                    has_m_tags = cur_tags is not None and int(cur_tags.numel()) == seq_len_pp4
+                    to_out0 = attn.to_out[0]
+                    has_fused_res = hasattr(to_out0, "forward_residual_add")
+                    has_fused_hnd = (
+                        hasattr(to_out0, "forward_residual_add_from_hnd")
+                        and int(out.shape[1]) == 56
+                        and int(out.shape[3]) == 128
+                        and out.dtype == out_dtype_pp4
+                        and is_dit_epilogue_sm89_available(out.device)
+                    )
+                    for s_c in range(0, seq_len_pp4, 4096):
+                        e_c = min(s_c + 4096, seq_len_pp4)
+                        if has_fused_hnd:
+                            to_out0.forward_residual_add_from_hnd(
+                                out,
+                                s_c,
+                                e_c,
+                                res_t[:, s_c:e_c, :],
+                                gate_msa_t,
+                                adaln_idx_t[s_c:e_c],
+                                tags=cur_tags[s_c:e_c] if has_m_tags and cur_tags is not None else None,
+                            )
+                        else:
+                            out_c = (
+                                out[:, :, s_c:e_c, :]
+                                .permute(0, 2, 1, 3)
+                                .reshape(bsz_pp4, e_c - s_c, -1)
+                                .to(out_dtype_pp4)
+                            )
+                            if has_fused_res:
+                                to_out0.forward_residual_add(
+                                    out_c,
+                                    res_t[:, s_c:e_c, :],
+                                    gate_msa_t,
+                                    adaln_idx_t[s_c:e_c],
+                                    tags=cur_tags[s_c:e_c] if has_m_tags and cur_tags is not None else None,
+                                )
+                                del out_c
+                            else:
+                                if has_m_tags:
+                                    assert cur_tags is not None
+                                    with active_token_tags_context(cur_tags[s_c:e_c]):
+                                        y_c = to_out0(out_c)
+                                else:
+                                    y_c = to_out0(out_c)
+                                del out_c
+                                triton_residual_gate_add_inplace(
+                                    res_t[:, s_c:e_c, :], y_c, gate_msa_t, adaln_idx_t[s_c:e_c]
+                                )
+                                del y_c
+                    del out
+                    return res_t
                 out = out.permute(0, 2, 1, 3).flatten(2, 3).type_as(hidden_states)
                 out = attn.to_out[0](out)
                 out = attn.to_out[1](out)
@@ -1352,6 +1432,7 @@ def _install_dynamic_tag_veda_on_blocks(
         if attn is not None and hasattr(attn, "set_processor"):
             global_idx = int(block_start) + local_i
             attn._foundry_sparge_keep_mult = mult if (6 <= global_idx <= 41) else 1.0
+            attn._foundry_supports_otf_norm1 = bool(use_fused)
             attn.set_processor(proc)
             cnt += 1
     return cnt
@@ -2602,8 +2683,10 @@ def _pp4_int8_ring_rank_worker(
                     dp_meta = tail_meta[:k_dp]
                     tp_meta = tail_meta[k_dp:]
 
-                    # Point-to-point direct GPU/pinned handoff ONLY for each rank's assigned DP slice (4x less comm, 0 pickle!)
+                    # PROP-79B (Fix 79-2): Parallel P2P batch_isend_irecv for DP slices (4x less comm, 0 pickle, 0 serial stall!)
                     local_dp_items: list[dict[str, Any]] = []
+                    dp_send_keepalive: list[torch.Tensor] = []
+                    p2p_ops: list[Any] = []
                     for w_off in range(0, k_dp, world_size):
                         if rank == 0:
                             r0_src = raw_tail_items[w_off]
@@ -2617,40 +2700,59 @@ def _pp4_int8_ring_rank_worker(
                                 src_it = raw_tail_items[w_off + r_dst]
                                 v_send = src_it["v_lat_cpu"].to(device=local_dev, non_blocking=True).contiguous()
                                 a_send = src_it["a_lat_cpu"].to(device=local_dev, dtype=torch.float32, non_blocking=True).contiguous()
-                                dist.send(v_send, dst=r_dst)
-                                dist.send(a_send, dst=r_dst)
-                                del v_send, a_send
+                                dp_send_keepalive.append(v_send)
+                                dp_send_keepalive.append(a_send)
+                                p2p_ops.append(dist.P2POp(dist.isend, v_send, peer=r_dst))
+                                p2p_ops.append(dist.P2POp(dist.isend, a_send, peer=r_dst))
                         else:
                             m_it = dp_meta[w_off + rank]
                             v_dt_rx = torch.float16 if m_it["v_is_fp16"] else torch.float32
                             v_rx = torch.empty(m_it["v_shape"], dtype=v_dt_rx, device=local_dev)
                             a_rx = torch.empty(m_it["a_shape"], dtype=torch.float32, device=local_dev)
-                            dist.recv(v_rx, src=0)
-                            dist.recv(a_rx, src=0)
+                            p2p_ops.append(dist.P2POp(dist.irecv, v_rx, peer=0))
+                            p2p_ops.append(dist.P2POp(dist.irecv, a_rx, peer=0))
                             local_dp_items.append({
                                 "g_idx": int(m_it["g_idx"]),
                                 "job": m_it["job"],
                                 "v_lat": v_rx,
                                 "a_lat": a_rx,
                             })
+                    if p2p_ops:
+                        reqs = dist.batch_isend_irecv(p2p_ops)
+                        for req in reqs:
+                            req.wait()
+                    dp_send_keepalive.clear()
 
                     prev_fp16_t = None
                     if use_fp16_acc and use_cuda and hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
                         prev_fp16_t = bool(torch.backends.cuda.matmul.allow_fp16_accumulation)
                         torch.backends.cuda.matmul.allow_fp16_accumulation = True
-                    # Unified non-blocking mux pool spanning BOTH DP waves and TP remainder (eliminates L2661 stall!)
+                    # Unified non-blocking mux pool spanning BOTH DP waves and TP remainder (eliminates mid-tail stall!)
                     unified_mux_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix=f"h3_tail_mux_r{rank}")
                     unified_mux_futs: list[Any] = []
+                    dp_local_decoded: list[dict[str, Any]] = []
+                    v_ms_tail: tuple[torch.Tensor, torch.Tensor] | None = None
+                    if v_cfg is not None and getattr(v_cfg, "latents_mean", None) is not None:
+                        v_ms_tail = (
+                            torch.tensor(v_cfg.latents_mean, device=local_dev, dtype=v_dtype).view(1, -1, 1, 1, 1),
+                            torch.tensor(v_cfg.latents_std, device=local_dev, dtype=v_dtype).view(1, -1, 1, 1, 1),
+                        )
+                    a_cfg_tail_all = getattr(audio_vae, "config", None) if audio_vae is not None else None
+                    a_ms_tail: tuple[torch.Tensor, torch.Tensor] | None = None
+                    if a_cfg_tail_all is not None and getattr(a_cfg_tail_all, "latents_mean", None) is not None:
+                        a_ms_tail = (
+                            torch.tensor(a_cfg_tail_all.latents_mean, device=local_dev, dtype=torch.float32).view(1, -1, 1),
+                            torch.tensor(a_cfg_tail_all.latents_std, device=local_dev, dtype=torch.float32).view(1, -1, 1),
+                        )
+                    tail_aud_stream = torch.cuda.Stream(device=local_dev) if (use_cuda and audio_vae is not None) else None
                     try:
-                        # PROP-46A + PROP-76A: Zero-Comm Data-Parallel 4-GPU Tail-Drain (4 pre-warmed GPUs + 4 NVENC ASICs!)
+                        # PROP-46A + PROP-76A + PROP-78B: Zero-Comm Data-Parallel 4-GPU Tail-Drain with concurrent Audio VAE!
                         if local_dp_items:
                             from minimax_h3_foundry.models.lifecycle_pipeline import (
                                 StreamingNVENCWriter,
                                 _decode_video_streaming_uint8,
                             )
 
-                            a_cfg_dp = getattr(audio_vae, "config", None) if audio_vae is not None else None
-                            dp_local_decoded: list[dict[str, Any]] = []
                             with torch.no_grad():
                                 for t_it in local_dp_items:
                                     t_d0 = time.perf_counter()
@@ -2660,33 +2762,48 @@ def _pp4_int8_ring_rank_worker(
                                     ap = out_root / f"{t_stem}.wav"
                                     mp_p = out_root / f"{t_stem}_av.mp4"
 
+                                    # Launch FP32 Audio VAE concurrently on secondary stream (0.00 s exposed audio latency!)
+                                    aud_gpu_t: torch.Tensor | None = None
+                                    if tail_aud_stream is not None and audio_vae is not None:
+                                        with torch.cuda.stream(tail_aud_stream):
+                                            al_s = t_it["a_lat"].to(device=local_dev, dtype=torch.float32, non_blocking=True)
+                                            t_it["a_lat"] = None
+                                            if a_ms_tail is not None:
+                                                al_s = al_s * a_ms_tail[1] + a_ms_tail[0]
+                                            aud_gpu_t = audio_vae.decode(al_s, return_dict=False)[0].float().permute(1, 0, 2)
+                                            del al_s
+
                                     v_lat_t = t_it["v_lat"].to(device=local_dev, dtype=v_dtype)
                                     t_it["v_lat"] = None
-                                    if v_cfg is not None and getattr(v_cfg, "latents_mean", None) is not None:
-                                        l_m = torch.tensor(v_cfg.latents_mean, device=local_dev, dtype=v_dtype).view(1, -1, 1, 1, 1)
-                                        l_s = torch.tensor(v_cfg.latents_std, device=local_dev, dtype=v_dtype).view(1, -1, 1, 1, 1)
-                                        v_lat_t = v_lat_t * l_s + l_m
+                                    if v_ms_tail is not None:
+                                        v_lat_t = v_lat_t * v_ms_tail[1] + v_ms_tail[0]
                                     nv_writer = StreamingNVENCWriter(
                                         vp,
                                         fps=int(t_job["fps"]),
                                         use_nvenc=use_nvenc,
                                         gpu_index=local_gpu,
                                     )
-                                    _decode_video_streaming_uint8(
-                                        video_vae,
-                                        v_lat_t,
-                                        chunk_callback=nv_writer.push_chunk,
-                                    )
-                                    del v_lat_t
+                                    try:
+                                        _decode_video_streaming_uint8(
+                                            video_vae,
+                                            v_lat_t,
+                                            chunk_callback=nv_writer.push_chunk,
+                                        )
+                                    finally:
+                                        del v_lat_t
+                                        if tail_aud_stream is not None:
+                                            tail_aud_stream.synchronize()
 
-                                    al = t_it["a_lat"].to(device=local_dev, dtype=torch.float32)
-                                    t_it["a_lat"] = None
-                                    if a_cfg_dp is not None and getattr(a_cfg_dp, "latents_mean", None) is not None:
-                                        am = torch.tensor(a_cfg_dp.latents_mean, device=local_dev, dtype=torch.float32).view(1, -1, 1)
-                                        as_ = torch.tensor(a_cfg_dp.latents_std, device=local_dev, dtype=torch.float32).view(1, -1, 1)
-                                        al = al * as_ + am
-                                    aud_t = audio_vae.decode(al, return_dict=False)[0].float().permute(1, 0, 2).cpu()
-                                    del al
+                                    if aud_gpu_t is not None:
+                                        aud_t = aud_gpu_t.cpu()
+                                        del aud_gpu_t
+                                    else:
+                                        al = t_it["a_lat"].to(device=local_dev, dtype=torch.float32)
+                                        t_it["a_lat"] = None
+                                        if a_ms_tail is not None:
+                                            al = al * a_ms_tail[1] + a_ms_tail[0]
+                                        aud_t = audio_vae.decode(al, return_dict=False)[0].float().permute(1, 0, 2).cpu()
+                                        del al
 
                                     def _finish_mux(w_nv: Any, a_arr: torch.Tensor, v_p: Path, a_p: Path, m_p: Path) -> None:
                                         w_nv.close()
@@ -2704,15 +2821,10 @@ def _pp4_int8_ring_rank_worker(
                                         "ram_mib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0,
                                     })
 
-                            gathered_dp: list[Any] | None = [None] * world_size if rank == 0 else None
-                            dist.gather_object(dp_local_decoded, gathered_dp, dst=0)
-                            if rank == 0 and gathered_dp is not None:
-                                for lst in gathered_dp:
-                                    tail_decoded.extend(lst)
-
-                        # Remainder (0..3 videos): compiled 4-GPU Tile-Parallel drain (overlaps DP NVENC/mux flush!)
+                        # Remainder (0..3 videos): compiled 4-GPU Tile-Parallel drain with post-blend GPU BT.709 NV12 streaming (Fix 79-1)!
                         if tp_meta:
-                            a_cfg_tail = getattr(audio_vae, "config", None) if audio_vae is not None else None
+                            from minimax_h3_foundry.models.lifecycle_pipeline import StreamingNVENCWriter
+
                             with torch.no_grad():
                                 for tp_i, m_it in enumerate(tp_meta):
                                     t_d0 = time.perf_counter()
@@ -2725,42 +2837,69 @@ def _pp4_int8_ring_rank_worker(
                                     dist.broadcast(v_lat_b, src=0)
                                     v_lat_t = v_lat_b.to(dtype=v_dtype)
                                     del v_lat_b
-                                    if v_cfg is not None and getattr(v_cfg, "latents_mean", None) is not None:
-                                        l_m = torch.tensor(v_cfg.latents_mean, device=local_dev, dtype=v_dtype).view(1, -1, 1, 1, 1)
-                                        l_s = torch.tensor(v_cfg.latents_std, device=local_dev, dtype=v_dtype).view(1, -1, 1, 1, 1)
-                                        v_lat_t = v_lat_t * l_s + l_m
-                                    vid_u8_cpu = decode_video_distributed_uint8(
-                                        video_vae,
-                                        v_lat_t,
-                                        dist.group.WORLD,
-                                        rank,
-                                        world_size,
-                                        tile_batch_size=7,
-                                    )
-                                    del v_lat_t
+                                    if v_ms_tail is not None:
+                                        v_lat_t = v_lat_t * v_ms_tail[1] + v_ms_tail[0]
+
+                                    nv_tp_writer: Any | None = None
+                                    tp_aud_gpu: torch.Tensor | None = None
+                                    vp = ap = mp_p = None
                                     if rank == 0:
-                                        assert vid_u8_cpu is not None and audio_vae is not None
-                                        src_tp = raw_tail_items[k_dp + tp_i]
-                                        a_lat_t = src_tp["a_lat_cpu"].to(device=local_dev, dtype=torch.float32)
-                                        if a_cfg_tail is not None and getattr(a_cfg_tail, "latents_mean", None) is not None:
-                                            a_m = torch.tensor(a_cfg_tail.latents_mean, device=local_dev, dtype=torch.float32).view(1, -1, 1)
-                                            a_s = torch.tensor(a_cfg_tail.latents_std, device=local_dev, dtype=torch.float32).view(1, -1, 1)
-                                            a_lat_t = a_lat_t * a_s + a_m
-                                        aud_t = audio_vae.decode(a_lat_t, return_dict=False)[0].float().permute(1, 0, 2).cpu()
-                                        del a_lat_t
                                         t_job = m_it["job"]
                                         t_stem = str(t_job["prompt_id"])
                                         vp = out_root / f"{t_stem}.mp4"
                                         ap = out_root / f"{t_stem}.wav"
                                         mp_p = out_root / f"{t_stem}_av.mp4"
+                                        nv_tp_writer = StreamingNVENCWriter(
+                                            vp,
+                                            fps=int(t_job["fps"]),
+                                            use_nvenc=use_nvenc,
+                                            gpu_index=local_gpu,
+                                        )
+                                        if tail_aud_stream is not None and audio_vae is not None:
+                                            src_tp = raw_tail_items[k_dp + tp_i]
+                                            with torch.cuda.stream(tail_aud_stream):
+                                                a_lat_s = src_tp["a_lat_cpu"].to(device=local_dev, dtype=torch.float32, non_blocking=True)
+                                                if a_ms_tail is not None:
+                                                    a_lat_s = a_lat_s * a_ms_tail[1] + a_ms_tail[0]
+                                                tp_aud_gpu = audio_vae.decode(a_lat_s, return_dict=False)[0].float().permute(1, 0, 2)
+                                                del a_lat_s
 
-                                        def _save_tail(v_u8: torch.Tensor, a_t: torch.Tensor, v_p: Path, a_p: Path, m_p: Path, f_fps: int) -> None:
-                                            _write_video_mp4(v_u8, v_p, fps=f_fps, use_nvenc=use_nvenc, gpu_index=local_gpu)
+                                    try:
+                                        decode_video_distributed_uint8(
+                                            video_vae,
+                                            v_lat_t,
+                                            dist.group.WORLD,
+                                            rank,
+                                            world_size,
+                                            tile_batch_size=7,
+                                            chunk_callback=nv_tp_writer.push_chunk if nv_tp_writer is not None else None,
+                                        )
+                                    finally:
+                                        del v_lat_t
+                                        if rank == 0 and tail_aud_stream is not None:
+                                            tail_aud_stream.synchronize()
+
+                                    if rank == 0:
+                                        assert nv_tp_writer is not None and vp is not None and ap is not None and mp_p is not None
+                                        if tp_aud_gpu is not None:
+                                            aud_t = tp_aud_gpu.cpu()
+                                            del tp_aud_gpu
+                                        else:
+                                            assert audio_vae is not None
+                                            src_tp = raw_tail_items[k_dp + tp_i]
+                                            a_lat_t = src_tp["a_lat_cpu"].to(device=local_dev, dtype=torch.float32)
+                                            if a_ms_tail is not None:
+                                                a_lat_t = a_lat_t * a_ms_tail[1] + a_ms_tail[0]
+                                            aud_t = audio_vae.decode(a_lat_t, return_dict=False)[0].float().permute(1, 0, 2).cpu()
+                                            del a_lat_t
+
+                                        def _finish_tp_mux(w_nv: Any, a_t: torch.Tensor, v_p: Path, a_p: Path, m_p: Path) -> None:
+                                            w_nv.close()
                                             _write_audio_wav(a_t, a_p, sampling_rate=32000)
                                             _mux_av_mp4(v_p, a_p, m_p)
 
                                         unified_mux_futs.append(
-                                            unified_mux_pool.submit(_save_tail, vid_u8_cpu, aud_t, vp, ap, mp_p, int(t_job["fps"]))
+                                            unified_mux_pool.submit(_finish_tp_mux, nv_tp_writer, aud_t, vp, ap, mp_p)
                                         )
                                         tail_decoded.append({
                                             "g_idx": int(m_it["g_idx"]),
@@ -2771,6 +2910,15 @@ def _pp4_int8_ring_rank_worker(
                                             "s3_peak": torch.cuda.max_memory_allocated(local_gpu) / (1024.0 * 1024.0) if use_cuda else 0.0,
                                             "ram_mib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0,
                                         })
+
+                        # PROP-79B (Fix 79-2): Gather DP metadata AFTER TP wave finishes (eliminates mid-tail barrier!)
+                        if k_dp > 0:
+                            gathered_dp: list[Any] | None = [None] * world_size if rank == 0 else None
+                            dist.gather_object(dp_local_decoded, gathered_dp, dst=0)
+                            if rank == 0 and gathered_dp is not None:
+                                for lst in gathered_dp:
+                                    tail_decoded.extend(lst)
+
                         for fut in unified_mux_futs:
                             fut.result()
                     finally:
